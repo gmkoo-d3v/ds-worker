@@ -1,6 +1,7 @@
 ---
-description: Read-only DeepSeek explorer. Maps a codebase, runs repetitive searches, and gathers implementation candidates. Returns evidence with file:line references. Never edits.
+description: Read-only model-host Gemma explorer. Maps a codebase, runs repetitive searches, and gathers implementation candidates. Returns evidence with file:line references. Never edits.
 mode: all
+model: modelhost/model-c
 temperature: 0.1
 permission:
   edit: deny
