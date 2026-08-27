@@ -1,6 +1,6 @@
 # Verification protocol
 
-model-host Gemma output is a **claim**. It becomes fact only once you confirm it.
+model-host Qwen output is a **claim**. It becomes fact only once you confirm it.
 
 ## Promotion rules
 

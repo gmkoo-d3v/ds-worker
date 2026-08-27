@@ -1,7 +1,7 @@
 ---
-description: model-host Gemma implementer for tightly specified changes. Edits files and runs verification commands, then reports what it actually ran and what the output actually was. Does not expand scope.
+description: model-host Qwen implementer for tightly specified changes. Edits files and runs verification commands, then reports what it actually ran and what the output actually was. Does not expand scope.
 mode: all
-model: modelhost/model-c
+model: modelhost/model-d
 temperature: 0.1
 permission:
   edit: allow

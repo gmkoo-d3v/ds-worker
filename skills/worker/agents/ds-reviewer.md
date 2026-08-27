@@ -1,7 +1,7 @@
 ---
-description: Read-only model-host Gemma reviewer. Analyzes test logs, stack traces, diffs and build output; ranks root-cause candidates with evidence. Never edits, never claims a fix works.
+description: Read-only model-host Qwen reviewer. Analyzes test logs, stack traces, diffs and build output; ranks root-cause candidates with evidence. Never edits, never claims a fix works.
 mode: all
-model: modelhost/model-c
+model: modelhost/model-d
 temperature: 0.1
 permission:
   edit: deny

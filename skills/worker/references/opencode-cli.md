@@ -47,7 +47,7 @@ Attaching:
 
 ```bash
 opencode run --attach http://127.0.0.1:4096 --dir "$PWD" \
-  --agent ds-explorer --model modelhost/model-c -- "..."
+  --agent ds-explorer --model modelhost/model-d -- "..."
 ```
 
 ## `--format json` output shape (measured)
@@ -182,8 +182,8 @@ itself never took effect, and this guarantee disappears with it.
 ## Models (actually available on this machine)
 
 ```
-modelhost/model-c          # local model-host box, :8000 — default explorer/reviewer/worker
-modelhost/model-d                # local model-host box, :8888 — alternate, not Gemma
+modelhost/model-d                # local model-host box, :8888 — default explorer/reviewer/worker
+modelhost/model-c           # local model-host box, :8000 — alternate, not Qwen
 opencode/deepseek-v4-flash-free      # cloud free tier, unused by default
 ```
 

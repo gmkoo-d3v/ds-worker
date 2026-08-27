@@ -5,7 +5,7 @@
 # an environment variable of the same name always wins, so you can still
 # override per call:
 #
-#   DS_MODEL_REVIEWER=modelhost/model-c ds-worker reviewer "..."
+#   DS_MODEL_REVIEWER=modelhost/model-d ds-worker reviewer "..."
 #
 # This file is PARSED, not sourced. Only the keys listed below are read, values
 # are taken literally, and nothing here is executed. No $(...), no variables.
@@ -13,9 +13,14 @@
 
 # --- models -----------------------------------------------------------------
 # See what this machine has:  opencode models | grep modelhost
-# Built-in default (no config needed): the local model-host Gemma box for all three
+# Built-in default (no config needed): the local model-host Qwen box for all three
 # roles — no external API, no per-call billing, no rate limit.
 
+#DS_MODEL_EXPLORER=modelhost/model-d
+#DS_MODEL_REVIEWER=modelhost/model-d
+#DS_MODEL_WORKER=modelhost/model-d
+
+# The other local box: model-host Gemma, :8000.
 #DS_MODEL_EXPLORER=modelhost/model-c
 #DS_MODEL_REVIEWER=modelhost/model-c
 #DS_MODEL_WORKER=modelhost/model-c
