@@ -26,7 +26,7 @@ cat > "$FAKE_BIN/opencode" <<'EOF'
 set -euo pipefail
 case "${1:-}" in
   models) printf 'modelhost/model-b\nmodelhost/model-d\n'; exit 0 ;;
-  agent)  printf 'ds-explorer (all)\nds-worker (all)\n'; exit 0 ;;
+  debug)  printf '[{"name":"ds-explorer","mode":"all"},{"name":"ds-worker","mode":"all"}]\n'; exit 0 ;;
   run)    ;;
   *)      exit 0 ;;
 esac
