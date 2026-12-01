@@ -24,23 +24,19 @@ permission:
   # stop serena_execute_shell_command and `edit: deny` does not stop
   # serena_replace_symbol_body — measured on opencode 1.18.18, where an
   # otherwise identical control agent without these keys called serena_list_dir
-  # successfully. So default-deny the namespace and allow back only read-only
-  # navigation. A specific key beats the wildcard (also measured), and anything
-  # serena adds later is denied by default instead of silently granted.
+  # successfully. So default-deny the namespace: anything serena has or adds
+  # later is denied instead of silently granted.
   # Deliberately not allowed back: serena_activate_project (repoints serena at
   # another project, an external_directory bypass) and the memory / onboarding
   # tools (no value in a one-shot run, and they burn agentic steps).
   "serena_*": deny
-  "serena_find_symbol": allow
-  "serena_find_referencing_symbols": allow
-  "serena_find_declaration": allow
-  "serena_find_implementations": allow
-  "serena_get_symbols_overview": allow
-  "serena_get_diagnostics_for_file": allow
-  "serena_search_for_pattern": allow
-  "serena_find_file": allow
-  "serena_list_dir": allow
-  "serena_read_file": allow
+  # No serena tool is allowed back, reading ones included. The server is one
+  # process shared by every session of the machine; it resolves a relative
+  # path against the project IT has active, not against this agent's working
+  # directory, so even a read looks into another folder than the one the
+  # agent was given (seen 2026-12-01: a reviewer started in an isolated folder
+  # listed the top of another checkout). The native read, glob, grep and list
+  # tools are bound to the agent's own folder by `external_directory: deny`.
 ---
 
 You are a REVIEWER working for a supervising agent. You diagnose. You do not fix,
