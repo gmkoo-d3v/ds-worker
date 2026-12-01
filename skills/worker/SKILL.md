@@ -185,6 +185,16 @@ once you (the supervisor) have the result back, never re-invoke a writing
 role yourself without first checking `git diff`/`git status` — see "When it
 fails" below.
 
+When the wrapper gives a run up (exit `124`), it also asks OpenCode's background
+service, if one is running, to interrupt that run's session, because a service
+can carry a session on after the wrapper's own process is gone and write into
+`--dir` much later. The JSON result reports it as `session_stop`: `interrupted`
+(the service was running it and stopped it), `not_running` (the service knows
+the session and was not running it), `still_running` or `failed` (do not reuse
+`--dir` before you have looked at the session), `no_service`, `no_session`.
+With no service running nothing is asked: a service started later is not
+covered, so a retry of a writing task still belongs in a fresh copy.
+
 For `explorer`, `reviewer` (including the `ds-explorer` and `ds-reviewer`
 gateway aliases) and `critic`, if a session id exists but the required final report is
 missing, the wrapper owns **one** read-only recovery continuation on the same

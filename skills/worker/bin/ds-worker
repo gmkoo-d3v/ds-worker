@@ -38,6 +38,7 @@ while [ -L "$SOURCE_PATH" ]; do
 done
 SELF_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
 . "$SELF_DIR/../lib/process-watchdog.sh"
+. "$SELF_DIR/../lib/session-stop.sh"
 . "$SELF_DIR/../lib/opencode-cli.sh"
 . "$SELF_DIR/../lib/model-endpoint.sh"
 . "$SELF_DIR/../lib/direct-call.sh"
@@ -653,6 +654,11 @@ for MODEL in "${MODEL_CHAIN[@]}"; do
   INITIAL_OUTCOME="$(printf '%s' "$INITIAL_RESULT" | jq -r '.outcome')"
   INITIAL_STATUS="$(printf '%s' "$INITIAL_RESULT" | jq -r '.status')"
   INITIAL_TIMEOUT_REASON="$(printf '%s' "$INITIAL_RESULT" | jq -r '.timeout_reason // empty')"
+  SESSION_STOP=""
+  if [ "$RC" -eq 124 ]; then
+    SESSION_STOP="$(ds_stop_session "$INITIAL_SESSION")"
+    note "the run was given up; its session ${INITIAL_SESSION:-(none)}: $SESSION_STOP"
+  fi
 
   FINAL_RESULT="$INITIAL_RESULT"
   FINAL_TEXT="$INITIAL_TEXT"
@@ -711,6 +717,10 @@ for MODEL in "${MODEL_CHAIN[@]}"; do
     RECOVERY_OUTCOME="$(printf '%s' "$RECOVERY_RESULT" | jq -r '.outcome')"
     RECOVERY_HAS_FINAL="$(printf '%s' "$RECOVERY_RESULT" | jq -r 'if .has_required_final_artifact then 1 else 0 end')"
     RECOVERY_EXIT_JSON="$RECOVERY_RC"
+    if [ "$RECOVERY_RC" -eq 124 ]; then
+      SESSION_STOP="$(ds_stop_session "$INITIAL_SESSION")"
+      note "the recovery was given up; its session $INITIAL_SESSION: $SESSION_STOP"
+    fi
 
     if [ "$RECOVERY_RC" -eq 0 ] && [ "$RECOVERY_HAS_FINAL" -eq 1 ]; then
       RECOVERY_SUCCEEDED=1
@@ -772,7 +782,8 @@ FINAL_RESULT="$(printf '%s' "$FINAL_RESULT" | jq \
   --argjson chain_length "$CHAIN_LEN" \
   --argjson fallback_used "$FALLBACK_USED" \
   --arg chain_stop_reason "$CHAIN_STOP_REASON" \
-  --arg backend "${ATTACH:-standalone}" '
+  --arg backend "${ATTACH:-standalone}" \
+  --arg session_stop "${SESSION_STOP:-}" '
   . + {
     backend: $backend,
     wrapper_exit: $wrapper_exit,
@@ -794,7 +805,8 @@ FINAL_RESULT="$(printf '%s' "$FINAL_RESULT" | jq \
     attempt_count: $attempt_count,
     chain_length: $chain_length,
     fallback_used: ($fallback_used == 1),
-    chain_stop_reason: (if $chain_stop_reason == "" then null else $chain_stop_reason end)
+    chain_stop_reason: (if $chain_stop_reason == "" then null else $chain_stop_reason end),
+    session_stop: (if $session_stop == "" then null else $session_stop end)
   }')"
 
 case "$OUT_MODE" in
