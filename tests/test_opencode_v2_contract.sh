@@ -6,7 +6,8 @@
 #   DS_CONTRACT_LIVE=1 bash tests/test_opencode_v2_contract.sh   # + real runs
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 command -v opencode >/dev/null || { echo "SKIP opencode is not on PATH"; exit 0; }
-. "$SKILL/lib/opencode-cli.sh"
+oc_check_agent() { node --input-type=module -e 'const c = await import(process.argv[1]);
+  process.stdout.write(c.checkAgent(...process.argv.slice(2)))' "$SKILL/lib/opencode-cli.mjs" "$@"; }
 
 for agent in ds-explorer ds-reviewer doc-critic ds-worker; do
   access=read-only; [ "$agent" != ds-worker ] || access="write"

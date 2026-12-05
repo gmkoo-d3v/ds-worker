@@ -33,6 +33,9 @@ DS_MODEL_ENDPOINT=http://stub/v1 run; check "a model server that answers is fine
 STUB_AGENTS="$(jq 'map(.permissions += [{action: "shell", resource: "*", effect: "allow"}])' "$TMP/agents.json")" run
 check "a loosened agent fails and is named" grep -q '^FAIL  agent ds-explorer: has more permissions' "$TMP/out"
 run --nope; check "an unknown option is refused" [ "$RC" -eq 2 ]
+NODE_OPTIONS="--require $(old_node)" run
+check "an old Node: exit 2 and a plain message" \
+  [ "$RC" -eq 2 -a "$(cat "$TMP/err")" = "ds-doctor: Node.js 18 or newer is needed (this is v12.22.9)" ]
 run
 check "and reports the worker agent ok" grep -q '^ok    agent ds-worker' "$TMP/out"
 

@@ -20,6 +20,12 @@ finish() { exit "$FAILED"; }
 ds() { RC=0; OUT="$("$SKILL/bin/ds-worker" "$@" 2>"$TMP/stderr")" || RC=$?; ERR_OUT="$(cat "$TMP/stderr")"; }
 field() { jq -r "$1" <<<"$OUT"; }   # a value from a --json result
 
+# A file that makes Node report an old version; for NODE_OPTIONS=--require.
+old_node() {
+  echo 'Object.defineProperty(process, "versions", { value: { node: "12.22.9" } });
+    Object.defineProperty(process, "version", { value: "v12.22.9" });' >"$TMP/old.cjs"; echo "$TMP/old.cjs"
+}
+
 # Final reports that satisfy each role's contract.
 EXPLORER_REPORT=$'### SUMMARY\n### FINDINGS\n### SEARCH COVERAGE\n### GAPS'
 REVIEWER_REPORT=$'### VERDICT\n### LITERAL EVIDENCE\n### ROOT CAUSE CANDIDATES\n### INSUFFICIENT'
