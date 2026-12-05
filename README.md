@@ -27,7 +27,7 @@ Say it to your agent in your own words:
 
 ## Install
 
-You need macOS or Linux, [OpenCode](https://opencode.ai) v2, `git`, `jq`, `curl` and `perl`.
+You need macOS or Linux, [OpenCode](https://opencode.ai) v2, [Node.js](https://nodejs.org) 18 or newer, `git` and `curl`. The Node.js that Ubuntu installs with `apt install nodejs` is enough.
 
 **1. Add your model to OpenCode.** Any server with an OpenAI-compatible API works, such as vLLM, llama.cpp, Ollama or LM Studio. The model must support tool calls. Put this in `~/.config/opencode/opencode.jsonc`:
 
@@ -133,6 +133,8 @@ Settings are in `~/.config/ds-worker/config`. An environment variable with the s
 git pull && ./install.sh     # update
 bash tests/run-all.sh        # run the tests; they call no model
 ```
+
+The code is TypeScript in `src/`. Run `npm install` once, then `npm run build` after each change: it checks the types and writes the JavaScript in `skills/worker/lib/` that the commands run. Commit both. The tests need `jq`; `tests/test_types.sh` fails when the JavaScript is older than its source.
 
 To remove ds-worker:
 

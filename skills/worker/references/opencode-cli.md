@@ -1,6 +1,6 @@
 # OpenCode v2 CLI facts ds-worker relies on
 
-`lib/opencode-cli.sh` is the adapter. Everything below is used by `ds-worker` (or
+`src/opencode-cli.mts` is the adapter. Everything below is used by `ds-worker` (or
 by `install.sh` / `ds-doctor`); each reason says why.
 
 ## `opencode run`
@@ -88,7 +88,7 @@ A run that ds-worker killed can live on in OpenCode's background service.
   run is still going.
 
 Cancelling `ds-worker`, or a time limit, first stops `opencode run` and every
-process it started (`lib/process-watchdog.sh`): its server and each shell run in
+process it started (`src/process-watchdog.mts`): its server and each shell run in
 process groups of their own, so killing one group is not enough.
 
 ## Model names

@@ -58,4 +58,6 @@ check "an update replaces our old agent without a backup" eval 'grep -q newer "$
 check "and removes our retired file" [ ! -e "$XDG_CONFIG_HOME/opencode/command/doc-review.md" ]
 
 install --model nonsense; check "a bad model name is refused" [ $? -eq 2 ]
+NODE_OPTIONS="--require $(old_node)" install
+check "an old Node: exit 2 and a plain message" [ $? -eq 2 -a "$(cat "$TMP/out")" = "install.sh: Node.js 18 or newer is needed" ]
 finish

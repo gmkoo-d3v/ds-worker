@@ -27,7 +27,7 @@ flowchart LR
 
 ## 설치
 
-macOS나 Linux, [OpenCode](https://opencode.ai) v2, 그리고 `git`, `jq`, `curl`, `perl`이 필요합니다.
+macOS나 Linux, [OpenCode](https://opencode.ai) v2, [Node.js](https://nodejs.org) 18 이상, `git`, `curl`이 필요합니다. 우분투에서 `apt install nodejs`로 설치되는 Node.js로도 충분합니다.
 
 **1. OpenCode에 모델을 추가합니다.** vLLM, llama.cpp, Ollama, LM Studio처럼 OpenAI 호환 API가 있는 서버면 됩니다. 모델은 도구 호출(tool call)을 지원해야 합니다. `~/.config/opencode/opencode.jsonc`에 넣으세요.
 
@@ -133,6 +133,8 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 git pull && ./install.sh     # 업데이트
 bash tests/run-all.sh        # 테스트. 모델은 호출하지 않음
 ```
+
+코드는 `src/`의 TypeScript입니다. 처음 한 번 `npm install`을 실행하고, 고칠 때마다 `npm run build`를 실행하세요. 타입을 검사하고, 명령이 실제로 실행하는 JavaScript를 `skills/worker/lib/`에 만듭니다. 둘 다 커밋하세요. 테스트에는 `jq`가 필요하고, JavaScript가 소스보다 오래되면 `tests/test_types.sh`가 실패합니다.
 
 제거하려면 다음을 실행하세요.
 
