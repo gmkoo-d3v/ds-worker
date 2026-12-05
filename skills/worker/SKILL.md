@@ -97,7 +97,7 @@ trips, start a new session. `--json` gives the session id and tokens.
 - 1 — failed; read `raw_log` and `stderr_log`. Do not retry blindly.
 - 2 — not started (bad arguments, no model, missing tool, agent not installed or
   with more permissions than its role allows, `--dir` missing). Fix the cause.
-- 3 — OpenCode ran the unrestricted default agent. Discard the result; re-run `install.sh`.
+- 3 — OpenCode ran the unrestricted default agent: discard the result and re-run `install.sh`; or (worker, macOS) its sandbox could not be applied: nothing ran. Run `ds-worker` outside your own sandbox, or set `DS_WORKER_SANDBOX=off` for the call.
 - 4 — no required final report. For an OpenCode role, continue the same `--session`
   and ask for it; otherwise treat the run as incomplete.
 - 5 — `--verify` failed: the work is not done. Read the verify log.

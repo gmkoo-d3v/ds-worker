@@ -97,7 +97,7 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 ## 안전
 
 - `explorer`, `reviewer`, `critic`은 파일을 고치거나 명령을 실행할 수 없습니다. ds-worker가 실행할 때마다 확인하고, 프로젝트가 이 제한을 풀어 두었으면 시작하지 않습니다.
-- `worker`는 내 계정 권한으로 **명령을 실행할 수 있습니다.** OpenCode에 작업 폴더를 벗어나지 말라고 설정하지만, 운영체제 수준의 샌드박스는 없습니다. 믿을 수 없는 코드에는 쓰지 마세요.
+- `worker`는 내 계정 권한으로 **명령을 실행할 수 있습니다.** macOS에서는 샌드박스(`sandbox-exec`) 안에서 돕니다. 작업 폴더, 임시 폴더, `ds-worker` 전용 OpenCode 폴더에만 쓸 수 있고, 이 컴퓨터와 모델 서버의 포트에만 접속할 수 있습니다. 읽기는 내 계정이 읽을 수 있는 것을 모두 읽을 수 있고, 443 포트를 쓰는 외부 모델이면 사실상 웹 전체에 접속할 수 있습니다. Linux에는 샌드박스가 없으니 믿을 수 없는 코드에는 쓰지 마세요.
 - 실행을 취소하거나 시간 제한에 걸리면 그 실행이 시작한 프로세스도 함께 종료합니다. 종료됐는지 확인할 수 없으면 그렇다고 알려 줍니다.
 - 모델이 쓰고, 읽고, 실행한 내용은 `~/.local/state/ds-worker/runs`에 기록되며, 나만 읽을 수 있습니다.
 
@@ -109,6 +109,8 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 |---|---|
 | `is not listed by opencode debug agents` | `./install.sh`를 실행하세요. 에이전트가 샌드박스 안에서 명령을 실행한다면 `ds-worker`는 밖에서 실행하게 하세요. |
 | `has more permissions here than its role allows` | `./install.sh`를 실행하세요. 그래도 나오면 프로젝트에 같은 이름의 에이전트가 있는지 보세요. |
+| 종료 코드 3과 `the worker sandbox could not be applied` | 에이전트의 샌드박스 밖에서 `ds-worker`를 실행하게 하거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. |
+| `--verify` 로그에 `Operation not permitted` | 테스트가 폴더 밖, 예를 들어 홈 폴더의 캐시에 쓰려 한 것입니다. 캐시를 프로젝트 안으로 돌리거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. |
 | 종료 코드 4 | 최종 보고서가 없거나 덜 쓰였습니다. 다시 시키거나 `--session <id>`로 이어서 하세요. |
 | 종료 코드 5 | `--verify` 테스트가 실패했습니다. 수정이 끝나지 않은 것입니다. |
 | 종료 코드 124 | 시간 제한에 걸렸습니다. 다시 시키기 전에 바뀐 파일을 먼저 보세요. |
@@ -126,6 +128,7 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 | `DS_MODEL_ENDPOINT` | `opencode.jsonc`의 값 | `direct` 전용: 서버 주소 |
 | `DS_MODEL_API_KEY_ENV` | – | `direct` 전용: API 키가 든 환경변수의 *이름* |
 | `DS_STATE_DIR` | `~/.local/state/ds-worker` | 로그와 worktree 위치 |
+| `DS_WORKER_SANDBOX` | macOS는 `on`, 그 밖은 `off` | `worker`의 샌드박스 (macOS 전용) |
 
 ## 업데이트, 제거, 개발
 

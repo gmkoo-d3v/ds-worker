@@ -2,6 +2,7 @@
 # ds-doctor: --config shows the effective settings; the checks name what install.sh must fix.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 stub_opencode
+export DS_WORKER_SANDBOX=off   # its own checks are at the end; elsewhere it must not decide the result
 
 # A stub curl: 200 while up, a connection failure while $TMP/curl-down exists.
 cat >"$TMP/bin/curl" <<'STUB'
@@ -59,4 +60,12 @@ check "an unreachable endpoint fails" [ "$RC" -eq 1 ]
 check "and names the endpoint" grep -q '^FAIL  the model server answers at http://127.0.0.1:1/v1' "$TMP/out"
 rm -f "$TMP/curl-down"; unset DS_MODEL_ENDPOINT
 
+run; check "with the sandbox off it says so" grep -qx -- '--    worker sandbox: off' "$TMP/out"
+if [ "$(uname)" = Darwin ] && sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
+  healthy; DS_WORKER_SANDBOX=on run
+  check "the worker sandbox can be applied" eval '[ "$RC" -eq 0 ] && grep -qx "ok    the worker sandbox can be applied" "$TMP/out"'
+  mkdir -p "$TMP/nosandbox"; printf '#!/bin/sh\necho "sandbox_apply: Operation not permitted" >&2\nexit 71\n' >"$TMP/nosandbox/sandbox-exec"; chmod +x "$TMP/nosandbox/sandbox-exec"
+  PATH="$TMP/nosandbox:$PATH" DS_WORKER_SANDBOX=on run
+  check "a sandbox that cannot be applied fails, with the reason" eval '[ "$RC" -eq 1 ] && grep -qxF "FAIL  the worker sandbox can be applied: sandbox_apply: Operation not permitted (DS_WORKER_SANDBOX=off turns it off)" "$TMP/out"'
+fi
 finish

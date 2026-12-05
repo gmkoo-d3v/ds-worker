@@ -97,7 +97,7 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 ## Safety
 
 - `explorer`, `reviewer` and `critic` cannot edit files or run commands. ds-worker checks this before every run. It refuses to start if a project has loosened the limits.
-- `worker` **can run commands** with your user's rights. OpenCode is set to keep it in its folder, but there is no operating-system sandbox. Do not use it on code you do not trust.
+- `worker` **can run commands** with your user's rights. On macOS it runs inside a sandbox (`sandbox-exec`): it can write only in its folder, the temporary folders and ds-worker's own OpenCode folder, and reach only this computer and the model server's port. It can still read what you can read, and a hosted model on port 443 opens most of the web. On Linux there is no sandbox: do not use it on code you do not trust.
 - When you cancel a run or it reaches a time limit, ds-worker also stops what the run started. If it cannot confirm that, it says so.
 - Logs of what the model wrote, read and ran are in `~/.local/state/ds-worker/runs`. Only you can read them.
 
@@ -109,6 +109,8 @@ Run `ds-doctor` first. It names what is missing.
 |---|---|
 | `is not listed by opencode debug agents` | Run `./install.sh`. If your agent runs commands in a sandbox, let it run `ds-worker` outside. |
 | `has more permissions here than its role allows` | Run `./install.sh`. If it stays, look for an agent with that name in the project. |
+| exit 3 and `the worker sandbox could not be applied` | Run `ds-worker` outside your agent's own sandbox, or set `DS_WORKER_SANDBOX=off` for that call. |
+| `Operation not permitted` in a `--verify` log | The test wrote outside the folder, for example a cache under your home folder. Point the cache into the project, or set `DS_WORKER_SANDBOX=off` for that call. |
 | exit 4 | The final report is missing or incomplete. Ask again, or continue with `--session <id>`. |
 | exit 5 | Your `--verify` test failed. The change is not done. |
 | exit 124 | A time limit ended the run. Look at the changed files before you try again. |
@@ -126,6 +128,7 @@ Settings are in `~/.config/ds-worker/config`. An environment variable with the s
 | `DS_MODEL_ENDPOINT` | from `opencode.jsonc` | `direct` only: the server's address |
 | `DS_MODEL_API_KEY_ENV` | – | `direct` only: the *name* of the variable with the API key |
 | `DS_STATE_DIR` | `~/.local/state/ds-worker` | logs and worktrees |
+| `DS_WORKER_SANDBOX` | `on` on macOS, `off` elsewhere | the worker's sandbox (macOS only) |
 
 ## Update, remove, develop
 

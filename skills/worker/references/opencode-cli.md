@@ -95,3 +95,23 @@ process groups of their own, so killing one group is not enough.
 
 `opencode models` lists `provider/model` rows; that is the name `DS_MODEL` and
 `--model` take.
+
+## The worker sandbox (macOS)
+
+A `worker` run starts `opencode run` and `--verify` through `sandbox-exec` with `skills/worker/sandbox/worker.sb`
+(`src/sandbox.mts`). OpenCode must write its log, database and cache, so the sandboxed run gets
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` under `$DS_STATE_DIR/opencode/`: the user's
+`~/.local/share/opencode` and `~/.cache/opencode` hold programs and plugins that OpenCode runs later outside any
+sandbox, and stay closed. Credentials are still found there (measured on v2.4.4). Sessions of sandboxed runs live in
+that folder, so a worker cannot continue a session that an unsandboxed role started, and the other way round.
+OpenCode installs npm plugins (`"plugins"` in `opencode.jsonc`) into its cache when it starts; inside the sandbox the
+registry cannot be reached, and each run waited 70 s and then ran without them. ds-worker copies the user's installed
+plugins (`~/.cache/opencode/npm`) into the sandbox's cache before each run, with `rsync --delete` (about 1 s).
+
+## One refused tool call ends the run
+
+With `--auto`, a tool call that the agent's permissions refuse (for example a path outside the folder, which
+`external_directory: deny` judges by the text of the command, so `cd sub && ls ..` or `<(...)` count as outside) ends
+the whole run with the error `Session interrupted: shutdown`. ds-worker reports it as `FAILED`, exit 1. Seen five times
+on 2026-12-05.
+

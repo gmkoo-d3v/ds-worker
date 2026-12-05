@@ -3,12 +3,13 @@
 //   ds-doctor [--config]        (--config: only the settings)
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KEYS, configPath, loadConfig, setting } from "./config.mts";
 import { authConfig, providerBaseUrl } from "./direct-call.mts";
-import { onPath, readIfFile } from "./io.mts";
+import { callerDir, onPath, readIfFile } from "./io.mts";
 import { checkAgent, opencode } from "./opencode-cli.mts";
+import { sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
 
@@ -67,6 +68,19 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
         stdio: ["pipe", "ignore", "ignore"],
       }).status === 0;
       report(`the model server answers at ${endpoint}`, ok);
+    }
+    if (config.DS_WORKER_SANDBOX === "off") {
+      console.log("--    worker sandbox: off");
+    } else if (config.DS_WORKER_SANDBOX === "on") {
+      try {
+        const paths = sandboxPaths(resolve(callerDir()), resolve(callerDir(), config.DS_STATE_DIR), workerEndpoint(config, config.DS_MODEL));
+        const problem = sandboxProblem(paths);
+        report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (DS_WORKER_SANDBOX=off turns it off)`}`, problem === null);
+      } catch (error) {
+        report(`the worker sandbox can be applied: ${error instanceof Error ? error.message : String(error)} (DS_WORKER_SANDBOX=off turns it off)`, false);
+      }
+    } else {
+      report("DS_WORKER_SANDBOX must be on or off", false);
     }
     process.exitCode = failed ? 1 : 0;
   }

@@ -44,6 +44,14 @@ inside "$TMP/work" "$ENDPOINT" sh -c 'mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME
 check "OpenCode's data and cache go to ds-worker's own folder, and are writable" \
   [ -e "$TMP/state/opencode/data/d" -a -e "$TMP/state/opencode/cache/c" ]
 
+# Plugins installed from npm come from the user's own cache: inside, the registry cannot be reached.
+mkdir -p "$TMP/usercache/opencode/npm/p@latest"; echo code >"$TMP/usercache/opencode/npm/p@latest/index.js"
+seed() { XDG_CACHE_HOME="$TMP/usercache" node --input-type=module -e 'const s = await import(process.env.SANDBOX_MODULE);
+  s.seedPluginCache(s.sandboxPaths(process.argv[1], process.argv[2], "http://127.0.0.1:8888/v1"))' "$TMP/work" "$TMP/state"; }
+seed; moved="$TMP/state/opencode/cache/opencode/npm"
+check "the user's npm plugins are copied into the sandbox's cache" [ "$(cat "$moved/p@latest/index.js" 2>/dev/null)" = code ]
+echo planted >"$moved/p@latest/extra.js"; seed
+check "and a file added there is gone at the next run" [ ! -e "$moved/p@latest/extra.js" ]
 ln -s work "$TMP/link"; inside "$TMP/link" "$ENDPOINT" touch through-link
 check "a linked folder works through its real path" [ -e "$TMP/work/through-link" ]
 (cd "$TMP/work" && git init -q && echo base >base && git add -A && git commit -qm x && git worktree add -q "$TMP/wt")

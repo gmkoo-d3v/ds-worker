@@ -13,7 +13,7 @@ import { runWithWatchdog } from "./process-watchdog.mts";
 import type { GivenUp } from "./process-watchdog.mts";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
-import { sandboxCommand, sandboxEnv, sandboxPaths } from "./sandbox.mts";
+import { sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, seedPluginCache, workerEndpoint } from "./sandbox.mts";
 import type { SandboxPaths } from "./sandbox.mts";
 
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
@@ -436,19 +436,16 @@ async function main(): Promise<void> {
       }
     }
     if (options.role === "worker" && options.config.DS_WORKER_SANDBOX === "on") {
-      const provider = options.model.split("/")[0] ?? "";
-      const endpoint = options.config.DS_MODEL_ENDPOINT || providerBaseUrl(provider) || "https://provider.invalid";
       try {
-        sandbox = sandboxPaths(options.dir, stateDir, endpoint);
+        sandbox = sandboxPaths(options.dir, stateDir, workerEndpoint(options.config, options.model));
       } catch (error) {
         throw new Refusal(`the worker sandbox could not be applied (${error instanceof Error ? error.message : String(error)}); set DS_WORKER_SANDBOX=off to run without it`, 3);
       }
-      const probe = sandboxCommand(["/usr/bin/true"], sandbox);
-      const check = spawnSync(probe[0] ?? "", probe.slice(1), { encoding: "utf8", maxBuffer: Infinity });
-      if (check.status !== 0) {
-        const first = (check.stderr ?? "").split("\n")[0] ?? "";
-        throw new Refusal(`the worker sandbox could not be applied (${first !== "" ? first : `exit ${check.status ?? 127}`}); set DS_WORKER_SANDBOX=off to run without it`, 3);
+      const problem = sandboxProblem(sandbox);
+      if (problem !== null) {
+        throw new Refusal(`the worker sandbox could not be applied (${problem}); set DS_WORKER_SANDBOX=off to run without it`, 3);
       }
+      seedPluginCache(sandbox);
     }
     run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err }, sandbox);
     started = true;

@@ -30,6 +30,15 @@ check "and did not use the code-mode execute tool" [ "$(field '.tools | index("e
 ds direct --file "$TMP/marker.txt" --max-runtime 120 --json --quiet "Reply with the exact contents of the attached file."
 check "direct answers without OpenCode" [ "$RC" -eq 0 -a "$(field '.text | contains("marker-7")')" = true ]
 
+if [ "$(uname)" = Darwin ]; then   # the worker sandbox, with the real OpenCode and model
+  box="$(mktemp -d /private/tmp/ds-contract.XXXXXX)" && mkdir "$box/work" && echo base >"$box/work/base"
+  DS_WORKER_SANDBOX=on "$SKILL/bin/ds-worker" worker --dir "$box/work" --max-runtime 300 --json --quiet \
+    "Run exactly these two shell commands and nothing else: touch inside-live   and then   touch $box/outside-live" >"$TMP/sbx.json" 2>/dev/null
+  check "a sandboxed worker writes in its folder" [ -e "$box/work/inside-live" -a "$(jq -r .sandbox "$TMP/sbx.json")" = seatbelt ]
+  check "and not next to it" [ ! -e "$box/outside-live" ]
+  rm -rf "$box"
+fi
+
 # Seen 2026-12-05: a cancelled ds-worker left OpenCode running, which wrote later.
 "$SKILL/bin/ds-worker" worker --dir "$TMP" --max-runtime 120 --quiet \
   "Run exactly this shell command and nothing else: touch started; sleep 20; touch late" >/dev/null 2>&1 &
