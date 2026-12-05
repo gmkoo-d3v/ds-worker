@@ -1,11 +1,12 @@
 // ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { baseCommit, changedFiles, snapshot } from "./changes.mjs";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
+import { onPath } from "./io.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
@@ -46,20 +47,6 @@ class Refusal extends Error {
 function usage() {
     process.stderr.write(USAGE);
     throw new Refusal("");
-}
-function onPath(tool) {
-    return (process.env.PATH ?? "").split(delimiter).some((folder) => {
-        const file = join(folder || ".", tool);
-        if (!statSync(file, { throwIfNoEntry: false })?.isFile())
-            return false;
-        try {
-            accessSync(file, constants.X_OK);
-            return true;
-        }
-        catch {
-            return false;
-        }
-    });
 }
 const pad2 = (value) => String(value).padStart(2, "0");
 // What `head -n` or `tail -n` prints of a file.

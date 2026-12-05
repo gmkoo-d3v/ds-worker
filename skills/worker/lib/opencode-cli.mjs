@@ -5,9 +5,16 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { jqString, parseJson } from "./io.mjs";
 // OpenCode commands that answer at once, or have hung.
 export function opencode(args, cwd) {
-    const dir = mkdtempSync(join(tmpdir(), "oc-"));
+    let dir;
+    try {
+        dir = mkdtempSync(join(tmpdir(), "oc-"));
+    }
+    catch {
+        return { ok: false, stdout: "" };
+    }
     const file = join(dir, "stdout");
     try {
         const fd = openSync(file, "w");
@@ -26,6 +33,9 @@ export function opencode(args, cwd) {
         }
         return { ok: status === 0, stdout: readFileSync(file, "utf8") };
     }
+    catch {
+        return { ok: false, stdout: "" };
+    }
     finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -33,7 +43,7 @@ export function opencode(args, cwd) {
 // The agents in `opencode debug agents` output, or null when it is not such a list.
 function agents(json) {
     try {
-        const list = JSON.parse(json);
+        const list = parseJson(json);
         const items = Array.isArray(list) ? list : typeof list === "object" && list !== null ? Object.values(list) : [];
         return items.every((item) => typeof item === "object") ? items : null;
     }
@@ -64,14 +74,17 @@ export function checkAgent(agent, dir, access) {
     if (current?.mode === "subagent")
         return "is mode=subagent, which `opencode run` cannot use (run install.sh)";
     const rules = current?.permissions;
-    if (!Array.isArray(rules) || !rules.every((rule) => typeof rule === "object" && rule !== null)) {
+    if (!Array.isArray(rules) || !rules.every((rule) => rule === null || typeof rule === "object")) {
         return "is not listed by `opencode debug agents` (run install.sh; in a sandbox or on a busy computer that command can fail)";
     }
-    const deny = rules.map((rule) => rule.action === "*" && rule.resource === "*" && rule.effect === "deny").lastIndexOf(true);
-    const extra = rules.slice(deny + 1).filter((rule) => rule.effect !== "deny" && !tools.includes(rule.action));
+    const deny = rules.map((rule) => at(rule, "action") === "*" && at(rule, "resource") === "*" && at(rule, "effect") === "deny").lastIndexOf(true);
+    const extra = rules.slice(deny + 1).filter((rule) => at(rule, "effect") !== "deny" && !tools.includes(at(rule, "action")));
     return current?.mode != null && deny >= 0 && extra.length === 0
         ? "ok"
         : "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)";
+}
+function asObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
 }
 // A field of an object, or null where jq's `.field?` would be empty.
 function at(value, key) {
@@ -86,13 +99,14 @@ export function parseEvents(ndjson) {
     for (const line of ndjson.split("\n")) {
         let value;
         try {
-            value = JSON.parse(line);
+            value = parseJson(line);
         }
         catch {
             continue;
         }
-        if (typeof value === "object" && value !== null && !Array.isArray(value))
-            events.push(value);
+        const event = asObject(value);
+        if (event !== null)
+            events.push(event);
     }
     let session = null;
     const tools = [];
@@ -100,19 +114,19 @@ export function parseEvents(ndjson) {
     const texts = [];
     const errors = [];
     for (const event of events) {
-        if (typeof event.sessionID === "string")
+        if (event.sessionID !== null && event.sessionID !== undefined && event.sessionID !== false)
             session = event.sessionID;
         if (event.type === "tool_use" || event.type === "tool") {
-            const tool = at(event.part, "tool");
-            tools.push(typeof tool === "string" ? tool : "unknown");
+            const tool = asObject(event.part)?.tool;
+            tools.push(tool === null || tool === undefined || tool === false ? "unknown" : tool);
         }
         if (event.type === "step_finish") {
-            const value = at(event.part, "tokens");
+            const value = asObject(event.part)?.tokens;
             if (value !== null && value !== undefined && value !== false)
                 tokens = value;
         }
         if (event.type === "text") {
-            const text = at(event.part, "text");
+            const text = asObject(event.part)?.text;
             if (text === null || text === undefined || text === false)
                 texts.push("");
             else if (typeof text === "string")
@@ -120,10 +134,10 @@ export function parseEvents(ndjson) {
         }
         if (event.type === "error") {
             const error = event.error;
-            const message = at(error, "message");
+            const message = asObject(error)?.message;
             const chosen = message !== null && message !== undefined && message !== false ? message
                 : error !== null && error !== undefined && error !== false ? error : "error";
-            errors.push(typeof chosen === "string" ? chosen : JSON.stringify(chosen) ?? "");
+            errors.push(jqString(chosen));
         }
     }
     return { session, tools, tokens, text: texts.join("\n"), errors };
@@ -145,7 +159,7 @@ export function stopSession(id) {
         return "still_running";
     let parsed;
     try {
-        parsed = JSON.parse(reply.stdout);
+        parsed = parseJson(reply.stdout);
     }
     catch {
         parsed = null;

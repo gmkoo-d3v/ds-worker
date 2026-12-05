@@ -1,7 +1,7 @@
 // ds-worker settings: the one place that knows the keys, their defaults and how
 // the config file is read. Precedence: environment > config file > default.
 // The file is parsed, never sourced: a settings file must not run commands.
-import { readFileSync, statSync } from "node:fs";
+import { readIfFile } from "./io.mts";
 
 export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR"] as const;
 export type Key = (typeof KEYS)[number];
@@ -11,9 +11,10 @@ export const configPath = process.env.DS_CONFIG || `${process.env.XDG_CONFIG_HOM
 
 // The last non-empty `KEY = value` line, without quotes or a trailing ` # comment`.
 export function fileValue(key: Key): string {
-  if (!statSync(configPath, { throwIfNoEntry: false })?.isFile()) return "";
+  const text = readIfFile(configPath);
+  if (text === null) return "";
   const line = new RegExp(`^\\s*${key}\\s*=(.*)`);
-  return readFileSync(configPath, "utf8").split("\n")
+  return text.toString("utf8").split("\n")
     .map((text) => (line.exec(text)?.[1] ?? "").replace(/\s#.*/, "").trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1"))
     .filter(Boolean).at(-1) ?? "";
 }
@@ -29,8 +30,9 @@ function defaultValue(key: Key): string {
 
 export function setting(key: Key): { value: string; source: "environment" | "config file" | "default" } {
   const home = (value: string) => (key === "DS_STATE_DIR" ? value.replace(/^~/, () => HOME) : value);
-  const fromEnvironment = process.env[key], fromFile = fileValue(key);
+  const fromEnvironment = process.env[key];
   if (fromEnvironment) return { value: home(fromEnvironment), source: "environment" };
+  const fromFile = fileValue(key);
   if (fromFile) return { value: home(fromFile), source: "config file" };
   return { value: defaultValue(key), source: "default" };
 }

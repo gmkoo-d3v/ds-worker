@@ -25,7 +25,7 @@ ds direct "say hi"
 check "a normal reply is printed and the exit is 0" [ "$OUT" = hello -a "$RC" -eq 0 ]
 check "the request holds the instruction" grep -q 'say hi' "$TMP/request"
 mkdir "$TMP/t"; TMPDIR="$TMP/t" ds direct "hi"; check "no copy of the request stays in the temp folder" [ -z "$(ls "$TMP/t")" ]
-check "OpenCode was never run" [ ! -e "$TMP/argv" ]
+check "OpenCode was never run" [ ! -e "$TMP/opencode.calls" ]
 check "the request model is model" [ "$(jq -r .model "$TMP/request")" = model ]
 check "the URL is the chat completions path" [ "$(tail -n1 "$TMP/curl.args")" = http://stub/v1/chat/completions ]
 printf 'attached body\n' >"$TMP/note.txt"

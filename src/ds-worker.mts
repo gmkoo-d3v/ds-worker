@@ -1,13 +1,14 @@
 // ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { baseCommit, changedFiles, snapshot } from "./changes.mts";
 import type { Snapshot } from "./changes.mts";
 import { configPath, loadConfig } from "./config.mts";
 import type { Key } from "./config.mts";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mts";
+import { onPath } from "./io.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
 import type { GivenUp } from "./process-watchdog.mts";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mts";
@@ -93,8 +94,8 @@ type Result = {
   agent: string | null;
   model: string | null;
   dir: string;
-  session: string | null;
-  tools: string[];
+  session: unknown;
+  tools: unknown[];
   tokens: unknown;
   text: string;
   errors: string[];
@@ -108,14 +109,6 @@ type Result = {
 function usage(): never {
   process.stderr.write(USAGE);
   throw new Refusal("");
-}
-
-function onPath(tool: string): boolean {
-  return (process.env.PATH ?? "").split(delimiter).some((folder) => {
-    const file = join(folder || ".", tool);
-    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-    try { accessSync(file, constants.X_OK); return true; } catch { return false; }
-  });
 }
 
 const pad2 = (value: number): string => String(value).padStart(2, "0");

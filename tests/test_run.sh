@@ -60,7 +60,7 @@ check "a reader that stops early causes no error text" [ ! -s "$TMP/stderr" ]
 export STUB_RUN=""; ln -s work "$TMP/link"; cd "$TMP" && ds explorer --dir link x
 check "a linked --dir keeps its name" [ "$(cat "$TMP/cwd")" = "$TMP/link" ]
 printf 'a\0b\n' | "$SKILL/bin/ds-worker" explorer --quiet - >/dev/null 2>&1; rc=$?
-check "a NUL on stdin does no harm" [ "$rc" -eq 0 ]
+check "a NUL on stdin is dropped, the rest of the prompt arrives" eval '[ "$rc" -eq 0 ] && grep -qx ab "$TMP/argv"'
 export STUB_RUN=""
 refused() { local what="$1"; shift; rm -f "$TMP/argv"; ds "$@"; check "refused: $what" [ "$RC" -eq 2 -a ! -e "$TMP/argv" ]; }
 refused "an unknown role" nobody x

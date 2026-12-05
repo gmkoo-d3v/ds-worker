@@ -38,6 +38,7 @@ stub_opencode() {
   mkdir -p "$TMP/bin" "$TMP/work"
   cat >"$TMP/bin/opencode" <<'STUB'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TMP/opencode.calls"   # every call, for the tests that expect none
 case "${1:-} ${2:-}" in
   "debug agents")
     # A server that is still loading lists only the built-in agents.

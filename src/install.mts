@@ -1,10 +1,11 @@
 // install.sh — install or update ds-worker for Claude Code, Codex and OpenCode.
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join, relative } from "node:path";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, fileValue } from "./config.mts";
+import { onPath } from "./io.mts";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills/worker");
@@ -33,14 +34,6 @@ class Stop extends Error {
 function die(message: string): never {
   console.error(`install.sh: ${message}`);
   throw new Stop(2);
-}
-
-function onPath(tool: string): boolean {
-  return (process.env.PATH ?? "").split(delimiter).some((folder) => {
-    const file = join(folder || ".", tool);
-    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-    try { accessSync(file, constants.X_OK); return true; } catch { return false; }
-  });
 }
 
 // Is this a version of ours, from any commit? Then nothing is lost with it.

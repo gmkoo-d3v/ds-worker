@@ -5,13 +5,19 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { jqString, parseJson } from "./io.mts";
 
 // The reply in the shape ds-worker builds from a run.
-export type Parsed = { session: string | null; tools: string[]; tokens: unknown; text: string; errors: string[] };
+export type Parsed = { session: unknown; tools: unknown[]; tokens: unknown; text: string; errors: string[] };
 
 // OpenCode commands that answer at once, or have hung.
 export function opencode(args: string[], cwd?: string): { ok: boolean; stdout: string } {
-  const dir = mkdtempSync(join(tmpdir(), "oc-"));
+  let dir: string;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "oc-"));
+  } catch {
+    return { ok: false, stdout: "" };
+  }
   const file = join(dir, "stdout");
   try {
     const fd = openSync(file, "w");
@@ -28,18 +34,20 @@ export function opencode(args: string[], cwd?: string): { ok: boolean; stdout: s
       closeSync(fd);
     }
     return { ok: status === 0, stdout: readFileSync(file, "utf8") };
+  } catch {
+    return { ok: false, stdout: "" };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 type Permission = { action?: unknown; resource?: unknown; effect?: unknown };
-type Agent = { name?: unknown; mode?: unknown; permissions?: Permission[] };
+type Agent = { name?: unknown; mode?: unknown; permissions?: (Permission | null)[] };
 
 // The agents in `opencode debug agents` output, or null when it is not such a list.
 function agents(json: string): Agent[] | null {
   try {
-    const list: unknown = JSON.parse(json);
+    const list: unknown = parseJson(json);
     const items = Array.isArray(list) ? list : typeof list === "object" && list !== null ? Object.values(list) : [];
     return items.every((item) => typeof item === "object") ? (items as Agent[]) : null;
   } catch {
@@ -67,17 +75,22 @@ export function checkAgent(agent: string, dir: string, access: "read-only" | "wr
   if (found.length > 1) return "is defined more than once";
   if (current?.mode === "subagent") return "is mode=subagent, which `opencode run` cannot use (run install.sh)";
   const rules = current?.permissions;
-  if (!Array.isArray(rules) || !rules.every((rule) => typeof rule === "object" && rule !== null)) {
+  if (!Array.isArray(rules) || !rules.every((rule) => rule === null || typeof rule === "object")) {
     return "is not listed by `opencode debug agents` (run install.sh; in a sandbox or on a busy computer that command can fail)";
   }
-  const deny = rules.map((rule) => rule.action === "*" && rule.resource === "*" && rule.effect === "deny").lastIndexOf(true);
-  const extra = rules.slice(deny + 1).filter((rule) => rule.effect !== "deny" && !tools.includes(rule.action));
+  const deny = rules.map((rule) => at(rule, "action") === "*" && at(rule, "resource") === "*" && at(rule, "effect") === "deny").lastIndexOf(true);
+  const extra = rules.slice(deny + 1).filter((rule) => at(rule, "effect") !== "deny" && !tools.includes(at(rule, "action")));
   return current?.mode != null && deny >= 0 && extra.length === 0
     ? "ok"
     : "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)";
 }
 
-type Event = Record<string, unknown>;
+type OpenCodeEvent = { type?: unknown; sessionID?: unknown; part?: unknown; error?: unknown };
+type Part = { tool?: unknown; text?: unknown; tokens?: unknown };
+
+function asObject<T>(value: unknown): T | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as T) : null;
+}
 
 // A field of an object, or null where jq's `.field?` would be empty.
 function at(value: unknown, key: string): unknown {
@@ -89,45 +102,46 @@ function at(value: unknown, key: string): unknown {
 // The events of a run, read as jq reads them: one line, one JSON value; lines
 // that are not objects are skipped; a field of the wrong type is skipped.
 export function parseEvents(ndjson: string): Parsed {
-  const events: Event[] = [];
+  const events: OpenCodeEvent[] = [];
   for (const line of ndjson.split("\n")) {
     let value: unknown;
-    try { value = JSON.parse(line); } catch { continue; }
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) events.push(value as Event);
+    try { value = parseJson(line); } catch { continue; }
+    const event = asObject<OpenCodeEvent>(value);
+    if (event !== null) events.push(event);
   }
-  let session: string | null = null;
-  const tools: string[] = [];
+  let session: unknown = null;
+  const tools: unknown[] = [];
   let tokens: unknown = null;
   const texts: string[] = [];
   const errors: string[] = [];
   for (const event of events) {
-    if (typeof event.sessionID === "string") session = event.sessionID;
+    if (event.sessionID !== null && event.sessionID !== undefined && event.sessionID !== false) session = event.sessionID;
     if (event.type === "tool_use" || event.type === "tool") {
-      const tool = at(event.part, "tool");
-      tools.push(typeof tool === "string" ? tool : "unknown");
+      const tool = asObject<Part>(event.part)?.tool;
+      tools.push(tool === null || tool === undefined || tool === false ? "unknown" : tool);
     }
     if (event.type === "step_finish") {
-      const value = at(event.part, "tokens");
+      const value = asObject<Part>(event.part)?.tokens;
       if (value !== null && value !== undefined && value !== false) tokens = value;
     }
     if (event.type === "text") {
-      const text = at(event.part, "text");
+      const text = asObject<Part>(event.part)?.text;
       if (text === null || text === undefined || text === false) texts.push("");
       else if (typeof text === "string") texts.push(text);
     }
     if (event.type === "error") {
       const error = event.error;
-      const message = at(error, "message");
+      const message = asObject<{ message?: unknown }>(error)?.message;
       const chosen = message !== null && message !== undefined && message !== false ? message
         : error !== null && error !== undefined && error !== false ? error : "error";
-      errors.push(typeof chosen === "string" ? chosen : JSON.stringify(chosen) ?? "");
+      errors.push(jqString(chosen));
     }
   }
   return { session, tools, tokens, text: texts.join("\n"), errors };
 }
 
 // Ask the service to interrupt a session a run was given up on, and say what it did.
-export function stopSession(id: string | null): "no_session" | "no_service" | "failed" | "still_running" | "interrupted" | "not_running" {
+export function stopSession(id: unknown): "no_session" | "no_service" | "failed" | "still_running" | "interrupted" | "not_running" {
   if (id === null || id === "") return "no_session";
   const status = opencode(["service", "status"]).stdout.split("\n")[0] ?? "";
   if (!status.startsWith("http")) return "no_service";
@@ -137,6 +151,6 @@ export function stopSession(id: string | null): "no_session" | "no_service" | "f
   if (!active.ok) return "failed";
   if (active.stdout.includes(`"${id}"`)) return "still_running";
   let parsed: unknown;
-  try { parsed = JSON.parse(reply.stdout); } catch { parsed = null; }
+  try { parsed = parseJson(reply.stdout); } catch { parsed = null; }
   return at(parsed, "interrupted") === true ? "interrupted" : "not_running";
 }

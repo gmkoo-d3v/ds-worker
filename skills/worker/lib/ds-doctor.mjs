@@ -1,28 +1,15 @@
 // ds-doctor — show the settings in effect and check that delegation can work.
 //
 //   ds-doctor [--config]        (--config: only the settings)
-import { accessSync, constants, lstatSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KEYS, configPath, loadConfig, setting } from "./config.mjs";
 import { authConfig, providerBaseUrl } from "./direct-call.mjs";
+import { onPath, readIfFile } from "./io.mjs";
 import { checkAgent, opencode } from "./opencode-cli.mjs";
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
-function onPath(tool) {
-    return (process.env.PATH ?? "").split(delimiter).some((folder) => {
-        const file = join(folder || ".", tool);
-        if (!statSync(file, { throwIfNoEntry: false })?.isFile())
-            return false;
-        try {
-            accessSync(file, constants.X_OK);
-            return true;
-        }
-        catch {
-            return false;
-        }
-    });
-}
 const args = process.argv.slice(2);
 if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
     console.error("usage: ds-doctor [--config]");
@@ -67,13 +54,9 @@ else {
             const file = join(configHome, "opencode", "agent", `${agent}.md`);
             const copy = join(SKILL, "agents", `${agent}.md`);
             const notLink = lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() !== true;
-            let same = false;
-            try {
-                same = readFileSync(file).equals(readFileSync(copy));
-            }
-            catch {
-                same = false;
-            }
+            const installed = notLink ? readIfFile(file) : null;
+            const current = readIfFile(copy);
+            const same = installed !== null && current !== null && installed.equals(current);
             report(`agent ${agent} is the current version, not a link (install.sh updates it)`, notLink && same);
         }
         const endpoint = config.DS_MODEL_ENDPOINT || providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "");

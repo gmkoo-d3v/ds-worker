@@ -1,6 +1,7 @@
 // The direct role: one chat request to an OpenAI-compatible endpoint. Nothing
 // here calls OpenCode, so it keeps working when that CLI changes.
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { jqString, parseJson, readIfFile } from "./io.mts";
 import type { Parsed } from "./opencode-cli.mts";
 
 function at(value: unknown, key: string): unknown {
@@ -9,17 +10,26 @@ function at(value: unknown, key: string): unknown {
     : null;
 }
 
+function asObject<T>(value: unknown): T | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as T) : null;
+}
+
+type Reply = { choices?: unknown; usage?: unknown; error?: unknown; detail?: unknown };
+type Choice = { message?: unknown; finish_reason?: unknown };
+type Message = { content?: unknown };
+
 // The provider's baseURL in opencode.jsonc, which allows comments and trailing
 // commas; both are stripped outside string literals so "http://host" survives.
 export function providerBaseUrl(provider: string): string {
   const home = process.env.HOME ?? "";
   const cfg = `${process.env.XDG_CONFIG_HOME || `${home}/.config`}/opencode/opencode.jsonc`;
-  if (!statSync(cfg, { throwIfNoEntry: false })?.isFile()) return "";
-  const text = readFileSync(cfg, "utf8")
+  const buffer = readIfFile(cfg);
+  if (buffer === null) return "";
+  const text = buffer.toString("utf8")
     .replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_, quoted: string | undefined) => quoted ?? "")
     .replace(/("(?:\\.|[^"\\])*")|,(\s*[\]}])/g, (_, quoted: string | undefined, close: string | undefined) => quoted ?? close ?? "");
   let doc: unknown;
-  try { doc = JSON.parse(text); } catch { return ""; }
+  try { doc = parseJson(text); } catch { return ""; }
   const first = at(at(at(at(doc, "providers"), provider), "settings"), "baseURL");
   const second = at(at(at(at(doc, "provider"), provider), "options"), "baseURL");
   const chosen = first === null || first === undefined || first === false ? second : first;
@@ -63,37 +73,27 @@ function firstTruthy(...values: unknown[]): unknown {
   return values[values.length - 1];
 }
 
-function jqToString(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (value === null) return "null";
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  return JSON.stringify(value);
-}
-
 // The reply in the shape ds-worker builds from an OpenCode run; tolerates a body
 // that is empty or not JSON.
 export function parseReply(body: string, http: string, curlError: string): Parsed {
   let parsed: unknown;
-  try { parsed = JSON.parse(body); } catch { parsed = null; }
-  const $body: Record<string, unknown> =
-    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  const choices = at($body, "choices");
-  const first = Array.isArray(choices) ? choices[0] : null;
-  const $choice: Record<string, unknown> =
-    typeof first === "object" && first !== null && !Array.isArray(first) ? first as Record<string, unknown> : {};
-  const content = at(at($choice, "message"), "content");
+  try { parsed = parseJson(body); } catch { parsed = null; }
+  const $body = asObject<Reply>(parsed) ?? {};
+  const first = Array.isArray($body.choices) ? $body.choices[0] : null;
+  const $choice = asObject<Choice>(first) ?? {};
+  const content = asObject<Message>($choice.message)?.content;
   const text = (typeof content === "string" ? content : "").replace(/^\s+/, "").replace(/\s+$/, "");
   const tokens = $body.usage ?? null;
-  const finishReason = at($choice, "finish_reason");
-  const error = at($body, "error");
+  const finishReason = $choice.finish_reason;
+  const error = $body.error;
   let errors: string[];
   if (!http.startsWith("2")) {
-    const reason = firstTruthy(at(error, "message"), at($body, "detail"), body + curlError);
-    errors = [`HTTP ${http}: ${jqToString(reason).slice(0, 500)}`];
+    const reason = firstTruthy(asObject<{ message?: unknown }>(error)?.message, $body.detail, body + curlError);
+    errors = [`HTTP ${http}: ${[...jqString(reason)].slice(0, 500).join("")}`];
   } else if (error !== null && error !== undefined && error !== false) {
-    errors = [jqToString(firstTruthy(at(error, "message"), error))];
+    errors = [jqString(firstTruthy(asObject<{ message?: unknown }>(error)?.message, error))];
   } else if (text === "" || finishReason === "length" || finishReason === "content_filter") {
-    const shown = finishReason === null || finishReason === undefined || finishReason === false ? "none" : jqToString(finishReason);
+    const shown = finishReason === null || finishReason === undefined || finishReason === false ? "none" : jqString(finishReason);
     errors = [`no complete reply (finish_reason: ${shown})`];
   } else {
     errors = [];
