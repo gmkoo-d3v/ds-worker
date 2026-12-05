@@ -41,9 +41,14 @@ export STUB_RUN='touch "$(printf "\356\200\200")" "$(printf "\360\237\232\200")"
 ds worker --json --quiet x
 check "changed_files are in byte order" [ "$(field '.changed_files | map(explode[0]) | tojson')" = '[57344,128640]' ]
 git clean -fdq; export STUB_RUN=""
-TMPDIR="$TMP/none" ds worker --worktree --quiet x
+TMPDIR="$TMP/none" DS_WORKER_SANDBOX=off ds worker --worktree --quiet x
 check "a run that cannot start leaves no worktree and no stack trace" \
   eval '[ "$RC" -eq 2 ] && [ "$(git worktree list | wc -l)" -eq 1 ] && no_trace "$TMP/stderr"'
+if [ "$(uname)" = Darwin ]; then
+  TMPDIR="$TMP/none" DS_WORKER_SANDBOX=on ds worker --worktree --quiet x
+  check "a sandbox that cannot be prepared: exit 3, no worktree, no stack trace" \
+    eval '[ "$RC" -eq 3 ] && [ "$(git worktree list | wc -l)" -eq 1 ] && no_trace "$TMP/stderr"'
+fi
 cd "$TMP" || exit 1
 
 # ---- output ----

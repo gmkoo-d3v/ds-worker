@@ -438,7 +438,11 @@ async function main(): Promise<void> {
     if (options.role === "worker" && options.config.DS_WORKER_SANDBOX === "on") {
       const provider = options.model.split("/")[0] ?? "";
       const endpoint = options.config.DS_MODEL_ENDPOINT || providerBaseUrl(provider) || "https://provider.invalid";
-      sandbox = sandboxPaths(options.dir, stateDir, endpoint);
+      try {
+        sandbox = sandboxPaths(options.dir, stateDir, endpoint);
+      } catch (error) {
+        throw new Refusal(`the worker sandbox could not be applied (${error instanceof Error ? error.message : String(error)}); set DS_WORKER_SANDBOX=off to run without it`, 3);
+      }
       const probe = sandboxCommand(["/usr/bin/true"], sandbox);
       const check = spawnSync(probe[0] ?? "", probe.slice(1), { encoding: "utf8", maxBuffer: Infinity });
       if (check.status !== 0) {
