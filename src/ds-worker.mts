@@ -1,7 +1,10 @@
 // ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
+import { spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import { baseCommit, changedFiles, snapshot } from "./changes.mts";
+import type { Snapshot } from "./changes.mts";
 import { configPath, loadConfig } from "./config.mts";
 import type { Key } from "./config.mts";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mts";
@@ -367,15 +370,72 @@ async function main(): Promise<void> {
   delete process.env.CDPATH;
   delete process.env.OPENCODE_CONFIG_CONTENT;
   const options = await parseArgs(process.argv.slice(2));
-  const runs = join(resolve(options.config.DS_STATE_DIR), "runs");
+  const stateDir = resolve(options.config.DS_STATE_DIR);
+  const runs = join(stateDir, "runs");
   mkdirSync(runs, { recursive: true, mode: 0o700 });
   chmodSync(runs, 0o700);
   const now = new Date();
-  const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
-  const log = join(runs, `${stamp}-${process.pid}-${options.role}`);
+  const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}-${process.pid}`;
+  const log = join(runs, `${stamp}-${options.role}`);
   const raw = options.role === "direct" ? `${log}.json` : `${log}.ndjson`;
   const err = `${log}.stderr`;
-  const run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err });
+  let top = "";
+  let base = "";
+  let before: Snapshot | null = null;
+  let checkout = "";
+  let worktreeDir = "";
+  let run: Run;
+  try {
+    if (options.role === "worker") {
+      if (options.worktree) {
+        const prefixRun = spawnSync("git", ["-C", options.dir, "rev-parse", "--show-prefix"], { encoding: "utf8", maxBuffer: Infinity });
+        if (prefixRun.status !== 0) throw new Refusal("--worktree needs a git repository");
+        const prefix = prefixRun.stdout.replace(/\n$/, "");
+        const status = spawnSync("git", ["-C", options.dir, "status", "--porcelain"], { encoding: "utf8", maxBuffer: Infinity });
+        if (status.stdout !== "" && !options.quiet) {
+          process.stderr.write(`ds-worker: uncommitted changes in ${options.dir} are not part of the worktree\n`);
+        }
+        checkout = options.dir;
+        worktreeDir = join(stateDir, "worktrees", stamp);
+        const added = spawnSync("git", ["-C", options.dir, "worktree", "add", "--quiet", "--detach", worktreeDir, "HEAD"], { stdio: ["ignore", "pipe", "inherit"], maxBuffer: Infinity });
+        if (added.stdout.length > 0) process.stderr.write(added.stdout);
+        if (added.status !== 0) throw new Refusal("could not create the worktree");
+        let dir: string;
+        try { dir = realpathSync(join(worktreeDir, prefix)); } catch { throw new Refusal(`${prefix} is not in the last commit`); }
+        if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Refusal(`${prefix} is not in the last commit`);
+        options.dir = dir;
+      }
+      const here = realpathSync(options.dir);
+      let home = "";
+      try { home = realpathSync(process.env.HOME ?? ""); } catch {}
+      if (here === "/" || (home !== "" && here === home)) {
+        throw new Refusal(`refusing to run a writing worker with --dir ${options.dir}`);
+      }
+      const toplevel = spawnSync("git", ["-C", options.dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", maxBuffer: Infinity });
+      if (toplevel.status === 0) {
+        top = toplevel.stdout.replace(/\n$/, "");
+        base = baseCommit(top);
+        before = snapshot(top, base);
+      }
+    }
+    run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err });
+    if (options.role === "worker") {
+      if (top !== "" && before !== null) run.changed = changedFiles(before, snapshot(top, base));
+      if (options.verify !== "" && run.code === 0) {
+        if (!options.quiet) process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
+        const verify = await runWithWatchdog(["bash", "-c", `exec 2>&1; ${options.verify}`], { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+        rmSync(`${log}.verify.stderr`, { force: true });
+        run.verifyRc = verify.code;
+        run.givenUp = verify.givenUp;
+      }
+    }
+  } catch (error) {
+    // die(): a refusal after the worktree was created leaves nothing behind.
+    if (error instanceof Refusal && worktreeDir !== "") {
+      spawnSync("git", ["-C", checkout, "worktree", "remove", "--force", worktreeDir], { stdio: "ignore" });
+    }
+    throw error;
+  }
   const result = report(options, run, { raw, err, verify: `${log}.verify` });
 
   if (options.json) {

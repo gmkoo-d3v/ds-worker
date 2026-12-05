@@ -14,6 +14,11 @@ work 'perl -pi -e s/mine/MINE/ edited'; changed "a second edit of the same size,
 work 'rm gone; git mv moved renamed'; changed "deleted and renamed files" '["gone","moved","renamed"]'
 work 'echo 1 >"한글 이름"' --dir sub; changed "names with spaces and Korean, from a subfolder" '["sub/한글 이름"]'
 work 'git commit -qam w';             changed "a commit by the worker" '["(the worker made a commit)"]'
+work 'n=$(printf "%0200d" 0); seq 1 6000 | sed "s/^/$n/" | xargs touch'
+check "a change of 6000 files is listed whole" [ "$(field '.changed_files | length')" = 6000 ]
+git clean -fdq
+work 'echo 1 >"(the worker made a commit)"'; changed "a file named like the note about a commit" '["(the worker made a commit)"]'
+git clean -fdq
 mkdir "$TMP/plain"; work 'echo 1 >f' --dir "$TMP/plain"; changed "unknown outside git" null
 
 cd "$TMP" || exit 1; work '' --dir work --verify 'pwd; echo fine'; cd work || exit 1

@@ -1,0 +1,50 @@
+// What a writing run changed.
+import { spawnSync } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+// HEAD, or the empty tree when there is no commit yet.
+export function baseCommit(top) {
+    const head = spawnSync("git", ["-C", top, "rev-parse", "-q", "--verify", "HEAD"], { encoding: "utf8", maxBuffer: Infinity });
+    if (head.status === 0)
+        return head.stdout.replace(/\n$/, "");
+    const empty = spawnSync("git", ["-C", top, "hash-object", "-t", "tree", "--stdin"], { encoding: "utf8", input: "", maxBuffer: Infinity });
+    return empty.stdout.replace(/\n$/, "");
+}
+// One "size ctime" per file that differs from base or is untracked, and the
+// head. Compared before and after, it also shows a second edit to a file that
+// was already modified, which `git status` cannot.
+export function snapshot(top, base) {
+    const diff = spawnSync("git", ["-C", top, "diff", "--name-only", "--no-renames", "-z", base], { maxBuffer: Infinity });
+    const untracked = spawnSync("git", ["-C", top, "ls-files", "-z", "-o", "--exclude-standard"], { maxBuffer: Infinity });
+    const out = Buffer.concat([diff.stdout, untracked.stdout]);
+    const files = new Map();
+    let start = 0;
+    for (let i = 0; i <= out.length; i += 1) {
+        if (i < out.length && out[i] !== 0)
+            continue;
+        if (i > start) {
+            const path = out.subarray(start, i).toString("utf8");
+            const stat = lstatSync(join(top, path), { bigint: true, throwIfNoEntry: false });
+            files.set(path, stat === undefined ? "deleted" : `${stat.size} ${stat.ctimeNs}`);
+        }
+        start = i + 1;
+    }
+    const head = spawnSync("git", ["-C", top, "rev-parse", "-q", "--verify", "HEAD"], { encoding: "utf8", maxBuffer: Infinity });
+    return { head: head.status === 0 ? head.stdout.replace(/\n$/, "") : "", files };
+}
+// Every path whose entry differs or exists on one side only, and the commit
+// note when the heads differ.
+export function changedFiles(before, after) {
+    const changed = new Set();
+    for (const [path, entry] of before.files) {
+        if (after.files.get(path) !== entry)
+            changed.add(path);
+    }
+    for (const path of after.files.keys()) {
+        if (!before.files.has(path))
+            changed.add(path);
+    }
+    if (before.head !== after.head)
+        changed.add("(the worker made a commit)");
+    return [...changed].sort();
+}

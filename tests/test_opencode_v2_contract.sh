@@ -17,7 +17,7 @@ done
 check "a writing agent does not pass as read-only" [ "$(oc_check_agent ds-worker "$TMP" read-only)" != ok ]
 
 help="$(opencode run --help 2>&1)"
-for flag in $(grep 'ARGS+\?=(' "$SKILL/bin/ds-worker" | grep -Eo -- '--[a-z][a-z-]*' | sort -u); do
+for flag in $(grep -E 'args(\.push\(| = \[)' "$SKILL/lib/ds-worker.mjs" | grep -Eo -- '--[a-z][a-z-]*' | sort -u); do
   check "opencode run still has $flag" grep -Eq -- "(^|[ ,])$flag( |,|\$)" <<<"$help"
 done
 check "opencode models prints provider/model rows" grep -Eq '^[^/ ]+/[^ ]+$' <<<"$(opencode models 2>/dev/null)"
