@@ -104,9 +104,18 @@ A `worker` run starts `opencode run` and `--verify` through `sandbox-exec` with 
 `~/.local/share/opencode` and `~/.cache/opencode` hold programs and plugins that OpenCode runs later outside any
 sandbox, and stay closed. Credentials are still found there (measured on v2.4.4). Sessions of sandboxed runs live in
 that folder, so a worker cannot continue a session that an unsandboxed role started, and the other way round.
-OpenCode installs npm plugins (`"plugins"` in `opencode.jsonc`) into its cache when it starts; inside the sandbox the
-registry cannot be reached, and each run waited 70 s and then ran without them. ds-worker copies the user's installed
-plugins (`~/.cache/opencode/npm`) into the sandbox's cache before each run, with `rsync --delete` (about 1 s).
+The cache (`~/.cache/opencode`: OpenCode's programs and the npm plugins it installed) is not moved: the sandbox reads
+it and cannot write it. A copy would have to be refreshed from outside, through a folder the sandbox can change (an
+independent review showed `rsync --delete` following a link planted there and deleting another folder's files).
+
+What else the profile closes, because something outside the sandbox acts on it later:
+- the repository's `.git` entry, its `config`, `config.worktree` and `hooks` (also in the main repository of a linked
+  worktree): ds-worker lists the changes with `git` outside the sandbox, and a planted `core.fsmonitor` ran there
+  (measured). ds-worker's own `git` calls also pass `core.fsmonitor=false`, `core.hooksPath=/dev/null`,
+  `--no-ext-diff` and `--no-textconv`, which is the only wall with `DS_WORKER_SANDBOX=off`.
+- the port of OpenCode's background service (`opencode service status`, read when the run starts): it runs agents for
+  whoever asks on localhost, and `GET /session` answered without a password (measured). Other local ports stay open:
+  OpenCode's private server needs localhost, on a port that cannot be chosen.
 
 ## One refused tool call ends the run
 

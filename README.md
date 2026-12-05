@@ -97,7 +97,7 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 ## Safety
 
 - `explorer`, `reviewer` and `critic` cannot edit files or run commands. ds-worker checks this before every run. It refuses to start if a project has loosened the limits.
-- `worker` **can run commands** with your user's rights. On macOS it runs inside a sandbox (`sandbox-exec`): it can write only in its folder, the temporary folders and ds-worker's own OpenCode folder, and reach only this computer and the model server's port. It can still read what you can read, and a hosted model on port 443 opens most of the web. On Linux there is no sandbox: do not use it on code you do not trust.
+- `worker` **can run commands** with your user's rights. On macOS it runs inside a sandbox (`sandbox-exec`): it can write only in its folder, the temporary folders and ds-worker's own OpenCode folder, and reach only this computer and the model server's port. Its repository's `.git` config and hooks stay closed, and so does OpenCode's background service. It can still read what you can read and reach other services on this computer, and a hosted model on port 443 opens most of the web. On Linux there is no sandbox: do not use it on code you do not trust.
 - When you cancel a run or it reaches a time limit, ds-worker also stops what the run started. If it cannot confirm that, it says so.
 - Logs of what the model wrote, read and ran are in `~/.local/state/ds-worker/runs`. Only you can read them.
 

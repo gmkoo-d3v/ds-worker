@@ -73,7 +73,7 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
       console.log("--    worker sandbox: off");
     } else if (config.DS_WORKER_SANDBOX === "on") {
       try {
-        const paths = sandboxPaths(resolve(callerDir()), resolve(callerDir(), config.DS_STATE_DIR), workerEndpoint(config, config.DS_MODEL));
+        const paths = sandboxPaths(resolve(callerDir()), resolve(callerDir(), config.DS_STATE_DIR), workerEndpoint(config.DS_MODEL));
         const problem = sandboxProblem(paths);
         report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (DS_WORKER_SANDBOX=off turns it off)`}`, problem === null);
       } catch (error) {

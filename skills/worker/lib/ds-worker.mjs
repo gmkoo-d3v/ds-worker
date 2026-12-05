@@ -1,15 +1,15 @@
 // ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { baseCommit, changedFiles, snapshot } from "./changes.mjs";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
-import { callerDir, headLines, onPath, tailLines } from "./io.mjs";
+import { callerDir, headLines, onPath, readIfFile, tailLines } from "./io.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mjs";
-import { sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, seedPluginCache, workerEndpoint } from "./sandbox.mjs";
+import { sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
 
@@ -315,7 +315,11 @@ async function runOpenCode(options, logs, sandbox) {
     const run = await runWithWatchdog(sandbox === null ? command : sandboxCommand(command, sandbox), { cwd: options.dir, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
     let code = run.code;
     let givenUp = run.givenUp;
-    if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
+    if (sandbox !== null && sandboxRefused(code, logs.err)) {
+        givenUp = "sandbox";
+        code = 3;
+    }
+    else if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
         process.stderr.write(`ds-worker: OpenCode ignored --agent ${options.agent} and ran the UNRESTRICTED default agent: discard the result and run install.sh (stderr: ${logs.err})\n`);
         givenUp = "unrestricted";
         code = 3;
@@ -324,12 +328,20 @@ async function runOpenCode(options, logs, sandbox) {
     const stopped = givenUp === "" ? "" : stopSession(parsed.session);
     return { code, givenUp, stopped, changed: null, verifyRc: null, parsed };
 }
+// sandbox-exec exits 71 with "sandbox_apply: ..." when it cannot apply the profile, before the command starts.
+function sandboxRefused(code, stderrLog) {
+    return code === 71 && /^sandbox(_apply|-exec):/m.test(headLines(stderrLog, 5));
+}
 function report(options, run, logs, sandboxed) {
     const { parsed } = run;
     let outcome;
     let exit;
     if (run.givenUp === "unrestricted") {
         outcome = "UNRESTRICTED_AGENT";
+        exit = 3;
+    }
+    else if (run.givenUp === "sandbox") {
+        outcome = "SANDBOX_NOT_APPLIED";
         exit = 3;
     }
     else if (run.givenUp === "idle") {
@@ -459,7 +471,7 @@ async function main() {
         }
         if (options.role === "worker" && options.config.DS_WORKER_SANDBOX === "on") {
             try {
-                sandbox = sandboxPaths(options.dir, stateDir, workerEndpoint(options.config, options.model));
+                sandbox = sandboxPaths(options.dir, stateDir, workerEndpoint(options.model));
             }
             catch (error) {
                 throw new Refusal(`the worker sandbox could not be applied (${error instanceof Error ? error.message : String(error)}); set DS_WORKER_SANDBOX=off to run without it`, 3);
@@ -468,7 +480,6 @@ async function main() {
             if (problem !== null) {
                 throw new Refusal(`the worker sandbox could not be applied (${problem}); set DS_WORKER_SANDBOX=off to run without it`, 3);
             }
-            seedPluginCache(sandbox);
         }
         run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err }, sandbox);
         started = true;
@@ -480,9 +491,14 @@ async function main() {
                     process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
                 const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
                 const verify = await runWithWatchdog(sandbox === null ? command : sandboxCommand(command, sandbox), { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr`, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+                // The command's own output is in the log (2>&1); what is left here came from sandbox-exec: keep it there.
+                const launcher = readIfFile(`${log}.verify.stderr`);
+                if (launcher !== null && launcher.length > 0)
+                    appendFileSync(`${log}.verify`, launcher);
+                const refused = sandbox !== null && sandboxRefused(verify.code, `${log}.verify.stderr`);
                 rmSync(`${log}.verify.stderr`, { force: true });
                 run.verifyRc = verify.code;
-                run.givenUp = verify.givenUp;
+                run.givenUp = refused ? "sandbox" : verify.givenUp;
             }
         }
     }
@@ -517,7 +533,7 @@ async function main() {
         let summary = `--\nrole=${result.role} outcome=${result.outcome} exit=${result.exit} model=${result.model} session=${result.session} tools=${result.tools.length} raw_log=${result.raw_log}`;
         if (result.role === "worker") {
             const changed = result.changed_files === null ? "unknown (not a git repository)" : result.changed_files.join(", ");
-            summary += `\nchanged_files=${changed} dir=${result.dir}`;
+            summary += `\nchanged_files=${changed} dir=${result.dir} sandbox=${result.sandbox}`;
         }
         if (result.verify !== null)
             summary += `\nverify exit=${result.verify.exit} log=${result.verify.log}`;

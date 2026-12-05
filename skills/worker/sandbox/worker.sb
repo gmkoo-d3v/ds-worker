@@ -8,14 +8,25 @@
 (allow file-write*
   ;; the run's folder: what the worker is there to change
   (subpath (param "DIR"))
-  ;; OpenCode's log, database and cache, moved here from ~/.local/share/opencode and ~/.cache/opencode:
-  ;; those hold programs and plugins that OpenCode runs later outside any sandbox
+  ;; OpenCode's log and database, moved here from ~/.local/share/opencode. Its cache (~/.cache/opencode, programs
+  ;; and plugins that run later outside any sandbox) stays where it is and is read only here.
   (subpath (param "OPENCODE"))
   ;; $TMPDIR, and the user's temporary folder that macOS tools use whatever $TMPDIR says (mktemp, confstr)
   (subpath (param "TMP")) (subpath (param "USERTMP"))
-  ;; a linked worktree keeps its commits in the main repository's .git (/dev/null when there is none)
+  ;; a linked worktree keeps its commits in the main repository's .git
   (subpath (param "GITCOMMON"))
   (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/"))
+
+;; Git runs what its config and hooks name, and ds-worker runs git outside the sandbox after the run (and so does
+;; the user). So the repository's .git entry, config and hooks are not writable, in its own git folder and in the
+;; main repository of a linked worktree. Later rules win over the allow above.
+;; A parameter that does not apply is /var/empty/.ds-worker-none, a path that never exists.
+(deny file-write*
+  (literal (param "DOTGIT"))
+  (literal (string-append (param "GITDIR") "/config")) (literal (string-append (param "GITDIR") "/config.worktree"))
+  (subpath (string-append (param "GITDIR") "/hooks"))
+  (literal (string-append (param "GITCOMMON") "/config")) (literal (string-append (param "GITCOMMON") "/config.worktree"))
+  (subpath (string-append (param "GITCOMMON") "/hooks")))
 
 (deny network-outbound)
 (allow network-outbound
@@ -25,3 +36,6 @@
   (remote ip (string-append "*:" (param "PORT")))
   ;; name resolution, for an endpoint given by name (the resolver answers; the port rule above still decides)
   (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+;; OpenCode's background service runs outside any sandbox and runs agents for whoever asks it, without a password
+;; for some calls (measured). Its port, read at the start of the run, is closed; 1 when there is no service.
+(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))))

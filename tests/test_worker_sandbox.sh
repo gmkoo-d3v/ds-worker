@@ -2,10 +2,13 @@
 # A worker run inside the sandbox (macOS), the setting DS_WORKER_SANDBOX, and what other systems do.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 stub_opencode
-export HOME="$TMP/home" STUB_TEXT="$WORKER_REPORT" DS_MODEL_ENDPOINT=http://127.0.0.1:8888/v1
+export HOME="$TMP/home" STUB_TEXT="$WORKER_REPORT"
+# The worker's port comes from the provider OpenCode uses; DS_MODEL_ENDPOINT is for direct only.
+mkdir -p "$XDG_CONFIG_HOME/opencode"; echo '{"provider":{"local":{"options":{"baseURL":"http://127.0.0.1:8888/v1"}}}}' >"$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+export DS_MODEL_ENDPOINT=https://direct.invalid/v1
 mkdir -p "$HOME"
 # A fake sandbox-exec that cannot apply a sandbox, as inside another sandbox (exit 71).
-mkdir -p "$TMP/nosandbox"; printf '#!/bin/sh\necho "sandbox_apply: Operation not permitted" >&2\nexit 71\n' >"$TMP/nosandbox/sandbox-exec"
+mkdir -p "$TMP/nosandbox" "$TMP/late"; printf '#!/bin/sh\necho "sandbox_apply: Operation not permitted" >&2\nexit 71\n' >"$TMP/nosandbox/sandbox-exec"
 chmod +x "$TMP/nosandbox/sandbox-exec"
 
 if [ "$(uname)" != Darwin ]; then
@@ -26,6 +29,31 @@ ds worker --json --quiet x
 check "the worker cannot write next to its folder" [ ! -e "$BOX/outside" -a -e "$BOX/work/inside" ]
 check "and the result says it ran in the sandbox" [ "$RC" -eq 0 -a "$(field .sandbox)" = seatbelt ]
 check "the field comes last" [ "$(field 'keys_unsorted | last')" = sandbox ]
+ds worker x; check "the summary says so too" grep -q 'sandbox=seatbelt' "$TMP/stderr"
+
+# A git setting the worker plants must not run when ds-worker lists the changes, outside the sandbox.
+export STUB_RUN='git config core.fsmonitor "touch $BOX/escaped"'
+ds worker --quiet x; check "a planted git setting does not run (sandbox on)" [ ! -e "$BOX/escaped" ]
+DS_WORKER_SANDBOX=off ds worker --quiet x
+check "nor with the sandbox off: ds-worker's own git ignores it" [ ! -e "$BOX/escaped" ]
+git config --unset core.fsmonitor; export STUB_RUN=""
+
+# A sandbox-exec that passes the check, then fails to apply for the run or for --verify.
+cat >"$TMP/late/sandbox-exec" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >>"$TMP/sandbox-args"
+while [ "$1" = -D ] || [ "$1" = -f ]; do shift 2; done
+case "$1:${FAIL_ON:-}" in /usr/bin/true:*) exec "$@" ;; "$FAIL_ON":*) echo "sandbox_apply: Operation not permitted" >&2; exit 71 ;; esac
+exec "$@"
+FAKE
+chmod +x "$TMP/late/sandbox-exec"
+PATH="$TMP/late:$PATH" FAIL_ON=opencode ds worker --json --quiet x
+check "a sandbox that fails to apply to the run is exit 3" [ "$RC" -eq 3 -a "$(field .outcome)" = SANDBOX_NOT_APPLIED ]
+PATH="$TMP/late:$PATH" FAIL_ON=bash ds worker --json --quiet --verify true x
+check "for --verify too, and its log keeps the reason" \
+  eval '[ "$RC" -eq 3 ] && grep -q sandbox_apply "$(field .verify.log)"'
+rm -f "$TMP/sandbox-args"; PATH="$TMP/late:$PATH" ds worker --quiet x
+check "the worker's port is the provider's, not DS_MODEL_ENDPOINT's" grep -q 'PORT=8888' "$TMP/sandbox-args"
 export STUB_RUN=""
 ds worker --json --quiet --verify 'touch "$BOX/outside2"' x
 check "--verify runs in the sandbox too" [ "$RC" -eq 5 -a ! -e "$BOX/outside2" ]
