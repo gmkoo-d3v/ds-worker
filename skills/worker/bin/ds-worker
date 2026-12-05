@@ -34,6 +34,7 @@
 set -euo pipefail
 
 SELF="$(perl -MCwd=realpath -e 'print realpath(shift)' "${BASH_SOURCE[0]}")"
+case "${1:-}" in direct) exec node "${SELF%/bin/*}/lib/ds-worker.mjs" "$@" ;; esac   # ported to TypeScript
 for lib in config process-watchdog opencode-cli direct-call; do . "${SELF%/bin/*}/lib/$lib.sh"; done
 ds_load_config
 unset CDPATH OPENCODE_CONFIG_CONTENT   # a `cd` that prints; settings the agent check cannot see

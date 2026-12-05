@@ -6,6 +6,9 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// The reply in the shape ds-worker builds from a run.
+export type Parsed = { session: string | null; tools: string[]; tokens: unknown; text: string; errors: string[] };
+
 // OpenCode commands that answer at once, or have hung.
 export function opencode(args: string[], cwd?: string): { ok: boolean; stdout: string } {
   const dir = mkdtempSync(join(tmpdir(), "oc-"));

@@ -42,3 +42,71 @@ export function authConfig(keyEnv) {
     const escaped = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     return `header = "Authorization: Bearer ${escaped}"`;
 }
+const SYSTEM = "You are a read-only analyst working for a supervisor. You have no tools: you cannot open files, run commands or browse. Everything you may rely on is in the user message, including any attached files. Quote file paths and lines exactly as given. If the material does not establish something, say so explicitly instead of guessing.";
+export function directRequest(model, prompt, files) {
+    let user = `[supervisor task | role=direct | no tools]\n\n${prompt}`;
+    for (const file of files) {
+        user += `\n\n--- attached file: ${file} ---\n\`\`\`\n${readFileSync(file, "utf8")}\n\`\`\``;
+    }
+    return JSON.stringify({
+        model,
+        stream: false,
+        messages: [
+            { role: "system", content: SYSTEM },
+            { role: "user", content: user },
+        ],
+    });
+}
+// jq's //: the first value that is neither null nor false.
+function firstTruthy(...values) {
+    for (const value of values) {
+        if (value !== null && value !== undefined && value !== false)
+            return value;
+    }
+    return values[values.length - 1];
+}
+function jqToString(value) {
+    if (typeof value === "string")
+        return value;
+    if (value === null)
+        return "null";
+    if (typeof value === "number" || typeof value === "boolean")
+        return String(value);
+    return JSON.stringify(value);
+}
+// The reply in the shape ds-worker builds from an OpenCode run; tolerates a body
+// that is empty or not JSON.
+export function parseReply(body, http, curlError) {
+    let parsed;
+    try {
+        parsed = JSON.parse(body);
+    }
+    catch {
+        parsed = null;
+    }
+    const $body = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : {};
+    const choices = at($body, "choices");
+    const first = Array.isArray(choices) ? choices[0] : null;
+    const $choice = typeof first === "object" && first !== null && !Array.isArray(first) ? first : {};
+    const content = at(at($choice, "message"), "content");
+    const text = (typeof content === "string" ? content : "").replace(/^\s+/, "").replace(/\s+$/, "");
+    const tokens = $body.usage ?? null;
+    const finishReason = at($choice, "finish_reason");
+    const error = at($body, "error");
+    let errors;
+    if (!http.startsWith("2")) {
+        const reason = firstTruthy(at(error, "message"), at($body, "detail"), body + curlError);
+        errors = [`HTTP ${http}: ${jqToString(reason).slice(0, 500)}`];
+    }
+    else if (error !== null && error !== undefined && error !== false) {
+        errors = [jqToString(firstTruthy(at(error, "message"), error))];
+    }
+    else if (text === "" || finishReason === "length" || finishReason === "content_filter") {
+        const shown = finishReason === null || finishReason === undefined || finishReason === false ? "none" : jqToString(finishReason);
+        errors = [`no complete reply (finish_reason: ${shown})`];
+    }
+    else {
+        errors = [];
+    }
+    return { session: null, tools: [], tokens, text, errors };
+}

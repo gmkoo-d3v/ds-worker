@@ -1,0 +1,134 @@
+// Runs one command under two limits and never leaves it running behind us.
+import { spawn, spawnSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { closeSync, openSync, statSync } from "node:fs";
+import { constants } from "node:os";
+
+export type GivenUp = "" | "idle" | "max-runtime" | "interrupted";
+export type Limits = { idle: number; max: number; progress: number }; // seconds, 0 = off
+
+// The given pids and everything they started. OpenCode puts its server and each
+// shell in their own process groups, so killing a group would miss them.
+function processTree(roots: number[]): number[] {
+  const run = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", maxBuffer: Infinity });
+  if (run.status !== 0 || typeof run.stdout !== "string") return [];
+  const parent = new Map<number, number>();
+  for (const line of run.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (match) parent.set(Number(match[1]), Number(match[2]));
+  }
+  const root = new Set(roots);
+  const tree: number[] = [];
+  for (const pid of parent.keys()) {
+    let p = pid;
+    while (p > 1 && !root.has(p)) {
+      const next = parent.get(p);
+      if (next === undefined) { p = 0; break; }
+      p = next;
+    }
+    if (root.has(p)) tree.push(pid);
+  }
+  return tree;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function runWithWatchdog(
+  command: string[],
+  at: { cwd: string; stdout: string; stderr: string; input?: string },
+  limits: Limits,
+): Promise<{ code: number; givenUp: GivenUp }> {
+  const outFd = openSync(at.stdout, "w");
+  const errFd = openSync(at.stderr, "w");
+  let child: ChildProcess;
+  try {
+    child = spawn(command[0] ?? "", command.slice(1), {
+      cwd: at.cwd,
+      detached: true,
+      stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
+      env: { ...process.env, PWD: at.cwd },
+    });
+  } finally {
+    closeSync(outFd);
+    closeSync(errFd);
+  }
+  if (at.input !== undefined && child.stdin) {
+    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE") throw error;
+    });
+    child.stdin.end(at.input);
+  }
+
+  let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  let spawnFailed = false;
+  let notify = (): void => {};
+  const exitedPromise = new Promise<void>((resolve) => { notify = resolve; });
+  child.on("exit", (code, signal) => {
+    exited = true;
+    exitCode = code;
+    exitSignal = signal;
+    notify();
+  });
+  child.on("error", () => {
+    spawnFailed = true;
+    exited = true;
+    notify();
+  });
+
+  // An object, so that the type check sees the change the signal handler makes.
+  const state: { givenUp: GivenUp } = { givenUp: "" };
+  const interrupt = (): void => { state.givenUp = "interrupted"; };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  process.on("SIGHUP", interrupt);
+  try {
+    const start = Date.now();
+    let active = start;
+    let beat = start;
+    let last = "";
+    while (!exited) {
+      const size = String(statSync(at.stdout).size);
+      if (size !== last) { last = size; active = Date.now(); }
+      if (state.givenUp === "") {
+        if (limits.max > 0 && (Date.now() - start) / 1000 >= limits.max) state.givenUp = "max-runtime";
+        else if (limits.idle > 0 && (Date.now() - active) / 1000 >= limits.idle) state.givenUp = "idle";
+      }
+      if (state.givenUp !== "") {
+        // TERM lets OpenCode close its own server and shells; KILL takes what is
+        // left, including anything the survivors started meanwhile.
+        const pid = child.pid;
+        if (pid !== undefined) {
+          const tree = processTree([pid]);
+          if (tree.length === 0) process.stderr.write("ds-worker: cannot list processes here: check that OpenCode has really stopped\n");
+          try { process.kill(pid, "SIGTERM"); } catch {}
+          for (let i = 0; i < 30 && !exited; i += 1) await sleep(100);
+          const treeAgain = processTree(tree);
+          try { process.kill(-pid, "SIGKILL"); } catch {}
+          try { process.kill(pid, "SIGKILL"); } catch {}
+          for (const p of tree) { try { process.kill(p, "SIGKILL"); } catch {} }
+          for (const p of treeAgain) { try { process.kill(p, "SIGKILL"); } catch {} }
+        }
+        break;
+      }
+      if (limits.progress > 0 && (Date.now() - beat) / 1000 >= limits.progress) {
+        beat = Date.now();
+        process.stderr.write(`ds-worker: still running after ${Math.floor((Date.now() - start) / 1000)}s\n`);
+      }
+      await sleep(200);
+    }
+    if (state.givenUp !== "") await exitedPromise;
+    let code: number;
+    if (spawnFailed) code = 127;
+    else if (exitSignal !== null) code = 128 + (constants.signals[exitSignal] ?? 0);
+    else code = exitCode ?? 127;
+    if (state.givenUp === "interrupted") return { code: 130, givenUp: state.givenUp };
+    if (state.givenUp !== "") return { code: 124, givenUp: state.givenUp };
+    return { code, givenUp: state.givenUp };
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
+    process.off("SIGHUP", interrupt);
+  }
+}

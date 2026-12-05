@@ -1,0 +1,401 @@
+// ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { configPath, loadConfig } from "./config.mjs";
+import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
+import { runWithWatchdog } from "./process-watchdog.mjs";
+const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
+subagent). The caller is the supervisor: what this prints is a claim to verify.
+
+  ds-worker <role> [options] "<prompt>"        ("-" reads the prompt from stdin)
+
+roles:
+  explorer   read-only: map code, repeat a search, gather candidates
+  reviewer   read-only: diagnose a log, a stack trace, a diff
+  worker     make a tightly specified change (edits files, runs commands)
+  critic     audit a document with DS_MODEL_CRITIC, a different model
+  direct     one chat request: no OpenCode, no tools, only what --file gives it
+
+options:
+  --file <path>         attach a file (repeatable)
+  --model <prov/model>  use this model for this call
+  --max-runtime <sec>   give the run up after this long (--timeout is the same)
+  --json                print the result as one JSON object
+  --quiet               no notices on stderr, only errors
+  --progress-interval <sec>  say that it is still running this often (default 300, 0 = never)
+not for direct:
+  --dir <path>          where the agent works (default: the current directory)
+  --variant <name>      the provider's reasoning effort (high, max, ...)
+  --session <id>        continue an earlier session
+  --continue            continue the last session
+  --raw                 print the raw event stream
+  --idle-timeout <sec>  give the run up after this long without output
+worker only:
+  --verify <command>    run this in --dir afterwards and report its real result
+  --worktree            work in a new git worktree of --dir's last commit
+
+exit: 0 done, 1 failed, 2 not started, 3 sandbox not applied, 4 no final
+  report, 5 --verify failed, 124 a time limit ended it, 130 it was cancelled
+`;
+class Refusal extends Error {
+}
+function usage() {
+    process.stderr.write(USAGE);
+    throw new Refusal("");
+}
+function onPath(tool) {
+    return (process.env.PATH ?? "").split(delimiter).some((folder) => {
+        const file = join(folder || ".", tool);
+        if (!statSync(file, { throwIfNoEntry: false })?.isFile())
+            return false;
+        try {
+            accessSync(file, constants.X_OK);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    });
+}
+const pad2 = (value) => String(value).padStart(2, "0");
+// What `head -n` or `tail -n` prints of a file.
+function lines(file, count, from) {
+    const all = readFileSync(file, "utf8").split(/(?<=\n)/);
+    return (from === "start" ? all.slice(0, count) : all.slice(-count)).join("");
+}
+async function parseArgs(argv) {
+    const config = loadConfig();
+    if (argv.length === 0)
+        usage();
+    const roleArg = argv[0] ?? "";
+    if (roleArg === "-h" || roleArg === "--help")
+        usage();
+    let agent;
+    let access;
+    let patterns;
+    switch (roleArg) {
+        case "explorer":
+            agent = "ds-explorer";
+            access = "read-only";
+            patterns = ["### SUMMARY", "### FINDINGS", "### SEARCH COVERAGE", "### GAPS"];
+            break;
+        case "reviewer":
+            agent = "ds-reviewer";
+            access = "read-only";
+            patterns = ["### VERDICT", "### LITERAL EVIDENCE", "### ROOT CAUSE CANDIDATES", "### INSUFFICIENT"];
+            break;
+        case "worker":
+            agent = "ds-worker";
+            access = "write";
+            patterns = ["### STATUS", "### CHANGES", "### VERIFICATION", "### NOT DONE", "### RISKS"];
+            break;
+        case "critic":
+            agent = "doc-critic";
+            access = "read-only";
+            patterns = ["VERDICT:[ \\t]*(PASS|FIX_NEEDED)[ \\t\\r]*(\\n|$)"];
+            break;
+        case "direct":
+            agent = "";
+            access = "read-only";
+            patterns = [];
+            break;
+        default:
+            throw new Refusal(`unknown role '${roleArg}' (expected: explorer | reviewer | worker | critic | direct)`);
+    }
+    const role = roleArg;
+    let model = role === "critic" ? config.DS_MODEL_CRITIC : config.DS_MODEL;
+    let dir = process.cwd();
+    let variant = "";
+    let session = "";
+    let verify = "";
+    let worktree = false;
+    let json = false;
+    let raw = false;
+    let cont = false;
+    let quiet = false;
+    let progress = "300";
+    const files = [];
+    let prompt = "";
+    let idleTimeout = config.DS_IDLE_TIMEOUT;
+    let maxRuntime = config.DS_MAX_RUNTIME;
+    let index = 1;
+    while (index < argv.length) {
+        const arg = argv[index] ?? "";
+        const value = argv[index + 1] ?? "";
+        if (role === "direct" && ["--dir", "--variant", "--session", "--continue", "--raw", "--idle-timeout"].includes(arg)) {
+            throw new Refusal(`direct: ${arg} does not apply: there is no OpenCode process and no session`);
+        }
+        if ((arg === "--verify" || arg === "--worktree") && role !== "worker") {
+            throw new Refusal(`${arg} is for the worker role`);
+        }
+        if (value === "" && ["--file", "--model", "--max-runtime", "--timeout", "--dir", "--variant", "--session", "--idle-timeout", "--verify", "--progress-interval"].includes(arg)) {
+            throw new Refusal(`${arg} needs a value`);
+        }
+        switch (arg) {
+            case "--file":
+                if (!statSync(value, { throwIfNoEntry: false })?.isFile())
+                    throw new Refusal(`--file ${value} does not exist`);
+                files.push(value.startsWith("/") ? value : `${process.cwd()}/${value}`);
+                index += 1;
+                break;
+            case "--model":
+                model = value;
+                index += 1;
+                break;
+            case "--max-runtime":
+            case "--timeout":
+                maxRuntime = value;
+                index += 1;
+                break;
+            case "--dir":
+                dir = value;
+                index += 1;
+                break;
+            case "--variant":
+                variant = value;
+                index += 1;
+                break;
+            case "--session":
+                session = value;
+                index += 1;
+                break;
+            case "--idle-timeout":
+                idleTimeout = value;
+                index += 1;
+                break;
+            case "--verify":
+                verify = value;
+                index += 1;
+                break;
+            case "--worktree":
+                worktree = true;
+                break;
+            case "--continue":
+                cont = true;
+                break;
+            case "--raw":
+                raw = true;
+                json = false;
+                break;
+            case "--progress-interval":
+                progress = value;
+                index += 1;
+                break;
+            case "--no-serve":
+            case "--recover-readonly":
+            case "--no-recover-readonly": break;
+            case "--json":
+                json = true;
+                raw = false;
+                break;
+            case "--quiet":
+                quiet = true;
+                break;
+            case "-h":
+            case "--help": usage();
+            case "--": {
+                const rest = argv.slice(index + 1).join(" ");
+                prompt = prompt === "" ? rest : `${prompt} ${rest}`;
+                index = argv.length;
+                continue;
+            }
+            case "-":
+                prompt = await new Promise((resolveStdin) => {
+                    const chunks = [];
+                    process.stdin.on("data", (chunk) => { chunks.push(chunk); });
+                    process.stdin.on("end", () => resolveStdin(Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").replace(/\n+$/, "")));
+                });
+                break;
+            default:
+                if (arg.startsWith("-"))
+                    throw new Refusal(`unknown option '${arg}'`);
+                prompt = prompt === "" ? arg : `${prompt} ${arg}`;
+                break;
+        }
+        index += 1;
+    }
+    if (prompt === "")
+        throw new Refusal("no prompt given");
+    if (model === "" && role !== "critic") {
+        throw new Refusal(`no model configured: set DS_MODEL=<provider/model> in ${configPath} (install.sh --model does it), or pass --model`);
+    }
+    if (!/^\d*$/.test(idleTimeout) || !/^\d*$/.test(maxRuntime) || !/^\d*$/.test(progress)) {
+        throw new Refusal("time limits must be whole seconds");
+    }
+    if (!(Number(maxRuntime) > 0))
+        throw new Refusal("--max-runtime must be greater than zero");
+    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory())
+        throw new Refusal("--dir does not exist");
+    dir = resolve(dir);
+    for (const tool of ["curl", ...(agent ? ["opencode"] : [])]) {
+        if (!onPath(tool))
+            throw new Refusal(`${tool} not found on PATH`);
+    }
+    return {
+        role, model, agent, access, report: patterns, dir, variant, session, verify,
+        worktree, json, raw, continue: cont, quiet, progress: Number(progress), files, prompt,
+        idleTimeout: Number(idleTimeout), maxRuntime: Number(maxRuntime), config,
+    };
+}
+async function runDirect(options, logs) {
+    const model = options.model;
+    if (!/^.+?\/.+$/.test(model))
+        throw new Refusal(`direct: model '${model}' must be provider/model`);
+    const slash = model.indexOf("/");
+    const provider = model.slice(0, slash);
+    const modelId = model.slice(slash + 1);
+    const endpoint = options.config.DS_MODEL_ENDPOINT || providerBaseUrl(provider);
+    if (endpoint === "") {
+        throw new Refusal(`direct: set DS_MODEL_ENDPOINT, or a baseURL for provider '${provider}' in opencode.jsonc`);
+    }
+    const auth = authConfig(options.config.DS_MODEL_API_KEY_ENV);
+    if (auth === null) {
+        throw new Refusal(`direct: DS_MODEL_API_KEY_ENV names '${options.config.DS_MODEL_API_KEY_ENV}', which is unset or not a variable name`);
+    }
+    const dir = mkdtempSync(join(tmpdir(), "ds-direct-"));
+    try {
+        for (const file of options.files) {
+            if (readFileSync(file).includes(0))
+                throw new Refusal(`direct: --file ${file} looks binary`);
+        }
+        const request = join(dir, "request");
+        writeFileSync(request, directRequest(modelId, options.prompt, options.files), { mode: 0o600 });
+        if (!options.quiet)
+            process.stderr.write(`ds-worker: role=direct model=${model} endpoint=${endpoint} raw_log=${logs.raw}\n`);
+        writeFileSync(logs.raw, "");
+        const httpFile = `${logs.log}.http`;
+        const run = await runWithWatchdog(["curl", "-q", "-gsS", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, `${endpoint.replace(/\/$/, "")}/chat/completions`], { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+        const http = readFileSync(httpFile, "utf8").replace(/\n+$/, "");
+        rmSync(httpFile, { force: true });
+        let code = run.code;
+        if (code === 0 && !http.startsWith("2"))
+            code = 1;
+        const parsed = parseReply(readFileSync(logs.raw, "utf8"), http === "" ? "000" : http, readFileSync(logs.err, "utf8"));
+        return { code, givenUp: run.givenUp, stopped: "", changed: null, verifyRc: null, parsed };
+    }
+    finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+}
+function report(options, run, logs) {
+    const { parsed } = run;
+    let outcome;
+    let exit;
+    if (run.givenUp === "unrestricted") {
+        outcome = "UNRESTRICTED_AGENT";
+        exit = 3;
+    }
+    else if (run.givenUp === "idle") {
+        outcome = "IDLE_TIMEOUT";
+        exit = 124;
+    }
+    else if (run.givenUp === "max-runtime") {
+        outcome = "MAX_RUNTIME";
+        exit = 124;
+    }
+    else if (run.givenUp === "interrupted") {
+        outcome = "INTERRUPTED";
+        exit = 130;
+    }
+    else if (run.code !== 0) {
+        outcome = "FAILED";
+        exit = 1;
+    }
+    else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || (options.role === "direct" && parsed.errors.length !== 0)) {
+        outcome = "FINAL_ARTIFACT_MISSING";
+        exit = 4;
+    }
+    else if (run.verifyRc !== null && run.verifyRc !== 0) {
+        outcome = "VERIFY_FAILED";
+        exit = 5;
+    }
+    else {
+        outcome = "CLEAN_RESULT";
+        exit = 0;
+    }
+    const status = { "0": "completed", "4": "completed_missing_final_artifact", "124": "timed_out_unknown" }[String(exit)] ?? "failed";
+    return {
+        role: options.role,
+        outcome,
+        exit,
+        wrapper_exit: exit,
+        status,
+        agent: options.agent === "" ? null : options.agent,
+        model: options.model === "" ? null : options.model,
+        dir: options.dir,
+        session: parsed.session,
+        tools: parsed.tools,
+        tokens: parsed.tokens,
+        text: parsed.text,
+        errors: parsed.errors,
+        changed_files: run.changed,
+        session_stop: run.stopped === "" ? null : run.stopped,
+        raw_log: logs.raw,
+        stderr_log: logs.err,
+        verify: run.verifyRc === null ? null : { command: options.verify, exit: run.verifyRc, log: logs.verify },
+    };
+}
+async function main() {
+    delete process.env.CDPATH;
+    delete process.env.OPENCODE_CONFIG_CONTENT;
+    const options = await parseArgs(process.argv.slice(2));
+    const runs = join(resolve(options.config.DS_STATE_DIR), "runs");
+    mkdirSync(runs, { recursive: true, mode: 0o700 });
+    chmodSync(runs, 0o700);
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+    const log = join(runs, `${stamp}-${process.pid}-${options.role}`);
+    const raw = options.role === "direct" ? `${log}.json` : `${log}.ndjson`;
+    const err = `${log}.stderr`;
+    if (options.role !== "direct")
+        throw new Refusal(`the ${options.role} role is not ported yet`);
+    const run = await runDirect(options, { log, raw, err });
+    const result = report(options, run, { raw, err, verify: `${log}.verify` });
+    if (options.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    }
+    else if (options.raw) {
+        process.stdout.write(readFileSync(raw, "utf8"));
+    }
+    else {
+        if (result.text !== "")
+            process.stdout.write(`${result.text}\n`);
+        else {
+            process.stderr.write(`ds-worker: no text output\n${lines(err, 40, "start")}`);
+        }
+        for (const error of result.errors)
+            process.stderr.write(`${error}\n`);
+        if (result.verify !== null && result.verify.exit !== 0)
+            process.stderr.write(lines(result.verify.log, 20, "end"));
+    }
+    if (!options.quiet && !options.raw) {
+        let summary = `--\nrole=${result.role} outcome=${result.outcome} exit=${result.exit} model=${result.model} session=${result.session} tools=${result.tools.length} raw_log=${result.raw_log}`;
+        if (result.role === "worker") {
+            const changed = result.changed_files === null ? "unknown (not a git repository)" : result.changed_files.join(", ");
+            summary += `\nchanged_files=${changed} dir=${result.dir}`;
+        }
+        if (result.verify !== null)
+            summary += `\nverify exit=${result.verify.exit} log=${result.verify.log}`;
+        if (result.session_stop !== null)
+            summary += `\nsession_stop=${result.session_stop}`;
+        process.stderr.write(`${summary}\n`);
+    }
+    process.exitCode = result.exit;
+}
+const ignoreEpipe = (error) => {
+    if (error.code !== "EPIPE")
+        throw error;
+};
+process.stdout.on("error", ignoreEpipe);
+process.stderr.on("error", ignoreEpipe);
+main().catch((error) => {
+    if (error instanceof Refusal) {
+        if (error.message !== "")
+            process.stderr.write(`ds-worker: ${error.message}\n`);
+        process.exitCode = 2;
+    }
+    else {
+        throw error;
+    }
+});
