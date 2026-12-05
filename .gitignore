@@ -25,3 +25,9 @@ config.local
 
 # local working notes (plans, measurements) at the top level — never published
 /docs/
+
+# development only: the TypeScript compiler
+node_modules/
+
+# scratch files of agents that run a plan
+.superpowers/

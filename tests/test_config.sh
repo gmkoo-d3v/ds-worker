@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# config.sh in a throwaway TMP: file, environment, defaults, quoting, keys, and a link.
+# The settings module in a throwaway TMP: file, environment, defaults, quoting, keys, and a link.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 export HOME="$TMP/home"
 stub_opencode
 unset DS_MODEL DS_MODEL_CRITIC DS_MODEL_ENDPOINT DS_MODEL_API_KEY_ENV DS_IDLE_TIMEOUT DS_MAX_RUNTIME DS_STATE_DIR
-value() { ( . "$SKILL/lib/config.sh"; ds_load_config; printf '%s' "${!1}" ); }
+value() { node --input-type=module -e 'const c = await import(process.argv[1]), k = process.argv[2];
+  process.stdout.write(k === "DS_KEYS" ? c.KEYS.join(" ") : c.loadConfig()[k])' "$SKILL/lib/config.mjs" "$1"; }
 
 printf 'DS_IDLE_TIMEOUT=77\n' >"$TMP/config"
 check "a file value is used"                          [ "$(value DS_IDLE_TIMEOUT)" = 77 ]
