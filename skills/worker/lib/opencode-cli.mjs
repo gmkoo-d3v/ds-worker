@@ -73,3 +73,82 @@ export function checkAgent(agent, dir, access) {
         ? "ok"
         : "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)";
 }
+// A field of an object, or null where jq's `.field?` would be empty.
+function at(value, key) {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+        ? value[key]
+        : null;
+}
+// The events of a run, read as jq reads them: one line, one JSON value; lines
+// that are not objects are skipped; a field of the wrong type is skipped.
+export function parseEvents(ndjson) {
+    const events = [];
+    for (const line of ndjson.split("\n")) {
+        let value;
+        try {
+            value = JSON.parse(line);
+        }
+        catch {
+            continue;
+        }
+        if (typeof value === "object" && value !== null && !Array.isArray(value))
+            events.push(value);
+    }
+    let session = null;
+    const tools = [];
+    let tokens = null;
+    const texts = [];
+    const errors = [];
+    for (const event of events) {
+        if (typeof event.sessionID === "string")
+            session = event.sessionID;
+        if (event.type === "tool_use" || event.type === "tool") {
+            const tool = at(event.part, "tool");
+            tools.push(typeof tool === "string" ? tool : "unknown");
+        }
+        if (event.type === "step_finish") {
+            const value = at(event.part, "tokens");
+            if (value !== null && value !== undefined && value !== false)
+                tokens = value;
+        }
+        if (event.type === "text") {
+            const text = at(event.part, "text");
+            if (text === null || text === undefined || text === false)
+                texts.push("");
+            else if (typeof text === "string")
+                texts.push(text);
+        }
+        if (event.type === "error") {
+            const error = event.error;
+            const message = at(error, "message");
+            const chosen = message !== null && message !== undefined && message !== false ? message
+                : error !== null && error !== undefined && error !== false ? error : "error";
+            errors.push(typeof chosen === "string" ? chosen : JSON.stringify(chosen) ?? "");
+        }
+    }
+    return { session, tools, tokens, text: texts.join("\n"), errors };
+}
+// Ask the service to interrupt a session a run was given up on, and say what it did.
+export function stopSession(id) {
+    if (id === null || id === "")
+        return "no_session";
+    const status = opencode(["service", "status"]).stdout.split("\n")[0] ?? "";
+    if (!status.startsWith("http"))
+        return "no_service";
+    const reply = opencode(["api", "session.interrupt", "--param", `sessionID=${id}`]);
+    if (!reply.ok)
+        return "failed";
+    const active = opencode(["api", "session.active"]);
+    if (!active.ok)
+        return "failed";
+    if (active.stdout.includes(`"${id}"`))
+        return "still_running";
+    let parsed;
+    try {
+        parsed = JSON.parse(reply.stdout);
+    }
+    catch {
+        parsed = null;
+    }
+    return at(parsed, "interrupted") === true ? "interrupted" : "not_running";
+}

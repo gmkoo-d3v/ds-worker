@@ -1,10 +1,11 @@
 // ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
+import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
 
@@ -105,7 +106,7 @@ async function parseArgs(argv) {
     }
     const role = roleArg;
     let model = role === "critic" ? config.DS_MODEL_CRITIC : config.DS_MODEL;
-    let dir = process.cwd();
+    let dir = "";
     let variant = "";
     let session = "";
     let verify = "";
@@ -136,7 +137,7 @@ async function parseArgs(argv) {
             case "--file":
                 if (!statSync(value, { throwIfNoEntry: false })?.isFile())
                     throw new Refusal(`--file ${value} does not exist`);
-                files.push(value.startsWith("/") ? value : `${process.cwd()}/${value}`);
+                files.push(value.startsWith("/") ? value : `${process.env.PWD ?? process.cwd()}/${value}`);
                 index += 1;
                 break;
             case "--model":
@@ -225,9 +226,18 @@ async function parseArgs(argv) {
     }
     if (!(Number(maxRuntime) > 0))
         throw new Refusal("--max-runtime must be greater than zero");
+    // Keep the name the caller gave: a linked --dir keeps its name, so resolve
+    // against the shell's logical PWD when it names the folder we are in.
+    const pwd = process.env.PWD;
+    let base = process.cwd();
+    try {
+        if (pwd !== undefined && realpathSync(pwd) === realpathSync(base))
+            base = pwd;
+    }
+    catch { }
+    dir = resolve(base, dir === "" ? "." : dir);
     if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory())
         throw new Refusal("--dir does not exist");
-    dir = resolve(dir);
     for (const tool of ["curl", ...(agent ? ["opencode"] : [])]) {
         if (!onPath(tool))
             throw new Refusal(`${tool} not found on PATH`);
@@ -277,6 +287,37 @@ async function runDirect(options, logs) {
     finally {
         rmSync(dir, { recursive: true, force: true });
     }
+}
+async function runOpenCode(options, logs) {
+    const check = checkAgent(options.agent, options.dir, options.access);
+    if (check !== "ok")
+        throw new Refusal(`agent '${options.agent}' ${check}`);
+    // --standalone: a private server per call. The shared background service may
+    // not reach a model server on the LAN.
+    const args = ["run", "--agent", options.agent, "--format", "json", "--standalone", "--auto"];
+    if (options.model !== "")
+        args.push("--model", options.variant === "" ? options.model : `${options.model}#${options.variant}`);
+    if (options.session !== "")
+        args.push("--session", options.session);
+    if (options.continue)
+        args.push("--continue");
+    for (const file of options.files)
+        args.push("--file", file);
+    args.push("--", `[supervisor task | role=${options.role} | cwd=${options.dir}]\n\n${options.prompt}\n\nReport using your required output format. If you cannot establish something,\nsay so explicitly rather than filling the gap with a plausible guess.`);
+    if (!options.quiet) {
+        process.stderr.write(`ds-worker: role=${options.role} model=${options.model === "" ? "OpenCode default" : options.model} dir=${options.dir} raw_log=${logs.raw}\n`);
+    }
+    const run = await runWithWatchdog(["opencode", ...args], { cwd: options.dir, stdout: logs.raw, stderr: logs.err }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+    let code = run.code;
+    let givenUp = run.givenUp;
+    if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
+        process.stderr.write(`ds-worker: OpenCode ignored --agent ${options.agent} and ran the UNRESTRICTED default agent: discard the result and run install.sh (stderr: ${logs.err})\n`);
+        givenUp = "unrestricted";
+        code = 3;
+    }
+    const parsed = parseEvents(readFileSync(logs.raw, "utf8"));
+    const stopped = givenUp === "" ? "" : stopSession(parsed.session);
+    return { code, givenUp, stopped, changed: null, verifyRc: null, parsed };
 }
 function report(options, run, logs) {
     const { parsed } = run;
@@ -348,9 +389,7 @@ async function main() {
     const log = join(runs, `${stamp}-${process.pid}-${options.role}`);
     const raw = options.role === "direct" ? `${log}.json` : `${log}.ndjson`;
     const err = `${log}.stderr`;
-    if (options.role !== "direct")
-        throw new Refusal(`the ${options.role} role is not ported yet`);
-    const run = await runDirect(options, { log, raw, err });
+    const run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err });
     const result = report(options, run, { raw, err, verify: `${log}.verify` });
     if (options.json) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

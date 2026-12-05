@@ -51,6 +51,16 @@ ds worker --quiet x; check "and its error is shown" grep -qx boom "$TMP/stderr"
 export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='echo "Falling back to default agent" >&2'
 ds explorer --json x; check "the unrestricted agent is exit 3" [ "$RC" -eq 3 -a "$(field .outcome)" = UNRESTRICTED_AGENT ]
 
+export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='jq -nc "{type: \"text\", part: {text: (\"x\" * 200000)}}"'
+"$SKILL/bin/ds-worker" explorer --json --quiet x | (sleep 1; cat) >"$TMP/long"
+check "a long report arrives whole through a slow pipe" \
+  jq -e --arg end "$EXPLORER_REPORT" '.text == "x" * 200000 + "\n" + $end' "$TMP/long"
+"$SKILL/bin/ds-worker" explorer --quiet x 2>"$TMP/stderr" | head -c 5 >/dev/null
+check "a reader that stops early causes no error text" [ ! -s "$TMP/stderr" ]
+export STUB_RUN=""; ln -s work "$TMP/link"; cd "$TMP" && ds explorer --dir link x
+check "a linked --dir keeps its name" [ "$(cat "$TMP/cwd")" = "$TMP/link" ]
+printf 'a\0b\n' | "$SKILL/bin/ds-worker" explorer --quiet - >/dev/null 2>&1; rc=$?
+check "a NUL on stdin does no harm" [ "$rc" -eq 0 ]
 export STUB_RUN=""
 refused() { local what="$1"; shift; rm -f "$TMP/argv"; ds "$@"; check "refused: $what" [ "$RC" -eq 2 -a ! -e "$TMP/argv" ]; }
 refused "an unknown role" nobody x
