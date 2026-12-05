@@ -6,7 +6,9 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, fileValue } from "./config.mjs";
 import { onPath } from "./io.mjs";
-const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
+// The checkout under the name install.sh was started by, which may be a link: the links
+// it makes point there, so that moving the link moves the installation.
+const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills/worker");
 const HOME = process.env.HOME ?? "";
 const OPENCODE = `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/opencode`;
@@ -184,8 +186,9 @@ try {
             continue;
         // Drop the key's old lines, then append: the rest of the file stays as it is.
         const drop = new RegExp(`^\\s*${key}\\s*=`);
-        const rest = readFileSync(configPath, "utf8").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
-        put(realpathSync(configPath), `${rest}\n${key}=${value}\n`);
+        // latin1 maps each byte to one character and back, so the other lines keep their bytes.
+        const rest = readFileSync(configPath, "latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
+        put(realpathSync(configPath), Buffer.from(`${rest}\n${key}=${value}\n`, "latin1"));
     }
     if (fileValue("DS_MODEL") === "")
         console.log("next: ./install.sh --model <provider/model>   (`opencode models` lists them)");
@@ -194,7 +197,11 @@ try {
     console.log("done; check it with: ds-doctor");
 }
 catch (error) {
-    if (!(error instanceof Stop))
-        throw error;
-    process.exitCode = error.code;
+    if (error instanceof Stop)
+        process.exitCode = error.code;
+    else {
+        // An error of the file system, say: one line, as a shell command would print it.
+        console.error(`install.sh: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+    }
 }

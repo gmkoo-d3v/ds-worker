@@ -11,4 +11,4 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$(node -p 'parseInt(process.versions.node) >= 18' 2>/dev/null)" = true ] \
   || { printf 'install.sh: Node.js 18 or newer is needed\n' >&2; exit 2; }
-exec node "$ROOT/skills/worker/lib/install.mjs" "$@"
+DS_INSTALL_ROOT="$ROOT" exec node "$ROOT/skills/worker/lib/install.mjs" "$@"
