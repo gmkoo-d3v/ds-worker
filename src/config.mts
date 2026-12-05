@@ -3,7 +3,7 @@
 // The file is parsed, never sourced: a settings file must not run commands.
 import { readIfFile } from "./io.mts";
 
-export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR"] as const;
+export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR", "DS_WORKER_SANDBOX"] as const;
 export type Key = (typeof KEYS)[number];
 
 const HOME = process.env.HOME ?? "";
@@ -24,6 +24,7 @@ function defaultValue(key: Key): string {
     case "DS_IDLE_TIMEOUT": return "1200";
     case "DS_MAX_RUNTIME": return "3600";
     case "DS_STATE_DIR": return `${process.env.XDG_STATE_HOME || `${HOME}/.local/state`}/ds-worker`;
+    case "DS_WORKER_SANDBOX": return process.platform === "darwin" ? "on" : "off";
     default: return "";
   }
 }

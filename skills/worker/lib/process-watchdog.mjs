@@ -42,7 +42,7 @@ export async function runWithWatchdog(command, at, limits) {
                 cwd: at.cwd,
                 detached: true,
                 stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
-                env: { ...process.env, PWD: at.cwd },
+                env: { ...process.env, ...at.env, PWD: at.cwd },
             });
         }
         finally {

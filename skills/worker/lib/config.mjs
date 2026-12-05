@@ -2,7 +2,7 @@
 // the config file is read. Precedence: environment > config file > default.
 // The file is parsed, never sourced: a settings file must not run commands.
 import { readIfFile } from "./io.mjs";
-export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR"];
+export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR", "DS_WORKER_SANDBOX"];
 const HOME = process.env.HOME ?? "";
 export const configPath = process.env.DS_CONFIG || `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/ds-worker/config`;
 // The last non-empty `KEY = value` line, without quotes or a trailing ` # comment`.
@@ -20,6 +20,7 @@ function defaultValue(key) {
         case "DS_IDLE_TIMEOUT": return "1200";
         case "DS_MAX_RUNTIME": return "3600";
         case "DS_STATE_DIR": return `${process.env.XDG_STATE_HOME || `${HOME}/.local/state`}/ds-worker`;
+        case "DS_WORKER_SANDBOX": return process.platform === "darwin" ? "on" : "off";
         default: return "";
     }
 }

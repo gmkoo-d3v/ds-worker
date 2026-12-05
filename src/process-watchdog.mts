@@ -35,7 +35,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 export async function runWithWatchdog(
   command: string[],
-  at: { cwd: string; stdout: string; stderr: string; input?: string },
+  at: { cwd: string; stdout: string; stderr: string; input?: string; env?: Record<string, string> },
   limits: Limits,
 ): Promise<{ code: number; givenUp: GivenUp }> {
   const outFd = openSync(at.stdout, "w");
@@ -47,7 +47,7 @@ export async function runWithWatchdog(
         cwd: at.cwd,
         detached: true,
         stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
-        env: { ...process.env, PWD: at.cwd },
+        env: { ...process.env, ...at.env, PWD: at.cwd },
       });
     } finally {
       closeSync(errFd);

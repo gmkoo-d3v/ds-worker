@@ -13,6 +13,8 @@ import { runWithWatchdog } from "./process-watchdog.mts";
 import type { GivenUp } from "./process-watchdog.mts";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
+import { sandboxCommand, sandboxEnv, sandboxPaths } from "./sandbox.mts";
+import type { SandboxPaths } from "./sandbox.mts";
 
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
@@ -48,7 +50,10 @@ exit: 0 done, 1 failed, 2 not started, 3 sandbox not applied, 4 no final
   report, 5 --verify failed, 124 a time limit ended it, 130 it was cancelled
 `;
 
-class Refusal extends Error {}
+class Refusal extends Error {
+  readonly code: number;
+  constructor(message: string, code = 2) { super(message); this.code = code; }
+}
 
 type Role = "explorer" | "reviewer" | "worker" | "critic" | "direct";
 type Reason = GivenUp | "unrestricted";
@@ -104,6 +109,7 @@ type Result = {
   raw_log: string;
   stderr_log: string;
   verify: { command: string; exit: number; log: string } | null;
+  sandbox: string;
 };
 
 function usage(): never {
@@ -300,7 +306,7 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
   }
 }
 
-async function runOpenCode(options: Options, logs: { raw: string; err: string }): Promise<Run> {
+async function runOpenCode(options: Options, logs: { raw: string; err: string }, sandbox: SandboxPaths | null): Promise<Run> {
   const check = checkAgent(options.agent, options.dir, options.access);
   if (check !== "ok") throw new Refusal(`agent '${options.agent}' ${check}`);
   // --standalone: a private server per call. The shared background service may
@@ -314,7 +320,10 @@ async function runOpenCode(options: Options, logs: { raw: string; err: string })
   if (!options.quiet) {
     process.stderr.write(`ds-worker: role=${options.role} model=${options.model === "" ? "OpenCode default" : options.model} dir=${options.dir} raw_log=${logs.raw}\n`);
   }
-  const run = await runWithWatchdog(["opencode", ...args], { cwd: options.dir, stdout: logs.raw, stderr: logs.err },
+  const command = ["opencode", ...args];
+  const run = await runWithWatchdog(
+    sandbox === null ? command : sandboxCommand(command, sandbox),
+    { cwd: options.dir, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) },
     { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
   let code = run.code;
   let givenUp: Reason = run.givenUp;
@@ -328,7 +337,7 @@ async function runOpenCode(options: Options, logs: { raw: string; err: string })
   return { code, givenUp, stopped, changed: null, verifyRc: null, parsed };
 }
 
-function report(options: Options, run: Run, logs: { raw: string; err: string; verify: string }): Result {
+function report(options: Options, run: Run, logs: { raw: string; err: string; verify: string }, sandboxed: boolean): Result {
   const { parsed } = run;
   let outcome: string;
   let exit: number;
@@ -360,6 +369,7 @@ function report(options: Options, run: Run, logs: { raw: string; err: string; ve
     raw_log: logs.raw,
     stderr_log: logs.err,
     verify: run.verifyRc === null ? null : { command: options.verify, exit: run.verifyRc, log: logs.verify },
+    sandbox: sandboxed ? "seatbelt" : "none",
   };
 }
 
@@ -381,9 +391,18 @@ async function main(): Promise<void> {
   let before: Snapshot | null = null;
   let checkout = "";
   let worktreeDir = "";
+  let sandbox: SandboxPaths | null = null;
   let run: Run;
   let started = false;
   try {
+    if (options.role === "worker") {
+      if (options.config.DS_WORKER_SANDBOX !== "on" && options.config.DS_WORKER_SANDBOX !== "off") {
+        throw new Refusal("DS_WORKER_SANDBOX must be on or off");
+      }
+      if (options.config.DS_WORKER_SANDBOX === "on" && process.platform !== "darwin") {
+        throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)");
+      }
+    }
     if (options.role === "worker") {
       if (options.worktree) {
         const prefixRun = spawnSync("git", ["-C", options.dir, "rev-parse", "--show-prefix"], { encoding: "utf8", maxBuffer: Infinity });
@@ -416,13 +435,28 @@ async function main(): Promise<void> {
         before = snapshot(top, base);
       }
     }
-    run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err });
+    if (options.role === "worker" && options.config.DS_WORKER_SANDBOX === "on") {
+      const provider = options.model.split("/")[0] ?? "";
+      const endpoint = options.config.DS_MODEL_ENDPOINT || providerBaseUrl(provider) || "https://provider.invalid";
+      sandbox = sandboxPaths(options.dir, stateDir, endpoint);
+      const probe = sandboxCommand(["/usr/bin/true"], sandbox);
+      const check = spawnSync(probe[0] ?? "", probe.slice(1), { encoding: "utf8", maxBuffer: Infinity });
+      if (check.status !== 0) {
+        const first = (check.stderr ?? "").split("\n")[0] ?? "";
+        throw new Refusal(`the worker sandbox could not be applied (${first !== "" ? first : `exit ${check.status ?? 127}`}); set DS_WORKER_SANDBOX=off to run without it`, 3);
+      }
+    }
+    run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err }, sandbox);
     started = true;
     if (options.role === "worker") {
       if (top !== "" && before !== null) run.changed = changedFiles(before, snapshot(top, base));
       if (options.verify !== "" && run.code === 0) {
         if (!options.quiet) process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
-        const verify = await runWithWatchdog(["bash", "-c", `exec 2>&1; ${options.verify}`], { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+        const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
+        const verify = await runWithWatchdog(
+          sandbox === null ? command : sandboxCommand(command, sandbox),
+          { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr`, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) },
+          { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
         rmSync(`${log}.verify.stderr`, { force: true });
         run.verifyRc = verify.code;
         run.givenUp = verify.givenUp;
@@ -435,7 +469,7 @@ async function main(): Promise<void> {
     }
     throw error;
   }
-  const result = report(options, run, { raw, err, verify: `${log}.verify` });
+  const result = report(options, run, { raw, err, verify: `${log}.verify` }, sandbox !== null);
 
   if (options.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
@@ -473,7 +507,7 @@ process.stderr.on("error", ignoreEpipe);
 main().catch((error: unknown) => {
   if (error instanceof Refusal) {
     if (error.message !== "") process.stderr.write(`ds-worker: ${error.message}\n`);
-    process.exitCode = 2;
+    process.exitCode = error.code;
   } else {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`ds-worker: ${message}\n`);

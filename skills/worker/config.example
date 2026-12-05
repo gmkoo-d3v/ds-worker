@@ -22,3 +22,7 @@
 
 # Where logs and worktrees go.
 #DS_STATE_DIR=~/.local/state/ds-worker
+
+# macOS only: run the worker role and its --verify inside a sandbox that lets them write only in their folder and
+# reach only the model server's port (on | off). Elsewhere there is none.
+#DS_WORKER_SANDBOX=on

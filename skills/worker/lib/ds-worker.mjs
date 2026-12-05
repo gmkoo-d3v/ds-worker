@@ -9,6 +9,7 @@ import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct
 import { callerDir, headLines, onPath, tailLines } from "./io.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mjs";
+import { sandboxCommand, sandboxEnv, sandboxPaths } from "./sandbox.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
 
@@ -43,6 +44,8 @@ exit: 0 done, 1 failed, 2 not started, 3 sandbox not applied, 4 no final
   report, 5 --verify failed, 124 a time limit ended it, 130 it was cancelled
 `;
 class Refusal extends Error {
+    code;
+    constructor(message, code = 2) { super(message); this.code = code; }
 }
 function usage() {
     process.stderr.write(USAGE);
@@ -289,7 +292,7 @@ async function runDirect(options, logs) {
         rmSync(dir, { recursive: true, force: true });
     }
 }
-async function runOpenCode(options, logs) {
+async function runOpenCode(options, logs, sandbox) {
     const check = checkAgent(options.agent, options.dir, options.access);
     if (check !== "ok")
         throw new Refusal(`agent '${options.agent}' ${check}`);
@@ -308,7 +311,8 @@ async function runOpenCode(options, logs) {
     if (!options.quiet) {
         process.stderr.write(`ds-worker: role=${options.role} model=${options.model === "" ? "OpenCode default" : options.model} dir=${options.dir} raw_log=${logs.raw}\n`);
     }
-    const run = await runWithWatchdog(["opencode", ...args], { cwd: options.dir, stdout: logs.raw, stderr: logs.err }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+    const command = ["opencode", ...args];
+    const run = await runWithWatchdog(sandbox === null ? command : sandboxCommand(command, sandbox), { cwd: options.dir, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
     let code = run.code;
     let givenUp = run.givenUp;
     if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
@@ -320,7 +324,7 @@ async function runOpenCode(options, logs) {
     const stopped = givenUp === "" ? "" : stopSession(parsed.session);
     return { code, givenUp, stopped, changed: null, verifyRc: null, parsed };
 }
-function report(options, run, logs) {
+function report(options, run, logs, sandboxed) {
     const { parsed } = run;
     let outcome;
     let exit;
@@ -376,6 +380,7 @@ function report(options, run, logs) {
         raw_log: logs.raw,
         stderr_log: logs.err,
         verify: run.verifyRc === null ? null : { command: options.verify, exit: run.verifyRc, log: logs.verify },
+        sandbox: sandboxed ? "seatbelt" : "none",
     };
 }
 async function main() {
@@ -396,9 +401,18 @@ async function main() {
     let before = null;
     let checkout = "";
     let worktreeDir = "";
+    let sandbox = null;
     let run;
     let started = false;
     try {
+        if (options.role === "worker") {
+            if (options.config.DS_WORKER_SANDBOX !== "on" && options.config.DS_WORKER_SANDBOX !== "off") {
+                throw new Refusal("DS_WORKER_SANDBOX must be on or off");
+            }
+            if (options.config.DS_WORKER_SANDBOX === "on" && process.platform !== "darwin") {
+                throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)");
+            }
+        }
         if (options.role === "worker") {
             if (options.worktree) {
                 const prefixRun = spawnSync("git", ["-C", options.dir, "rev-parse", "--show-prefix"], { encoding: "utf8", maxBuffer: Infinity });
@@ -443,7 +457,18 @@ async function main() {
                 before = snapshot(top, base);
             }
         }
-        run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err });
+        if (options.role === "worker" && options.config.DS_WORKER_SANDBOX === "on") {
+            const provider = options.model.split("/")[0] ?? "";
+            const endpoint = options.config.DS_MODEL_ENDPOINT || providerBaseUrl(provider) || "https://provider.invalid";
+            sandbox = sandboxPaths(options.dir, stateDir, endpoint);
+            const probe = sandboxCommand(["/usr/bin/true"], sandbox);
+            const check = spawnSync(probe[0] ?? "", probe.slice(1), { encoding: "utf8", maxBuffer: Infinity });
+            if (check.status !== 0) {
+                const first = (check.stderr ?? "").split("\n")[0] ?? "";
+                throw new Refusal(`the worker sandbox could not be applied (${first !== "" ? first : `exit ${check.status ?? 127}`}); set DS_WORKER_SANDBOX=off to run without it`, 3);
+            }
+        }
+        run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err }, sandbox);
         started = true;
         if (options.role === "worker") {
             if (top !== "" && before !== null)
@@ -451,7 +476,8 @@ async function main() {
             if (options.verify !== "" && run.code === 0) {
                 if (!options.quiet)
                     process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
-                const verify = await runWithWatchdog(["bash", "-c", `exec 2>&1; ${options.verify}`], { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+                const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
+                const verify = await runWithWatchdog(sandbox === null ? command : sandboxCommand(command, sandbox), { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr`, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
                 rmSync(`${log}.verify.stderr`, { force: true });
                 run.verifyRc = verify.code;
                 run.givenUp = verify.givenUp;
@@ -465,7 +491,7 @@ async function main() {
         }
         throw error;
     }
-    const result = report(options, run, { raw, err, verify: `${log}.verify` });
+    const result = report(options, run, { raw, err, verify: `${log}.verify` }, sandbox !== null);
     if (options.json) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     }
@@ -509,7 +535,7 @@ main().catch((error) => {
     if (error instanceof Refusal) {
         if (error.message !== "")
             process.stderr.write(`ds-worker: ${error.message}\n`);
-        process.exitCode = 2;
+        process.exitCode = error.code;
     }
     else {
         const message = error instanceof Error ? error.message : String(error);
