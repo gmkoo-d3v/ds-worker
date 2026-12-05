@@ -1,0 +1,42 @@
+// The worker sandbox on macOS: a worker run's `opencode run` and `--verify` start through
+// sandbox-exec with skills/worker/sandbox/worker.sb, which says what they may write and reach.
+import { spawnSync } from "node:child_process";
+import { mkdirSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+const PROFILE = fileURLToPath(new URL("../sandbox/worker.sb", import.meta.url));
+// Seatbelt compares real paths: a linked folder is allowed through what it points to.
+export function sandboxPaths(dir, stateDir, endpoint) {
+    const opencode = join(stateDir, "opencode");
+    mkdirSync(opencode, { recursive: true });
+    const git = (what) => {
+        const run = spawnSync("git", ["-C", dir, "rev-parse", what], { encoding: "utf8", maxBuffer: Infinity });
+        return run.status === 0 ? resolve(dir, run.stdout.trim()) : null;
+    };
+    const common = git("--git-common-dir");
+    const url = new URL(endpoint);
+    return {
+        dir: realpathSync(dir),
+        opencode: realpathSync(opencode),
+        tmp: realpathSync(tmpdir()),
+        // macOS tools such as mktemp write here whatever $TMPDIR says.
+        userTmp: realpathSync(spawnSync("getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).stdout.trim() || tmpdir()),
+        // A linked worktree has a .git of its own and keeps its objects in the main repository's.
+        gitCommon: common !== null && common !== git("--git-dir") ? realpathSync(common) : null,
+        modelPort: Number(url.port) || (url.protocol === "https:" ? 443 : 80),
+    };
+}
+export function sandboxCommand(command, paths) {
+    // Seatbelt refuses an empty parameter; /dev/null is already writable, so it allows nothing more.
+    const params = { DIR: paths.dir, OPENCODE: paths.opencode, TMP: paths.tmp, USERTMP: paths.userTmp, GITCOMMON: paths.gitCommon ?? "/dev/null", PORT: String(paths.modelPort) };
+    return ["sandbox-exec", ...Object.entries(params).flatMap(([key, value]) => ["-D", `${key}=${value}`]), "-f", PROFILE, ...command];
+}
+// OpenCode's own folders, moved where the sandbox lets it write.
+export function sandboxEnv(paths) {
+    return {
+        XDG_DATA_HOME: join(paths.opencode, "data"),
+        XDG_STATE_HOME: join(paths.opencode, "state"),
+        XDG_CACHE_HOME: join(paths.opencode, "cache"),
+    };
+}

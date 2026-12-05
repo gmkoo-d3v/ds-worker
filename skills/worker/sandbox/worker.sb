@@ -1,0 +1,27 @@
+;; The worker sandbox: what `opencode run` and `--verify` of a worker run may write and reach on macOS.
+;; ds-worker passes every parameter with -D (src/sandbox.mts). Writes and the network are whitelists:
+;; everything is denied first, then a few places are allowed back. Reading stays open.
+(version 1)
+(allow default)
+
+(deny file-write*)
+(allow file-write*
+  ;; the run's folder: what the worker is there to change
+  (subpath (param "DIR"))
+  ;; OpenCode's log, database and cache, moved here from ~/.local/share/opencode and ~/.cache/opencode:
+  ;; those hold programs and plugins that OpenCode runs later outside any sandbox
+  (subpath (param "OPENCODE"))
+  ;; $TMPDIR, and the user's temporary folder that macOS tools use whatever $TMPDIR says (mktemp, confstr)
+  (subpath (param "TMP")) (subpath (param "USERTMP"))
+  ;; a linked worktree keeps its commits in the main repository's .git (/dev/null when there is none)
+  (subpath (param "GITCOMMON"))
+  (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/"))
+
+(deny network-outbound)
+(allow network-outbound
+  ;; OpenCode talks to its own server on this computer
+  (remote ip "localhost:*")
+  ;; the model server; Seatbelt accepts only * or localhost as a host, so this is the port alone
+  (remote ip (string-append "*:" (param "PORT")))
+  ;; name resolution, for an endpoint given by name (the resolver answers; the port rule above still decides)
+  (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
