@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { baseCommit, changedFiles, snapshot } from "./changes.mjs";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
-import { onPath } from "./io.mjs";
+import { callerDir, headLines, onPath, tailLines } from "./io.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
@@ -49,11 +49,6 @@ function usage() {
     throw new Refusal("");
 }
 const pad2 = (value) => String(value).padStart(2, "0");
-// What `head -n` or `tail -n` prints of a file.
-function lines(file, count, from) {
-    const all = readFileSync(file, "utf8").split(/(?<=\n)/);
-    return (from === "start" ? all.slice(0, count) : all.slice(-count)).join("");
-}
 async function parseArgs(argv) {
     const config = loadConfig();
     if (argv.length === 0)
@@ -109,6 +104,7 @@ async function parseArgs(argv) {
     let prompt = "";
     let idleTimeout = config.DS_IDLE_TIMEOUT;
     let maxRuntime = config.DS_MAX_RUNTIME;
+    let stdinUsed = false;
     let index = 1;
     while (index < argv.length) {
         const arg = argv[index] ?? "";
@@ -123,12 +119,19 @@ async function parseArgs(argv) {
             throw new Refusal(`${arg} needs a value`);
         }
         switch (arg) {
-            case "--file":
-                if (!statSync(value, { throwIfNoEntry: false })?.isFile())
+            case "--file": {
+                const file = value.startsWith("/") ? value : `${callerDir()}/${value}`;
+                let exists = false;
+                try {
+                    exists = statSync(file).isFile();
+                }
+                catch { }
+                if (!exists)
                     throw new Refusal(`--file ${value} does not exist`);
-                files.push(value.startsWith("/") ? value : `${process.env.PWD ?? process.cwd()}/${value}`);
+                files.push(file);
                 index += 1;
                 break;
+            }
             case "--model":
                 model = value;
                 index += 1;
@@ -191,6 +194,13 @@ async function parseArgs(argv) {
                 continue;
             }
             case "-":
+                // A second - reads nothing more, so the prompt becomes empty, as `cat` at
+                // end of input gives "".
+                if (stdinUsed) {
+                    prompt = "";
+                    break;
+                }
+                stdinUsed = true;
                 prompt = await new Promise((resolveStdin) => {
                     const chunks = [];
                     process.stdin.on("data", (chunk) => { chunks.push(chunk); });
@@ -213,20 +223,22 @@ async function parseArgs(argv) {
     if (!/^\d*$/.test(idleTimeout) || !/^\d*$/.test(maxRuntime) || !/^\d*$/.test(progress)) {
         throw new Refusal("time limits must be whole seconds");
     }
-    if (!(Number(maxRuntime) > 0))
+    const max = BigInt(maxRuntime);
+    if (max <= 0n || max > 9223372036854775807n)
         throw new Refusal("--max-runtime must be greater than zero");
-    // Keep the name the caller gave: a linked --dir keeps its name, so resolve
-    // against the shell's logical PWD when it names the folder we are in.
-    const pwd = process.env.PWD;
-    let base = process.cwd();
+    // The caller's folder: check the path as given against the operating system
+    // before normalizing "..", so "missing/.." is refused; the result keeps the
+    // names the caller used (no realpath).
+    const given = dir === "" ? "." : dir;
+    const target = given.startsWith("/") ? given : `${process.cwd()}/${given}`;
+    let enterable = false;
     try {
-        if (pwd !== undefined && realpathSync(pwd) === realpathSync(base))
-            base = pwd;
+        enterable = statSync(target).isDirectory();
     }
     catch { }
-    dir = resolve(base, dir === "" ? "." : dir);
-    if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory())
+    if (!enterable)
         throw new Refusal("--dir does not exist");
+    dir = resolve(callerDir(), given);
     for (const tool of ["curl", ...(agent ? ["opencode"] : [])]) {
         if (!onPath(tool))
             throw new Refusal(`${tool} not found on PATH`);
@@ -370,7 +382,7 @@ async function main() {
     delete process.env.CDPATH;
     delete process.env.OPENCODE_CONFIG_CONTENT;
     const options = await parseArgs(process.argv.slice(2));
-    const stateDir = resolve(options.config.DS_STATE_DIR);
+    const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
     const runs = join(stateDir, "runs");
     mkdirSync(runs, { recursive: true, mode: 0o700 });
     chmodSync(runs, 0o700);
@@ -385,6 +397,7 @@ async function main() {
     let checkout = "";
     let worktreeDir = "";
     let run;
+    let started = false;
     try {
         if (options.role === "worker") {
             if (options.worktree) {
@@ -431,6 +444,7 @@ async function main() {
             }
         }
         run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err });
+        started = true;
         if (options.role === "worker") {
             if (top !== "" && before !== null)
                 run.changed = changedFiles(before, snapshot(top, base));
@@ -445,8 +459,8 @@ async function main() {
         }
     }
     catch (error) {
-        // die(): a refusal after the worktree was created leaves nothing behind.
-        if (error instanceof Refusal && worktreeDir !== "") {
+        // Before the run starts, any error leaves nothing behind.
+        if (!started && worktreeDir !== "") {
             spawnSync("git", ["-C", checkout, "worktree", "remove", "--force", worktreeDir], { stdio: "ignore" });
         }
         throw error;
@@ -456,18 +470,20 @@ async function main() {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     }
     else if (options.raw) {
-        process.stdout.write(readFileSync(raw, "utf8"));
+        process.stdout.write(readFileSync(raw));
     }
     else {
-        if (result.text !== "")
-            process.stdout.write(`${result.text}\n`);
+        // Bash's $(...): all trailing newlines go, then one is printed.
+        const text = result.text.replace(/\n+$/, "");
+        if (text !== "")
+            process.stdout.write(`${text}\n`);
         else {
-            process.stderr.write(`ds-worker: no text output\n${lines(err, 40, "start")}`);
+            process.stderr.write(`ds-worker: no text output\n${headLines(err, 40)}`);
         }
         for (const error of result.errors)
             process.stderr.write(`${error}\n`);
         if (result.verify !== null && result.verify.exit !== 0)
-            process.stderr.write(lines(result.verify.log, 20, "end"));
+            process.stderr.write(tailLines(result.verify.log, 20));
     }
     if (!options.quiet && !options.raw) {
         let summary = `--\nrole=${result.role} outcome=${result.outcome} exit=${result.exit} model=${result.model} session=${result.session} tools=${result.tools.length} raw_log=${result.raw_log}`;
@@ -496,6 +512,8 @@ main().catch((error) => {
         process.exitCode = 2;
     }
     else {
-        throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`ds-worker: ${message}\n`);
+        process.exitCode = 1;
     }
 });

@@ -24,8 +24,15 @@ export function snapshot(top, base) {
             continue;
         if (i > start) {
             const path = out.subarray(start, i).toString("utf8");
-            const stat = lstatSync(join(top, path), { bigint: true, throwIfNoEntry: false });
-            files.set(path, stat === undefined ? "deleted" : `${stat.size} ${stat.ctimeNs}`);
+            let entry = "deleted";
+            try {
+                const stat = lstatSync(join(top, path), { bigint: true });
+                entry = `${stat.size} ${stat.ctimeNs}`;
+            }
+            catch {
+                // lstat fails for any reason: ENOENT, ENOTDIR, EACCES, ...
+            }
+            files.set(path, entry);
         }
         start = i + 1;
     }
@@ -46,5 +53,5 @@ export function changedFiles(before, after) {
     }
     if (before.head !== after.head)
         changed.add("(the worker made a commit)");
-    return [...changed].sort();
+    return [...changed].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
 }

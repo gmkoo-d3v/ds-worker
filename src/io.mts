@@ -1,6 +1,76 @@
 // Small file and process helpers shared by the modules.
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
+
+const CHUNK = 64 * 1024;
+
+// What `head -n count` prints, read in chunks and stopping once count lines are
+// seen; a missing file gives "".
+export function headLines(file: string, count: number): string {
+  if (count <= 0) return "";
+  let fd: number;
+  try { fd = openSync(file, "r"); } catch { return ""; }
+  try {
+    const parts: Buffer[] = [];
+    const buffer = Buffer.alloc(CHUNK);
+    let lines = 0;
+    while (lines < count) {
+      let read: number;
+      try { read = readSync(fd, buffer, 0, CHUNK, null); } catch { break; }
+      if (read === 0) break;
+      const chunk = buffer.subarray(0, read);
+      let cut = chunk.length;
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (chunk[i] === 0x0a) {
+          lines += 1;
+          if (lines === count) { cut = i + 1; break; }
+        }
+      }
+      parts.push(Buffer.from(chunk.subarray(0, cut)));
+      if (lines >= count) break;
+    }
+    return Buffer.concat(parts).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// What `tail -n count` prints, read backwards in chunks until count+1 newlines
+// are in hand; a missing file gives "".
+export function tailLines(file: string, count: number): string {
+  if (count <= 0) return "";
+  let fd: number;
+  try { fd = openSync(file, "r"); } catch { return ""; }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return "";
+    const buffer = Buffer.alloc(CHUNK);
+    const chunks: Buffer[] = [];
+    let position = size;
+    let newlines = 0;
+    let endsWithNewline = false;
+    let first = true;
+    while (position > 0 && newlines < count + 1) {
+      const length = Math.min(CHUNK, position);
+      position -= length;
+      let read: number;
+      try { read = readSync(fd, buffer, 0, length, position); } catch { break; }
+      if (read === 0) break;
+      const chunk = Buffer.from(buffer.subarray(0, read));
+      if (first) { endsWithNewline = chunk[chunk.length - 1] === 0x0a; first = false; }
+      for (let i = 0; i < chunk.length; i += 1) if (chunk[i] === 0x0a) newlines += 1;
+      chunks.unshift(chunk);
+    }
+    const parts = Buffer.concat(chunks).toString("utf8").split("\n");
+    if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+    const selected = parts.slice(-count);
+    let out = selected.join("\n");
+    if (endsWithNewline && selected.length > 0) out += "\n";
+    return out;
+  } finally {
+    closeSync(fd);
+  }
+}
 
 // A regular file (links followed) that can be read; any error or any other kind
 // of file gives null. Never throws, never blocks.
