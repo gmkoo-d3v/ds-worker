@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# One OpenCode run: which agent, which arguments, what counts as a result, and
+# what is refused before anything starts.
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+stub_opencode
+export HOME="$TMP/home"; mkdir -p "$HOME"
+arg() { grep -qxF -- "$1" "$TMP/argv"; }
+
+# role, agent, complete report, the same without its last part
+while IFS='|' read -r role agent report partial; do
+  export STUB_TEXT="${!report}"; ds "$role" --json x
+  check "$role: a complete report, from $agent" eval '[ "$RC" -eq 0 ] && [ "$(field .outcome)" = CLEAN_RESULT ] && arg "$agent"'
+  export STUB_TEXT="$partial"; ds "$role" x
+  check "$role: an incomplete report is exit 4, and still printed" [ "$RC" -eq 4 -a "$OUT" = "$partial" ]
+done <<'ROLES'
+explorer|ds-explorer|EXPLORER_REPORT|### SUMMARY
+reviewer|ds-reviewer|REVIEWER_REPORT|### VERDICT
+worker|ds-worker|WORKER_REPORT|### STATUS
+ROLES
+export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='echo "{\"type\":\"text\",\"part\":{\"text\":\"I will look.\"}}"'
+ds explorer x; check "a report after another message still counts" [ "$RC" -eq 0 ]; export STUB_RUN=""
+export STUB_TEXT=$'Read it.\nVERDICT: PASS'; ds critic --json x
+check "critic: a VERDICT line counts; no DS_MODEL_CRITIC means no --model" \
+  eval '[ "$RC" -eq 0 ] && [ "$(field .model)" = null ] && arg doc-critic && ! arg --model'
+DS_MODEL_CRITIC=other/model ds critic x; check "critic: DS_MODEL_CRITIC is passed" arg other/model
+export STUB_TEXT="The VERDICT: PASS comes later"; ds critic x; check "critic: VERDICT in a sentence does not count" [ "$RC" -eq 4 ]
+
+export STUB_TEXT="$EXPLORER_REPORT"; echo hi >"$TMP/note.txt"
+cd "$TMP" && ds explorer --dir work --variant high --session ses_9 --file note.txt x
+check "it works in --dir, with a private server" eval '[ "$(cat "$TMP/cwd")" = "$TMP/work" ] && arg --standalone && ! arg --dir'
+check "variant, session and file are passed on" eval 'arg local/model#high && arg ses_9 && arg "$TMP/note.txt"'
+
+check "the instruction reaches the model" grep -q "find the bug" <<<"$(ds explorer "find the bug"; cat "$TMP/argv")"
+check "logs are private" [ "$(ls -ld "$TMP/state/runs" | cut -c1-10)" = drwx------ ]
+ds explorer x; check "a summary goes to stderr" grep -q 'role=explorer outcome=CLEAN_RESULT' "$TMP/stderr"
+ds explorer --quiet x; check "--quiet says nothing else" [ -z "$ERR_OUT" ]
+cd "$TMP" || exit 1; CDPATH=. OPENCODE_CONFIG_CONTENT='{}' STUB_RUN='printf %s "${OPENCODE_CONFIG_CONTENT-unset}" >"$TMP/env"' ds explorer --dir work x
+check "settings the agent check cannot see are dropped, CDPATH does no harm" [ "$RC" -eq 0 -a "$(cat "$TMP/env")" = unset ]
+STUB_COLD="$TMP/cold" ds explorer x; check "a cold start of OpenCode is tried again" [ "$RC" -eq 0 -a -e "$TMP/cold" ]
+
+ds explorer --raw --continue --no-serve --recover-readonly --progress-interval 5 x
+check "options of earlier versions still work" eval '[ "$RC" -eq 0 ] && arg --continue && jq -e .part.text <<<"$OUT" >/dev/null'
+ds explorer --json x; check "the summary is not mixed into --raw" [ -z "$(ds explorer --raw x; grep outcome= "$TMP/stderr")" ]
+check "the status field of earlier versions is there" [ "$(field '.status + (.wrapper_exit | tostring)')" = completed0 ]
+
+export STUB_TEXT="" STUB_RUN='echo run >>"$TMP/runs"; echo "{\"type\":\"error\",\"error\":{\"message\":\"boom\"}}"; exit 7'
+ds worker --json x
+check "a failed run is exit 1 with its error, tried once" \
+  [ "$RC" -eq 1 -a "$(field '.outcome + .errors[0]')" = FAILEDboom -a "$(wc -l <"$TMP/runs")" -eq 1 ]
+ds worker --quiet x; check "and its error is shown" grep -qx boom "$TMP/stderr"
+export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='echo "Falling back to default agent" >&2'
+ds explorer --json x; check "the unrestricted agent is exit 3" [ "$RC" -eq 3 -a "$(field .outcome)" = UNRESTRICTED_AGENT ]
+
+export STUB_RUN=""
+refused() { local what="$1"; shift; rm -f "$TMP/argv"; ds "$@"; check "refused: $what" [ "$RC" -eq 2 -a ! -e "$TMP/argv" ]; }
+refused "an unknown role" nobody x
+refused "no prompt" explorer
+refused "an unknown option" explorer --nope x
+refused "an option without its value" explorer x --model
+refused "a time limit that is no number" explorer --max-runtime soon x
+refused "an idle limit that is no number" explorer --idle-timeout soon x
+refused "a time limit of zero" explorer --max-runtime 0 x
+refused "a missing folder" explorer --dir "$TMP/none" x
+STUB_AGENTS_EXIT=9 refused "an agent list from a failing command" explorer x
+for server in service --standalone; do   # seen 2026-12-05 on a busy computer
+  STUB_LOADING="$server" STUB_TEXT="$EXPLORER_REPORT" ds explorer x
+  check "a run starts although the $server agent list is not complete yet" [ "$RC" -eq 0 ]
+done
+refused "a missing file" explorer --file "$TMP/none" x
+refused "--verify for a reader" explorer --verify true x
+refused "--worktree for a reader" explorer --worktree x
+refused "a writer in the home folder" worker --dir "$HOME" x
+DS_MODEL="" refused "no model" explorer x
+agents() { jq "$1" "$TMP/agents.json"; }
+STUB_AGENTS=""   refused "an empty agent list" explorer x
+STUB_AGENTS="[]" refused "no agents" explorer x
+STUB_AGENTS="$(agents 'map(select(.name != "ds-explorer"))')" refused "a missing agent" explorer x
+STUB_AGENTS="$(agents '. + .')" refused "an agent defined twice" explorer x
+STUB_AGENTS="$(agents 'map(.mode = "subagent")')" refused "a subagent" explorer x
+STUB_AGENTS="$(agents 'map(.permissions += [{action: "edit", resource: "src/*", effect: "allow"}])')" \
+  refused "a reader that may edit one folder" explorer x
+finish

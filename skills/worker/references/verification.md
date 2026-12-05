@@ -34,12 +34,16 @@ Honest exploration usually leaves loose ends.
 
 1. **Check the extent of the change** — scope before correctness
 
+   The result's `changed_files` lists what the run touched. In a git working tree:
+
    ```bash
    git diff --stat
    git diff
    ```
 
-   Revert anything outside the scope you specified and keep the rest.
+   If the run used `--worktree`, the changes are in the worktree the result names
+   as `dir`; run the same commands with `git -C <dir>` first. Revert anything
+   outside the scope you specified and keep the rest.
 
 2. **Re-run the verification command** — do not trust the pasted output
 

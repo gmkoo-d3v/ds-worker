@@ -1,129 +1,72 @@
-#!/usr/bin/env bash
-# Process watchdog shared by ds-worker.
+# Runs one command under two limits and never leaves it running behind us.
+
+# The given pids and everything they started. OpenCode puts its server and each
+# shell in their own process groups, so killing a group would miss them.
+ds_process_tree() {
+  ps -axo pid=,ppid= 2>/dev/null | awk -v roots="$*" '
+    BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) root[r[i]] = 1 }
+    { parent[$1] = $2 }
+    END {
+      for (pid in parent) {
+        p = pid
+        while (p + 0 > 1 && !(p in root)) p = (p in parent) ? parent[p] : 0
+        if (p in root) print pid
+      }
+    }' || true
+}
+
+# TERM lets OpenCode close its own server and shells; KILL takes what is left,
+# including anything the survivors started meanwhile. A sandbox can forbid `ps`;
+# then only the command's own process group is certain to be gone.
+ds_kill_tree() {   # $1 = pid, the leader of its process group
+  local tree i=0
+  tree="$(ds_process_tree "$1")"
+  [ -n "$tree" ] || printf 'ds-worker: cannot list processes here: check that OpenCode has really stopped\n' >&2
+  {
+    kill -TERM "$1"
+    while kill -0 "$1" && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+    # shellcheck disable=SC2046,SC2086  # one argument per pid
+    kill -KILL -- "-$1" "$1" $tree $(ds_process_tree $tree)
+  } 2>/dev/null || true
+}
+
+# ds_run_with_watchdog <idle-s> <max-s> <stdout-file> <stderr-file> <command...>
 #
-# The child process writes OpenCode's NDJSON stream to a file. Any file write
-# is activity, regardless of whether the event contains final answer text,
-# reasoning text, or a tool event. The absolute max-runtime remains an
-# independent safety cap. Progress reports expose counts only; raw event
-# payloads stay in the protected state file and are never printed by the
-# watchdog.
-
-ds_file_signature() {
-  local path="$1"
-  [ -e "$path" ] || { printf '%s' missing; return 0; }
-  case "$(uname -s)" in
-    Darwin) stat -f '%z:%m' "$path" 2>/dev/null || printf '%s' unreadable ;;
-    *)      stat -c '%s:%Y' "$path" 2>/dev/null || printf '%s' unreadable ;;
-  esac
-}
-
-ds_terminate_child() {
-  local pid="$1" i=0
-  kill -TERM "$pid" 2>/dev/null || true
-  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  kill -KILL "$pid" 2>/dev/null || true
-}
-
-# Set numeric, non-sensitive metrics from the current NDJSON stream. The
-# helper is deliberately tolerant of a partially-written last line and of
-# non-JSON warning lines emitted by OpenCode.
-ds_update_ndjson_metrics() {
-  local output_path="$1" metrics
-  DS_WATCHDOG_EVENTS=0
-  DS_WATCHDOG_TOOLS=0
-  DS_WATCHDOG_TEXT_CHARS=0
-  DS_WATCHDOG_FINISHES=0
-
-  [ -s "$output_path" ] || return 0
-  command -v jq >/dev/null 2>&1 || return 0
-
-  metrics="$(
-    jq -R 'fromjson? // empty' <"$output_path" 2>/dev/null |
-      jq -s -r '
-        [
-          length,
-          (map(select(.type == "tool_use" or .type == "tool")) | length),
-          (map(select(.type == "text") | (.part.text // "") | length) | add // 0),
-          (map(select(.type == "step_finish")) | length)
-        ] | @tsv
-      ' 2>/dev/null || true
-  )"
-  [ -n "$metrics" ] || return 0
-  IFS=$'\t' read -r DS_WATCHDOG_EVENTS DS_WATCHDOG_TOOLS \
-    DS_WATCHDOG_TEXT_CHARS DS_WATCHDOG_FINISHES <<<"$metrics"
-}
-
-ds_report_progress() {
-  local output_path="$1" elapsed_seconds="$2"
-  ds_update_ndjson_metrics "$output_path"
-  printf 'ds-worker: progress elapsed=%ss events=%s tools=%s text_chars=%s step_finishes=%s\n' \
-    "$elapsed_seconds" "$DS_WATCHDOG_EVENTS" "$DS_WATCHDOG_TOOLS" \
-    "$DS_WATCHDOG_TEXT_CHARS" "$DS_WATCHDOG_FINISHES" >&2
-}
-
-# Usage: ds_run_with_watchdog <idle-seconds> <max-seconds> <stdout-file>
-#        <stderr-file> [progress-interval] <command> [args...]
-#
-# The optional progress interval is backward-compatible: when the fifth
-# argument is not an integer it is treated as the command, as in the original
-# four-argument form.
-#
-# Return 124 for either watchdog limit, matching the legacy ds-worker contract.
-# DS_WATCHDOG_REASON is set to idle or max-runtime for the caller's diagnostics.
+# Any growth of the stdout file is activity (reasoning and tool events too);
+# the max limit also ends a stream that never goes quiet. 0 disables a limit.
+# Returns the command's status, 124 when a limit ended it, or 130 when this
+# script was told to stop. DS_WATCHDOG_REASON: idle | max-runtime | interrupted.
 ds_run_with_watchdog() {
-  local idle_seconds="$1" max_seconds="$2" output_path="$3" error_path="$4"
-  local progress_interval=0
-  case "${5:-}" in
-    ''|*[!0-9]*) ;;
-    *) progress_interval="$5"; shift ;;
-  esac
+  local idle="$1" max="$2" out="$3" err="$4" pid size last="" rc=0
+  local start="$SECONDS" active="$SECONDS" beat="$SECONDS"
   shift 4
-
-  "$@" >"$output_path" 2>"$error_path" &
-  local pid=$!
-  local started_at="$(date +%s)"
-  local last_activity="$started_at"
-  local last_progress_report="$started_at"
-  local previous_signature="$(ds_file_signature "$output_path")"
-  local current_signature now rc=0
-  DS_WATCHDOG_REASON=completed
-  DS_WATCHDOG_EVENTS=0
-  DS_WATCHDOG_TOOLS=0
-  DS_WATCHDOG_TEXT_CHARS=0
-  DS_WATCHDOG_FINISHES=0
-
+  DS_WATCHDOG_REASON=""
+  # Without this, cancelling ds-worker leaves OpenCode editing files on its own.
+  trap 'DS_WATCHDOG_REASON=interrupted' INT TERM HUP
+  : >"$out"
+  set -m   # the command leads its own process group
+  "$@" >"$out" 2>"$err" &
+  pid=$!
+  set +m
   while kill -0 "$pid" 2>/dev/null; do
-    current_signature="$(ds_file_signature "$output_path")"
-    if [ "$current_signature" != "$previous_signature" ]; then
-      previous_signature="$current_signature"
-      last_activity="$(date +%s)"
+    size="$(wc -c <"$out")" || true
+    [ "$size" = "$last" ] || { last="$size"; active="$SECONDS"; }
+    if [ -n "$DS_WATCHDOG_REASON" ]; then :
+    elif [ "$max" -gt 0 ] && [ $((SECONDS - start)) -ge "$max" ]; then DS_WATCHDOG_REASON="max-runtime"
+    elif [ "$idle" -gt 0 ] && [ $((SECONDS - active)) -ge "$idle" ]; then DS_WATCHDOG_REASON=idle
     fi
-
-    now="$(date +%s)"
-    if [ "$progress_interval" -gt 0 ] && \
-       [ $((now - last_progress_report)) -ge "$progress_interval" ]; then
-      ds_report_progress "$output_path" "$((now - started_at))"
-      last_progress_report="$now"
+    [ -z "$DS_WATCHDOG_REASON" ] || { ds_kill_tree "$pid"; break; }
+    if [ "${QUIET:-0}" -eq 0 ] && [ "${PROGRESS:-0}" -gt 0 ] && [ $((SECONDS - beat)) -ge "$PROGRESS" ]; then
+      beat="$SECONDS"
+      printf 'ds-worker: still running after %ss\n' "$((SECONDS - start))" >&2
     fi
-    if [ "$max_seconds" -gt 0 ] && [ $((now - started_at)) -ge "$max_seconds" ]; then
-      DS_WATCHDOG_REASON=max-runtime
-      ds_terminate_child "$pid"
-      wait "$pid" 2>/dev/null || true
-      return 124
-    fi
-    if [ "$idle_seconds" -gt 0 ] && [ $((now - last_activity)) -ge "$idle_seconds" ]; then
-      DS_WATCHDOG_REASON=idle
-      ds_terminate_child "$pid"
-      wait "$pid" 2>/dev/null || true
-      return 124
-    fi
-    sleep 0.2
+    sleep 0.2 || true
   done
-
-  wait "$pid" || rc=$?
-  ds_update_ndjson_metrics "$output_path"
-  return "$rc"
+  wait "$pid" 2>/dev/null || rc=$?
+  trap - INT TERM HUP
+  case "$DS_WATCHDOG_REASON" in
+    '') return "$rc" ;;
+    interrupted) return 130 ;;
+    *) return 124 ;;
+  esac
 }

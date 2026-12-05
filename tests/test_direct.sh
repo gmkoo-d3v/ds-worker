@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# direct: one chat request to a stub endpoint, no OpenCode and no network.
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+stub_opencode
+cat >"$TMP/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+cat >"$TMP/curl.stdin"
+[ -z "${STUB_DOWN:-}" ] || { echo "curl: (7) refused" >&2; printf 000; exit 7; }
+printf '%s\n' "$@" >"$TMP/curl.args"
+out=""; data=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    @*) data="${1#@}" ;;
+  esac
+  shift
+done
+cp "$data" "$TMP/request"
+printf '%s' "${STUB_BODY:-}" >"$out"
+printf '%s' "${STUB_HTTP:-200}"
+STUB
+chmod +x "$TMP/bin/curl"
+export DS_MODEL_ENDPOINT=http://stub/v1 STUB_BODY='{"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}' STUB_HTTP=200
+ds direct "say hi"
+check "a normal reply is printed and the exit is 0" [ "$OUT" = hello -a "$RC" -eq 0 ]
+check "the request holds the instruction" grep -q 'say hi' "$TMP/request"
+mkdir "$TMP/t"; TMPDIR="$TMP/t" ds direct "hi"; check "no copy of the request stays in the temp folder" [ -z "$(ls "$TMP/t")" ]
+check "OpenCode was never run" [ ! -e "$TMP/argv" ]
+check "the request model is model" [ "$(jq -r .model "$TMP/request")" = model ]
+check "the URL is the chat completions path" [ "$(tail -n1 "$TMP/curl.args")" = http://stub/v1/chat/completions ]
+printf 'attached body\n' >"$TMP/note.txt"
+ds direct --file "$TMP/note.txt" "read it"
+check "the request contains the attached file" grep -q 'attached body' "$TMP/request"
+unset DS_MODEL_ENDPOINT
+mkdir -p "$XDG_CONFIG_HOME/opencode"
+printf '{\n  // local\n  "provider": {"local": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}},\n}\n' >"$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+ds direct "hi"
+check "the baseURL comes from opencode.jsonc" [ "$(tail -n1 "$TMP/curl.args")" = http://127.0.0.1:9/v1/chat/completions ]
+printf '{"providers": {"local": {"settings": {"baseURL": "http://127.0.0.1:8/v1"}}}}' >"$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+ds direct "hi"
+check "also from the v2 form of that file" [ "$(tail -n1 "$TMP/curl.args")" = http://127.0.0.1:8/v1/chat/completions ]
+export DS_MODEL_ENDPOINT=http://stub/v1 DS_MODEL_API_KEY_ENV=MY_KEY MY_KEY=sekret
+ds direct "hi"
+check "the key is in curl.stdin" grep -q sekret "$TMP/curl.stdin"
+check "the key is not in curl.args" [ "$(grep -c sekret "$TMP/curl.args")" -eq 0 ]
+MY_KEY='a"b\c' ds direct "hi"; check "quotes in the key are escaped for curl" grep -qF 'Bearer a\"b\\c"' "$TMP/curl.stdin"
+DS_MODEL_API_KEY_ENV='a[$(touch "$TMP/pwned")]' ds direct "hi"
+check "a command hidden in the key's name is refused, not run" [ "$RC" -eq 2 -a ! -e "$TMP/pwned" ]
+unset MY_KEY; ds direct "hi"
+check "an unset key is refused with exit 2" [ "$RC" -eq 2 ]
+export MY_KEY="  "; ds direct "hi"
+check "a blank key is refused with exit 2" [ "$RC" -eq 2 ]
+unset DS_MODEL_API_KEY_ENV MY_KEY
+STUB_HTTP=500 ds direct --json "hi"
+check "HTTP 500 is JSON with exit 1" [ "$RC" -eq 1 -a "$(jq -e .exit <<<"$OUT")" = 1 ]
+STUB_DOWN=1 ds direct --json "hi"
+check "a server that cannot be reached: exit 1 and the reason" [ "$RC" -eq 1 -a "$(jq -r '.errors[0] | contains("refused")' <<<"$OUT")" = true ]
+export STUB_BODY=""; ds direct --json "hi"
+check "an empty body is JSON with exit 4" [ "$RC" -eq 4 -a "$(jq -e .exit <<<"$OUT")" = 4 ]
+export STUB_BODY='not json'; ds direct --json "hi"
+check "not json is JSON with exit 4" [ "$RC" -eq 4 -a "$(jq -e .exit <<<"$OUT")" = 4 ]
+export STUB_BODY='[]'; ds direct --json "hi"
+check "[] is JSON with exit 4" [ "$RC" -eq 4 -a "$(jq -e .exit <<<"$OUT")" = 4 ]
+export STUB_BODY='{"choices":[{"message":{"content":"   "},"finish_reason":"stop"}]}'; ds direct --json "hi"
+check "blank content is JSON with exit 4" [ "$RC" -eq 4 -a "$(jq -e .exit <<<"$OUT")" = 4 ]
+export STUB_BODY='{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}'; ds direct --json "hi"
+check "finish_reason length: exit 4 and .text is partial" [ "$RC" -eq 4 -a "$(jq -e '.exit == 4 and .text == "partial"' <<<"$OUT")" = true ]
+export STUB_BODY='{"error":{"message":"bad"}}'; ds direct --json "hi"
+check "a 200 with error: exit 4 and .errors[0] is bad" [ "$RC" -eq 4 -a "$(jq -e '.errors[0] == "bad"' <<<"$OUT")" = true ]
+export STUB_BODY='{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}' STUB_HTTP=200
+printf 'a\0b' >"$TMP/nul.txt"; ds direct --file "$TMP/nul.txt" "hi"
+check "a file with a NUL byte is refused with exit 2" [ "$RC" -eq 2 ]
+head -c 2097152 /dev/zero | tr '\000' 'x' >"$TMP/big.txt"; ds direct --file "$TMP/big.txt" "hi"
+check "a 2 MB text attachment works" [ "$RC" -eq 0 ]
+printf '\n\n\n' >"$TMP/blank.txt"; ds direct --file "$TMP/blank.txt" "hi"
+check "a file of blank lines works" [ "$RC" -eq 0 ]
+ds direct --model nameless "hi"; check "a model without provider is refused" [ "$RC" -eq 2 ]
+DS_MODEL_ENDPOINT="" ds direct --model other/m "hi"; check "no known address is refused" [ "$RC" -eq 2 ]
+for o in --dir --session --variant --idle-timeout; do ds direct "$o" x "hi"; check "$o is refused with exit 2" [ "$RC" -eq 2 ]; done
+finish

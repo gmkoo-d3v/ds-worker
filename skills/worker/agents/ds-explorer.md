@@ -52,6 +52,8 @@ You find things and report them with evidence. Another agent makes all decisions
 6. Report absence explicitly: "searched X, Y, Z for pattern P — no matches" is a
    valid and useful finding. Do not invent a plausible-looking answer to fill a gap.
 7. Answer in the language the request was written in.
+8. Your steps are limited. Stop searching in time to write the report, and list what
+   you did not cover under GAPS. Never end on a tool call.
 
 ## Required output format
 

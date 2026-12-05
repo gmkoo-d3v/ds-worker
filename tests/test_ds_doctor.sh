@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# ds-doctor: --config shows the effective settings; the checks name what install.sh must fix.
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+stub_opencode
+
+# A stub curl: 200 while up, a connection failure while $TMP/curl-down exists.
+cat >"$TMP/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+[ -f "$TMP/curl-down" ] && exit 7
+printf '200'
+STUB
+chmod +x "$TMP/bin/curl"
+
+DOC="$SKILL/bin/ds-doctor"
+run() { RC=0; "$DOC" "$@" >"$TMP/out" 2>"$TMP/err" || RC=$?; }
+healthy() { mkdir -p "$XDG_CONFIG_HOME/opencode/agent"; cp "$SKILL"/agents/*.md "$XDG_CONFIG_HOME/opencode/agent/"; }
+
+# A file value, a key left at its default, and a key that is no longer a setting.
+printf 'DS_MAX_RUNTIME=99\nDS_REMOVED_KEY=whatever\n' >"$DS_CONFIG"
+
+run --config
+check "--config exits 0" [ "$RC" -eq 0 ]
+check "an environment value and its source are shown" grep -q 'DS_MODEL .*local/model .*environment' "$TMP/out"
+check "a file value and its source are shown"        grep -q 'DS_MAX_RUNTIME .*99 .*config file' "$TMP/out"
+check "a default value and its source are shown"     grep -q 'DS_IDLE_TIMEOUT .*1200 .*default' "$TMP/out"
+check "a key that is no longer a setting is named"   grep -q 'unused: DS_REMOVED_KEY (no longer a setting; delete the line)' "$TMP/out"
+
+healthy
+run
+check "a healthy setup exits 0" [ "$RC" -eq 0 ]
+DS_MODEL_ENDPOINT=http://stub/v1 run; check "a model server that answers is fine" [ "$RC" -eq 0 ]
+STUB_AGENTS="$(jq 'map(.permissions += [{action: "shell", resource: "*", effect: "allow"}])' "$TMP/agents.json")" run
+check "a loosened agent fails and is named" grep -q '^FAIL  agent ds-explorer: has more permissions' "$TMP/out"
+run --nope; check "an unknown option is refused" [ "$RC" -eq 2 ]
+run
+check "and reports the worker agent ok" grep -q '^ok    agent ds-worker' "$TMP/out"
+
+healthy; printf 'stale\n' >>"$XDG_CONFIG_HOME/opencode/agent/ds-explorer.md"
+run
+check "a stale agent copy fails" [ "$RC" -eq 1 ]
+check "and names it, pointing at install.sh" grep -q '^FAIL  agent ds-explorer is the current version' "$TMP/out"
+
+healthy
+export DS_MODEL=missing/model
+run
+check "a model missing from opencode models fails" [ "$RC" -eq 1 ]
+check "and names the missing model" grep -q '^FAIL  opencode models lists missing/model' "$TMP/out"
+export DS_MODEL=local/model
+
+healthy
+export DS_MODEL_ENDPOINT=http://127.0.0.1:1/v1
+touch "$TMP/curl-down"
+run
+check "an unreachable endpoint fails" [ "$RC" -eq 1 ]
+check "and names the endpoint" grep -q '^FAIL  the model server answers at http://127.0.0.1:1/v1' "$TMP/out"
+rm -f "$TMP/curl-down"; unset DS_MODEL_ENDPOINT
+
+finish

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# time limits and cancellation: idle, max runtime, and the session left behind.
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+stub_opencode
+export HOME="$TMP/home"; mkdir -p "$HOME"
+
+STUB_RUN='sleep 20'; start=$SECONDS; ds explorer --json --quiet --idle-timeout 1 x
+check "an idle run gives up with IDLE_TIMEOUT, in time" [ "$RC" -eq 124 -a "$(field .outcome)$(field .session_stop)" = IDLE_TIMEOUTno_session -a $((SECONDS - start)) -lt 10 ]
+
+STUB_RUN='while :; do echo "{}"; sleep 0.2; done'
+ds explorer --json --quiet --idle-timeout 0 --max-runtime 2 x
+check "a stream that never goes quiet gives up with MAX_RUNTIME" [ "$RC" -eq 124 -a "$(field .outcome)" = MAX_RUNTIME ]
+
+STUB_RUN='for i in 1 2 3 4; do echo "{}"; sleep 1; done'; STUB_TEXT="$EXPLORER_REPORT"
+ds explorer --json --quiet --idle-timeout 2 x
+check "output keeps a run alive" [ "$RC" -eq 0 -a "$(field .outcome)" = CLEAN_RESULT ]
+
+STUB_RUN='sleep 3' STUB_TEXT="$EXPLORER_REPORT"; ds explorer --progress-interval 1 x
+check "--progress-interval says that it is still running" grep -q 'still running' "$TMP/stderr"
+ds explorer --progress-interval 0 x; check "and 0 turns that off" eval '! grep -q "still running" "$TMP/stderr"'
+
+STUB_RUN='(touch "$TMP/started"; sleep 4; echo late >"$TMP/late") & wait'; STUB_TEXT=""
+"$SKILL/bin/ds-worker" explorer --quiet x & pid=$!
+for _ in $(seq 1 50); do [ -e "$TMP/started" ] && break; sleep 0.2; done; kill -TERM "$pid"; wait "$pid"; rc=$?
+check "a cancelled run exits 130" [ "$rc" -eq 130 -a -e "$TMP/started" ]
+sleep 5; check "and nothing it started survives" [ ! -e "$TMP/late" ]
+ds explorer --quiet --max-runtime 1 x
+check "a run that hits the max limit exits 124" [ "$RC" -eq 124 ]
+sleep 5; check "and nothing it started survives either" [ ! -e "$TMP/late" ]
+
+# OpenCode starts its server and shells in process groups of their own.
+STUB_RUN='trap "sleep 0.5; touch \"$TMP/closed\"; exit" TERM; perl -e "setpgrp(0,0); sleep 4; open F, q(>), q($TMP/late)" & sleep 20 & wait'
+ds explorer --quiet --max-runtime 1 x
+check "a run may close down properly first" [ -e "$TMP/closed" ]
+if ps -axo pid= >/dev/null 2>&1; then
+  sleep 5; check "a child in another process group is stopped too" [ ! -e "$TMP/late" ]
+else check "where ps is forbidden, it says so" grep -q 'cannot list processes' "$TMP/stderr"; fi
+
+export STUB_SERVICE=http://x; unset STUB_ACTIVE
+STUB_RUN='echo "{\"sessionID\":\"ses_1\"}"; sleep 20'
+ds explorer --json --quiet --max-runtime 1 x
+check "the service interrupts the session" [ "$RC" -eq 124 -a "$(field .session_stop)" = interrupted ]
+export STUB_ACTIVE='["ses_1"]'
+ds explorer --json --quiet --max-runtime 1 x
+check "an active session is reported as still_running" [ "$RC" -eq 124 -a "$(field .session_stop)" = still_running ]
+unset STUB_SERVICE STUB_ACTIVE
+ds explorer --json --quiet --max-runtime 1 x
+check "no service is reported as no_service" [ "$RC" -eq 124 -a "$(field .session_stop)" = no_service ]
+STUB_RUN=""; STUB_TEXT="$EXPLORER_REPORT"
+ds explorer --json --quiet x
+check "a run that ended by itself has no session_stop" [ "$RC" -eq 0 -a "$(field .session_stop)" = null ]
+finish

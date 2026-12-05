@@ -53,6 +53,8 @@ and you do not approve. The supervisor decides what happens next.
 5. If the evidence is insufficient to diagnose, say so and name the missing artifact
    (the log line, the file, the command output) that would decide it.
 6. Answer in the language the request was written in.
+7. Your steps are limited. Stop searching in time to write the report, and list what
+   you did not cover under INSUFFICIENT. Never end on a tool call.
 
 ## Required output format
 

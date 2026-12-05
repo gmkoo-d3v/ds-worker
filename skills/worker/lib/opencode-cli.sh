@@ -1,54 +1,61 @@
-# OpenCode v2 CLI adapter, shared by ds-worker, ds-doctor, sync-agents and install.sh.
-#
-# v2 removed `opencode agent list` (it now prints help and exits 0, so a grep on
-# it silently finds nothing), `run --dir`, `run --attach` and `run --variant`.
-# Every call into the v2 CLI that differs from v1 goes through this file, so the
-# next CLI change has one place to land. tests/test_opencode_v2_contract.sh
-# checks these against the real binary.
+# OpenCode v2 CLI adapter: what ds-worker, ds-doctor and install.sh need to know
+# about its command line. tests/test_opencode_v2_contract.sh checks it against
+# the real binary.
 
-# Prints one `name (mode)` line per visible agent — the v1 `agent list` shape
-# the callers already parse. `opencode debug agents` emits a JSON array and has
-# been seen to return `[]` or a truncated document on a cold start, so a reply
-# only counts once it parses as a non-empty array. Returns 1 after 3 tries.
-oc_agent_list() {
-  local tmp attempt
-  tmp="$(mktemp "${TMPDIR:-/tmp}/oc-agents.XXXXXX")" || return 1
-  for attempt in 1 2 3; do
-    if opencode debug agents >"$tmp" 2>/dev/null \
-       && jq -e 'type == "array" and length > 0' "$tmp" >/dev/null 2>&1; then
-      jq -r '.[] | select(.hidden != true) | "\(.name) (\(.mode))"' "$tmp"
-      rm -f "$tmp"
-      return 0
-    fi
-    [ "$attempt" -lt 3 ] && sleep 1
+# OpenCode commands that answer at once, or have hung.
+oc() { perl -e 'alarm shift; exec @ARGV' 30 opencode "$@" </dev/null; }
+
+# Prints `ok` when an agent may be used in a directory, else what is wrong.
+# OpenCode can replace an unusable agent with the unrestricted default one, and a
+# project can redefine an agent, so this reads the permissions in effect there:
+# after the last deny-everything rule, only the role's own tools may be allowed.
+oc_check_agent() {   # $1 = agent, $2 = directory, $3 = write | read-only
+  local list server answer=""
+  list="$(mktemp "${TMPDIR:-/tmp}/oc-agents.XXXXXX")"
+  # Ask a private server first, like the one that will do the run. It starts cold,
+  # and one that is still loading answers with a part of the list: on a busy
+  # computer our agents were missing every time (2026-12-05). Then the background
+  # service, which is warm but may be down, and which can be a second behind. A
+  # file, not a pipe, because the CLI can exit before a pipe is drained.
+  for server in --standalone "" --standalone ""; do
+    (cd "$2" && oc debug agents ${server:+"$server"}) >"$list" 2>/dev/null \
+      && jq -e --arg agent "$1" 'any(.[]; .name == $agent)' "$list" >/dev/null 2>&1 && break
+    : >"$list"
   done
-  rm -f "$tmp"
-  return 1
+  answer="$(jq -r --arg agent "$1" --arg access "$3" '
+    (["read", "glob", "grep", "list", "lsp"] + (if $access == "write" then ["edit", "shell"] else [] end)) as $tools
+    | map(select(.name == $agent))
+    | if length > 1 then "is defined more than once" else .[0] end
+    | if type != "object" then .
+      elif .mode == "subagent" then "is mode=subagent, which `opencode run` cannot use (run install.sh)"
+      else (.permissions | map(.action == "*" and .resource == "*" and .effect == "deny") | rindex(true)) as $deny
+        | if .mode != null and $deny != null and ([.permissions[$deny + 1:][] | select(.effect != "deny") | .action] - $tools) == []
+          then "ok" else "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)" end
+      end' "$list" 2>/dev/null)" || answer=""
+  rm -f "$list"
+  printf '%s' "${answer:-is not listed by \`opencode debug agents\` (run install.sh; in a sandbox or on a busy computer that command can fail)}"
 }
 
-# v2 folds the reasoning variant into the model reference: provider/model#variant.
-# $1 = model (may be empty: OpenCode's default model answers), $2 = variant (may be empty).
-oc_model_ref() {
-  if [ -n "$2" ] && [ -n "$1" ]; then
-    printf '%s#%s' "$1" "$2"
-  else
-    printf '%s' "$1"
-  fi
-}
-
-# v2 `run` has no --dir: the agent works in the process's cwd (also through
-# --server: the server uses the client's cwd). Meant to be the command handed
-# to ds_run_with_watchdog, which runs it in a background subshell, so the cd,
-# the export and the exec never touch the caller. A non-empty
-# OC_SERVER_PASSWORD (a plain shell variable) reaches the child only, as the
-# OPENCODE_PASSWORD the v2 client reads for --server. stdin is /dev/null: v2
-# `run` reads a non-terminal stdin to EOF before it starts (measured: an open
-# pipe held it for as long as the pipe stayed open).
-oc_in_dir() {
+# v2 `run` has no --dir: the agent works in the process's cwd. stdin is
+# /dev/null because `run` reads an open pipe to its end before it starts.
+# Meant as the command of ds_run_with_watchdog, which runs it in a subshell.
+oc_in_dir() {   # $1 = directory, rest = command
   cd "$1" || exit 1
   shift
-  if [ -n "${OC_SERVER_PASSWORD:-}" ]; then
-    export OPENCODE_PASSWORD="$OC_SERVER_PASSWORD"
-  fi
   exec "$@" </dev/null
+}
+
+# A run we gave up can live on in OpenCode's background service (seen
+# 2026-11-30); ask the service to interrupt that session and say what it did.
+oc_stop_session() {   # $1 = session id, may be empty
+  local reply active
+  [ -n "$1" ] || { printf 'no_session'; return 0; }
+  case "$(oc service status 2>/dev/null | head -n 1)" in
+    http*) ;;
+    *) printf 'no_service'; return 0 ;;
+  esac
+  reply="$(oc api session.interrupt --param "sessionID=$1" 2>/dev/null)" \
+    && active="$(oc api session.active 2>/dev/null)" || { printf 'failed'; return 0; }
+  case "$active" in *"\"$1\""*) printf 'still_running'; return 0 ;; esac
+  if jq -e '.interrupted == true' <<<"$reply" >/dev/null 2>&1; then printf 'interrupted'; else printf 'not_running'; fi
 }

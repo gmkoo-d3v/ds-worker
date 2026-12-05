@@ -1,246 +1,148 @@
-# worker
+# ds-worker
 
 **English** · [한국어](README.ko.md)
 
-A skill that keeps Claude or Codex in the **supervisor** seat and hands wide,
-repetitive work to a model you choose — a local model server or any hosted API
-OpenCode can reach — running as sandboxed OpenCode agents. The command is
-`ds-worker`; *ds* stands for **delegated subagent**.
+Your coding agent thinks. Your local model does the legwork.
 
-```
-        ┌──────────────────────────┐
-        │ Claude / Codex           │
-        │ SUPERVISOR               │  decompose · decide · verify
-        └────────────┬─────────────┘
-                     │ ds-worker (Bash)
-        ┌────────────▼─────────────┐
-        │ opencode run --standalone│  OpenCode v2: private server per call
-        │   (or --server: ds-serve)│  DS_SERVE=auto, password-protected
-        └────────────┬─────────────┘
-                     │ --agent --model $DS_MODEL
-       ┌─────────────┼─────────────┐
-       ▼             ▼             ▼
-  ds-explorer   ds-worker    ds-reviewer
-   read-only     can write    read-only
+ds-worker lets Claude Code, Codex and OpenCode hand small tasks to a model on your own machine or network. When it searches a codebase or reads a long log, your agent spends tokens only on the request and the report.
 
-  ds-worker critic   doc-critic, a second model's audit
-  ds-worker direct   one chat completion, no OpenCode, no tools
+```mermaid
+flowchart LR
+  A["Your agent<br>decides and checks"] -- one small task --> B[ds-worker]
+  B --> C["Your model<br>reads, searches, edits"]
+  C -- report --> B
+  B -- "report, changed files, test result" --> A
 ```
 
-The supervisor decomposes the task, decides, and verifies everything that comes
-back; the worker reads, searches and edits within a sandbox. Results are claims
-until the supervisor checks them — see
-[`references/verification.md`](skills/worker/references/verification.md).
+## What you can ask for
 
-## Requirements
+Say it to your agent in your own words:
 
-- [OpenCode](https://opencode.ai) v2 (`tests/test_opencode_v2_contract.sh`
-  checks the CLI shape this toolkit depends on), plus `jq`, `curl`, `perl`, `git`
-- A model OpenCode can reach, listed by `opencode models`:
-  - **Local**: any OpenAI-compatible server (vLLM, llama.cpp, Ollama,
-    LM Studio, …) added as a provider in `~/.config/opencode/opencode.jsonc`
-  - **Hosted**: any provider you signed in to with `opencode auth login`
+| You say | What runs | Can it change files? |
+|---|---|---|
+| "Have the local model find every caller of `checkToken`." | `explorer` | no |
+| "Let the local model work out why `test.log` fails." | `reviewer` | no |
+| "Delegate this: `checkToken` must return 401 for an expired token. Test with `npm test`." | `worker` | **yes** |
+| "Have the ds-worker critic review `docs/plan.md`." | `critic` | no |
 
 ## Install
 
-```bash
-./install.sh --model <provider/model>              # e.g. the name `opencode models` prints
-./install.sh --model <provider/model> --critic-model <another/model>
+You need macOS or Linux, [OpenCode](https://opencode.ai) v2, `git`, `jq`, `curl` and `perl`.
+
+**1. Add your model to OpenCode.** Any server with an OpenAI-compatible API works, such as vLLM, llama.cpp, Ollama or LM Studio. The model must support tool calls. Put this in `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "providers": {
+    "local": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://localhost:8000/v1", "apiKey": "none" },
+      "models": { "my-model": {} }   // the name your server uses
+    }
+  }
+}
 ```
 
-Run in a terminal without `--model`, it lists your models and asks.
+For a hosted model, run `opencode auth login` and pick a name from `opencode models`.
 
-- Four OpenCode personas (`ds-explorer`, `ds-reviewer`, `ds-worker`,
-  `doc-critic`) → `~/.config/opencode/agent/`
-- `ds-worker` / `ds-serve` / `ds-doctor` / `ds-worker-rr` / `sync-agents` → `~/.local/bin/`
-- `/doc-review` command → `~/.config/opencode/command/`
-- Skill → `~/.claude/skills/worker` · `~/.codex/skills/worker`
-- `DS_MODEL` (and `DS_MODEL_CRITIC`) → `~/.config/ds-worker/config`; the
-  installer never edits OpenCode's own configuration
+**2. Install ds-worker.** Keep the folder, because the installed commands are links into it.
 
 ```bash
-ds-doctor      # diagnostics: tools, credentials, model, agents, endpoint
+git clone https://github.com/gmkoo-d3v/ds-worker.git && cd ds-worker
+./install.sh --model local/my-model
 ```
 
-## Usage
+**3. Check it.** No line should say `FAIL`. If the command is not found, add `~/.local/bin` to your `PATH`.
 
 ```bash
-ds-worker explorer "Find every call site of checkToken in src/ — list all of them, not a sample. file:line required."
-ds-worker reviewer --file test.log "Rank the root-cause candidates for this failure, reading the log to its end."
-ds-worker worker "checkToken at src/auth.ts:42 returns 500 for an expired token. Make it 401. Verify: npm test -- auth"
-ds-worker critic --file docs/plan/foo.md "Audit the supplied document before delivery."
-ds-worker direct --file test.log "Rank the root-cause candidates."   # no OpenCode, no tools
-sync-agents                 # check persona registry drift
-sync-agents --install       # install managed persona updates
+ds-doctor
 ```
 
-`direct` sends one chat completion straight to the model's OpenAI-compatible
-endpoint with the files inlined. It needs only `curl` and `jq`, so it keeps
-working when the OpenCode CLI changes; the model has no tools, so hand it
-everything it needs. For a hosted API, set `DS_MODEL_API_KEY_ENV` to the name
-of the environment variable that holds the key.
+`critic` is most useful with a different model: `./install.sh --critic-model <provider/model>`.
+
+## Use it from the terminal
 
 ```bash
-ds-serve start|status|stop    # resident v2 backend; password in ~/.local/state/ds-worker/serve.password (0600)
+ds-worker explorer "List every caller of checkToken, with file:line."
+ds-worker reviewer --file test.log "What is the root cause of this failure?"
+ds-worker direct --file test.log "Which assertion failed?"
 ```
+
+`direct` sends one question and the attached files straight to the model, without OpenCode. `ds-worker --help` lists every option.
+
+### Changes you can check
+
+Models sometimes say "done" when it is not. Give `worker` a test, and ds-worker runs it itself:
+
+```console
+$ ds-worker worker --verify "python3 test_auth.py" \
+    "In src/auth.py, make check_token return 401 for an expired token. Change nothing else."
+### STATUS
+`DONE` — added the expiry check ...
+--
+role=worker outcome=CLEAN_RESULT exit=0 ...
+changed_files=src/auth.py ...
+verify exit=0 ...
+```
+
+The lines after `--` come from ds-worker, not from the model.
+
+To review a change before it reaches your files, add `--worktree`. The model then works in a separate copy of your last commit. If you like the result, run this in the top folder of your repository, with the `dir=` path that ds-worker printed:
 
 ```bash
-bash tests/test_opencode_v2_contract.sh                    # CLI shape vs. the installed opencode
-DS_CONTRACT_LIVE=1 bash tests/test_opencode_v2_contract.sh # + real round trips to your model
-for t in tests/test_*.sh; do bash "$t"; done               # unit tests (stubbed opencode)
+dir=<the dir= path>
+git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git rev-parse HEAD)" | git apply && git worktree remove --force "$(git -C "$dir" rev-parse --show-toplevel)"
 ```
 
-## Configuration
+## Safety
 
-`~/.config/ds-worker/config` — created by `install.sh` from
-[`config.example`](skills/worker/config.example). Precedence is
-**environment > config file > built-in default**, so the file sets your normal
-preference and an environment variable still overrides a single call.
+- `explorer`, `reviewer` and `critic` cannot edit files or run commands. ds-worker checks this before every run. It refuses to start if a project has loosened the limits.
+- `worker` **can run commands** with your user's rights. OpenCode is set to keep it in its folder, but there is no operating-system sandbox. Do not use it on code you do not trust.
+- When you cancel a run or it reaches a time limit, ds-worker also stops what the run started. If it cannot confirm that, it says so.
+- Logs of what the model wrote, read and ran are in `~/.local/state/ds-worker/runs`. Only you can read them.
 
-```bash
-ds-doctor --config        # every setting, its value, and where that value came from
-```
+## When something goes wrong
 
-It lives in your own config directory rather than beside the skill on purpose:
-the skill directory is a git checkout that may be linked into several tools or
-accounts, so a settings file there could not be written by every user of it,
-and every edit would dirty the working tree.
+Run `ds-doctor` first. It names what is missing.
 
-The file is parsed, not sourced — unknown keys are reported with a line number
-and ignored, and nothing in it is executed.
-
-| Setting | Default |
+| You see | Do this |
 |---|---|
-| `DS_MODEL` | none — set by `install.sh --model`; every role uses it |
-| `DS_MODEL_EXPLORER` / `DS_MODEL_REVIEWER` / `DS_MODEL_WORKER` | `DS_MODEL` |
-| `DS_MODEL_EXPLORER_FALLBACK` / `DS_MODEL_REVIEWER_FALLBACK` / `DS_MODEL_WORKER_FALLBACK` | empty |
-| `DS_MODEL_CRITIC` | empty (OpenCode's default model; pick one other than `DS_MODEL`) |
-| `DS_MODEL_RETRIES` | `2` (attempts per model before moving to the next) |
-| `DS_MODEL_ENDPOINT` | empty (the provider's `baseURL` in `opencode.jsonc`) |
-| `DS_MODEL_AUTODETECT` | `1` (follow a server that serves one model) |
-| `DS_MODEL_API_KEY_ENV` | empty (name of the variable holding an API key, for `direct`) |
-| `DS_RR_MODELS` | empty (models `ds-worker-rr` rotates over) |
-| `DS_IDLE_TIMEOUT` | `1200` seconds without an NDJSON write (`0` disables) |
-| `DS_MAX_RUNTIME` | `3600` seconds |
-| `DS_TIMEOUT` | `3600` seconds (legacy alias for `DS_MAX_RUNTIME`) |
-| `DS_PROGRESS_INTERVAL` | `15` seconds (`0` disables progress notices) |
-| `DS_AUTO_RECOVER_READONLY` | `1` (one recovery for explorer/reviewer) |
-| `DS_RECOVERY_IDLE_TIMEOUT` / `DS_RECOVERY_MAX_RUNTIME` | `60` / `180` seconds |
-| `DS_OPENCODE_HOST` / `DS_OPENCODE_PORT` | `127.0.0.1` / `4096` (scans upward if busy) |
-| `DS_PORT_SCAN` | `20` (ports tried from `DS_OPENCODE_PORT`) |
-| `DS_SERVE` | `off` (`auto` runs through the `ds-serve` backend; about 1.7 s less per call, recovery stays `--standalone`) |
-| `DS_AUTO` | `1` (passes `--auto`) |
-| `DS_STATE_DIR` | `~/.local/state/ds-worker` |
+| `is not listed by opencode debug agents` | Run `./install.sh`. If your agent runs commands in a sandbox, let it run `ds-worker` outside. |
+| `has more permissions here than its role allows` | Run `./install.sh`. If it stays, look for an agent with that name in the project. |
+| exit 4 | The final report is missing or incomplete. Ask again, or continue with `--session <id>`. |
+| exit 5 | Your `--verify` test failed. The change is not done. |
+| exit 124 | A time limit ended the run. Look at the changed files before you try again. |
 
-### Choosing models
+## Settings
 
-Any model `opencode models` lists works; the toolkit has no built-in choice.
-A small, fast model is usually enough for `explorer` and `reviewer`, whose
-claims the supervisor verifies anyway; `worker` writes code, where a
-plausible-but-wrong edit is the expensive failure, so it may deserve a stronger
-one (`DS_MODEL_WORKER`). `critic` is a cross-model audit: give it a model other
-than `DS_MODEL`.
+Settings are in `~/.config/ds-worker/config`. An environment variable with the same name wins for one call. `ds-doctor --config` shows the values in effect.
 
-`ds-worker` tries a role's model up to `DS_MODEL_RETRIES` times, then its
-fallback up to `DS_MODEL_RETRIES` times, stopping at the first success.
-`--model <provider/model>` skips the chain for one call. The JSON result
-records the model actually used (`model`, `attempts`, `fallback_used`).
+| Setting | Default | Meaning |
+|---|---|---|
+| `DS_MODEL` | – | the model for every role except `critic` |
+| `DS_MODEL_CRITIC` | OpenCode's default | the model for `critic` |
+| `DS_IDLE_TIMEOUT` | 1200 | stop after this many seconds without output (0 = never) |
+| `DS_MAX_RUNTIME` | 3600 | stop after this many seconds in any case |
+| `DS_MODEL_ENDPOINT` | from `opencode.jsonc` | `direct` only: the server's address |
+| `DS_MODEL_API_KEY_ENV` | – | `direct` only: the *name* of the variable with the API key |
+| `DS_STATE_DIR` | `~/.local/state/ds-worker` | logs and worktrees |
 
-A local server that serves one model at a time makes a pinned name go stale
-when you load another. Autodetect asks the endpoint which models it serves and
-follows it only when that is one model — a single entry, or aliases of the same
-weights (entries sharing one `root`, as vLLM lists `--served-model-name`
-aliases) — and only to a model in the provider's catalog. A configured alias
-is kept as is; a hosted API listing several models keeps its pin.
-
-- `explorer` reads and searches only.
-- `reviewer` diagnoses logs, diffs, and test output without changing files.
-- `worker` performs a tightly specified edit and reports its verification.
-  Because a timeout can land after a partial edit, `worker`'s chain only
-  advances to the next attempt while `--dir` is a git working tree confirmed
-  unchanged since the chain started — otherwise it stops immediately and
-  hands the partial result back to the supervisor. See "Safety model" below.
-
-For a slow local reasoning model, set the provider's `chunkTimeout` and absolute
-`timeout` in OpenCode's provider configuration. `ds-worker` separately watches
-NDJSON output activity and enforces `DS_MAX_RUNTIME`.
-
-## Safety model
-
-- `ds-explorer` and `ds-reviewer` declare `edit: deny`, `bash: deny`.
-  `--auto` cannot override `deny` (measured: a bash request returns `NO_BASH`,
-  zero tool calls).
-- All three roles also set `task: deny` and `skill: deny`, closing the path where
-  an agent spawns a subagent to escape its own permission boundary.
-  Decomposition belongs to the supervisor.
-- **That guarantee only holds while the agent actually applies.** OpenCode has
-  several paths where it silently ignores an agent and falls back to the
-  unrestricted default: a symlinked definition file, `mode: subagent`, a
-  misspelled name, a stale cached backend. So `ds-worker` checks the agent before
-  the call and, after it, greps stderr for `Falling back to default agent` and
-  **fails hard with exit 3**.
-  Details: [references/opencode-cli.md](skills/worker/references/opencode-cli.md), "Traps".
-- Every persona starts its permissions with `"*": deny` and allows tools back
-  by name. OpenCode v2 begins every agent from `"*": allow`, so without that
-  line a tool nobody named is granted — measured: the code-mode `execute` tool,
-  and through it `worktree_create`, `session_move` and remote MCP servers. With
-  it, `execute` is not offered at all, and reads still work. `execute` did not
-  reach shell or edit tools that were denied (they were absent inside it).
-- MCP tools sit outside the native permission keys, so an MCP server declared
-  in `opencode.jsonc` would otherwise hand every agent its tools — a shell
-  included — regardless of `bash: deny`. The wildcard deny covers them; the
-  personas allow back a named read-only set (`serena_find_symbol`, …).
-- `worker` is the only role that may write. Committing, pushing, PRs and
-  dependency changes remain supervisor responsibilities.
-- The writing role refuses to run when `--dir` is `$HOME` or `/`.
-- The writing `worker` role's primary/fallback chain never advances past an
-  attempt that may have edited files: it snapshots `git status --porcelain`
-  in `--dir` before the chain starts and re-checks it after every failed
-  attempt, stopping the chain the moment anything differs (or `--dir` is not
-  a git working tree at all, since that can't be confirmed either way).
-- The backend binds loopback. Any other bind is refused without
-  `OPENCODE_SERVER_PASSWORD`.
-
-## Result and timeout contract
-
-`ds-worker --json` emits one structured result after the raw NDJSON stream is
-saved under `DS_STATE_DIR`. The `outcome` field distinguishes `CLEAN_RESULT`,
-`FINAL_ARTIFACT_MISSING`, `TOOL_ONLY_NO_FINAL_ARTIFACT`, `IDLE_TIMEOUT`,
-`MAX_RUNTIME`, and other failures. Exit `124` is always uncertain work: inspect
-`raw_log`, `stderr_log`, and the session before continuing. Beyond `ds-worker`'s
-own git-guarded primary/fallback chain (see "Safety model"), the supervisor
-should never re-invoke a writing role automatically.
-
-JSON results also include `agent` (the OpenCode agent that ran) and `model`
-(`null` for a critic call with no `DS_MODEL_CRITIC`, where OpenCode's default
-model answered).
-
-The wrapper's idle timer resets on every NDJSON write, including reasoning and
-tool events, while `DS_MAX_RUNTIME` is an independent absolute cap. Numeric
-progress notices go to stderr at `DS_PROGRESS_INTERVAL` and never include raw
-model output.
-
-If an explorer or reviewer has a session but no required final report, the
-wrapper makes at most one read-only recovery request in that same session. A
-successful recovery sets `recovered: true`; the original result remains visible
-through `initial_outcome`, `initial_exit`, and `initial_timeout_reason`. Disable
-this behavior with `DS_AUTO_RECOVER_READONLY=0`.
-
-## After editing an agent definition
+## Update, remove, develop
 
 ```bash
-./install.sh      # copies real files
+git pull && ./install.sh     # update
+bash tests/run-all.sh        # run the tests; they call no model
 ```
 
-Symlinked definitions appear in `opencode debug agents` but are ignored at run time.
-The resident backend restarts itself when the agent-file fingerprint changes.
+To remove ds-worker:
 
-## Run logs
+```bash
+rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/opencode/agent/{ds-explorer,ds-reviewer,ds-worker,doc-critic}.md
+rm -rf ~/.config/opencode/skill/worker ~/.config/ds-worker
+```
 
-`~/.local/state/ds-worker/runs/<timestamp>-<role>.ndjson` — the raw event stream
-and matching `.stderr` file for every call. A recovery, when attempted, gets
-separate `-recovery.ndjson` and `-recovery.stderr` files.
+The second command also deletes backups (`*.bak.*`) that `install.sh` made in those folders. Logs and worktrees stay in `~/.local/state/ds-worker`. If you delete that folder, run `git worktree prune` in the repositories where you used `--worktree`.
 
-## License
+Your agent reads [SKILL.md](skills/worker/SKILL.md). The OpenCode behavior that the code relies on is in [opencode-cli.md](skills/worker/references/opencode-cli.md).
 
-[MIT](LICENSE)
+[MIT license](LICENSE)
