@@ -8,9 +8,9 @@ arg() { grep -qxF -- "$1" "$TMP/argv"; }
 
 # role, agent, complete report, the same without its last part
 while IFS='|' read -r role agent report partial; do
-  export STUB_TEXT="${!report}"; ds "$role" --json x
+  export STUB_TEXT="${!report}"; ds "$role" --json --dir "$TMP/work" x
   check "$role: a complete report, from $agent" eval '[ "$RC" -eq 0 ] && [ "$(field .outcome)" = CLEAN_RESULT ] && arg "$agent"'
-  export STUB_TEXT="$partial"; ds "$role" x
+  export STUB_TEXT="$partial"; ds "$role" --dir "$TMP/work" x
   check "$role: an incomplete report is exit 4, and still printed" [ "$RC" -eq 4 -a "$OUT" = "$partial" ]
 done <<'ROLES'
 explorer|ds-explorer|EXPLORER_REPORT|### SUMMARY
@@ -44,10 +44,10 @@ ds explorer --json x; check "the summary is not mixed into --raw" [ -z "$(ds exp
 check "the status field of earlier versions is there" [ "$(field '.status + (.wrapper_exit | tostring)')" = completed0 ]
 
 export STUB_TEXT="" STUB_RUN='echo run >>"$TMP/runs"; echo "{\"type\":\"error\",\"error\":{\"message\":\"boom\"}}"; exit 7'
-ds worker --json x
+ds worker --json --dir "$TMP/work" x
 check "a failed run is exit 1 with its error, tried once" \
   [ "$RC" -eq 1 -a "$(field '.outcome + .errors[0]')" = FAILEDboom -a "$(wc -l <"$TMP/runs")" -eq 1 ]
-ds worker --quiet x; check "and its error is shown" grep -qx boom "$TMP/stderr"
+ds worker --quiet --dir "$TMP/work" x; check "and its error is shown" grep -qx boom "$TMP/stderr"
 export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='echo "Falling back to default agent" >&2'
 ds explorer --json x; check "the unrestricted agent is exit 3" [ "$RC" -eq 3 -a "$(field .outcome)" = UNRESTRICTED_AGENT ]
 
@@ -78,7 +78,6 @@ for server in service --standalone; do   # seen 2026-12-05 on a busy computer
 done
 refused "a missing file" explorer --file "$TMP/none" x
 refused "--verify for a reader" explorer --verify true x
-refused "--worktree for a reader" explorer --worktree x
 refused "a writer in the home folder" worker --dir "$HOME" x
 DS_MODEL="" refused "no model" explorer x
 agents() { jq "$1" "$TMP/agents.json"; }

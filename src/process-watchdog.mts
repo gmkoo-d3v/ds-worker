@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { closeSync, fstatSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
 
 export type GivenUp = "" | "idle" | "max-runtime" | "interrupted";
@@ -35,9 +35,9 @@ export async function runWithWatchdog(
   at: { cwd: string; stdout: string; stderr: string; input?: string; env?: Record<string, string> },
   limits: Limits,
 ): Promise<{ code: number; givenUp: GivenUp }> {
-  const outFd = openSync(at.stdout, "w");
-  const errFd = openSync(at.stderr, "w");
+  const outFd = openSync(at.stdout, "wx", 0o600);
   try {
+    const errFd = openSync(at.stderr, "wx", 0o600);
     let child: ChildProcess;
     try {
       child = spawn(command[0] ?? "", command.slice(1), {
@@ -68,7 +68,8 @@ export async function runWithWatchdog(
       exitSignal = signal;
       notify();
     });
-    child.on("error", () => {
+    child.on("error", (error) => {
+      try { appendFileSync(at.stderr, `${error.message}\n`); } catch {}
       spawnFailed = true;
       exited = true;
       notify();
@@ -120,6 +121,7 @@ export async function runWithWatchdog(
         throw error;
       }
       if (state.givenUp !== "") await exitedPromise;
+      else if (child.pid !== undefined) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
       let code: number;
       if (spawnFailed) code = 127;
       else if (exitSignal !== null) code = 128 + (constants.signals[exitSignal] ?? 0);

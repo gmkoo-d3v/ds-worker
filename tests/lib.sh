@@ -33,7 +33,7 @@ WORKER_REPORT=$'### STATUS\n### CHANGES\n### VERIFICATION\n### NOT DONE\n### RIS
 
 # A stub `opencode` first on PATH, and settings that touch nothing real.
 # `opencode run` leaves its arguments in $TMP/argv and its directory in $TMP/cwd,
-# runs the shell code in $STUB_RUN, then answers with $STUB_TEXT.
+# runs the shell code in $STUB_RUN, then answers with $STUB_TEXT. `debug agents` runs $STUB_CHECK first.
 stub_opencode() {
   mkdir -p "$TMP/bin" "$TMP/work"
   cat >"$TMP/bin/opencode" <<'STUB'
@@ -41,6 +41,7 @@ stub_opencode() {
 printf '%s\n' "$*" >>"$TMP/opencode.calls"   # every call, for the tests that expect none
 case "${1:-} ${2:-}" in
   "debug agents")
+    eval "${STUB_CHECK:-}"
     # A server that is still loading lists only the built-in agents.
     if [ "${3:-service}" = "${STUB_LOADING:-}" ]; then echo '[{"name": "build"}]'; exit 0; fi
     if [ -n "${STUB_COLD:-}" ] && [ ! -e "$STUB_COLD" ]; then touch "$STUB_COLD"; echo "[]"; exit 0; fi

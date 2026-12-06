@@ -26,7 +26,7 @@ mkdir -p "$BOX/work" && cd "$BOX/work" && git init -q . && echo 1 >a && git add 
 
 export STUB_RUN='echo x >"$BOX/outside"; echo y >inside'
 ds worker --json --quiet x
-check "the worker cannot write next to its folder" [ ! -e "$BOX/outside" -a -e "$BOX/work/inside" ]
+check "the worker cannot write next to its folder" [ ! -e "$BOX/outside" -a -e "$(field .work_dir)/inside" -a ! -e "$BOX/work/inside" ]
 check "and the result says it ran in the sandbox" [ "$RC" -eq 0 -a "$(field .sandbox)" = seatbelt ]
 check "the field comes last" [ "$(field 'keys_unsorted | last')" = sandbox ]
 ds worker x; check "the summary says so too" grep -q 'sandbox=seatbelt' "$TMP/stderr"

@@ -1,13 +1,14 @@
-import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { baseCommit, changedFiles, snapshot } from "./changes.mts";
-import type { Snapshot } from "./changes.mts";
+import { basename, join, resolve } from "node:path";
+import { capture } from "./capture.mts";
+import type { Capture } from "./capture.mts";
 import { configPath, loadConfig } from "./config.mts";
 import type { Key } from "./config.mts";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mts";
 import { callerDir, headLines, onPath, readIfFile, tailLines } from "./io.mts";
+import { prepareRun, removeRun, runStamp } from "./isolated-copy.mts";
+import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
 import type { GivenUp } from "./process-watchdog.mts";
 import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mts";
@@ -23,7 +24,8 @@ subagent). The caller is the supervisor: what this prints is a claim to verify.
 roles:
   explorer   read-only: map code, repeat a search, gather candidates
   reviewer   read-only: diagnose a log, a stack trace, a diff
-  worker     make a tightly specified change (edits files, runs commands)
+  worker     make a tightly specified change (edits files, runs commands) in a copy
+             of --dir, or of its repository, under DS_STATE_DIR/runs; --dir is not written
   critic     audit a document with DS_MODEL_CRITIC, a different model
   direct     one chat request: no OpenCode, no tools, only what --file gives it
 
@@ -37,13 +39,12 @@ options:
 not for direct:
   --dir <path>          where the agent works (default: the current directory)
   --variant <name>      the provider's reasoning effort (high, max, ...)
-  --session <id>        continue an earlier session
-  --continue            continue the last session
+  --session <id>        continue an earlier session (not for worker)
+  --continue            continue the last session (not for worker)
   --raw                 print the raw event stream
   --idle-timeout <sec>  give the run up after this long without output
 worker only:
-  --verify <command>    run this in --dir afterwards and report its real result
-  --worktree            work in a new git worktree of --dir's last commit
+  --verify <command>    run this in the copy afterwards and report its real result
 
 exit: 0 done, 1 failed, 2 not started, 3 sandbox not applied, 4 no final
   report, 5 --verify failed, 124 a time limit ended it, 130 it was cancelled
@@ -67,7 +68,6 @@ type Options = {
   variant: string;
   session: string;
   verify: string;
-  worktree: boolean;
   json: boolean;
   raw: boolean;
   continue: boolean;
@@ -84,10 +84,12 @@ type Run = {
   code: number;
   givenUp: Reason;
   stopped: string;
-  changed: string[] | null;
   verifyRc: number | null;
   parsed: Parsed;
 };
+
+type Logs = { raw: string; err: string; verify: string };
+type Copy = { name: string; cwd: string; captured: Capture };
 
 type Result = {
   role: string;
@@ -98,12 +100,18 @@ type Result = {
   agent: string | null;
   model: string | null;
   dir: string;
+  work_dir: string | null;
+  run: string | null;
   session: unknown;
   tools: unknown[];
   tokens: unknown;
   text: string;
   errors: string[];
   changed_files: string[] | null;
+  excluded: Excluded[] | null;
+  flagged: string[] | null;
+  patch: string | null;
+  patch_sha256: string | null;
   session_stop: string | null;
   raw_log: string;
   stderr_log: string;
@@ -115,8 +123,6 @@ function usage(): never {
   process.stderr.write(USAGE);
   throw new Refusal("");
 }
-
-const pad2 = (value: number): string => String(value).padStart(2, "0");
 
 async function parseArgs(argv: string[]): Promise<Options> {
   const config = loadConfig();
@@ -157,7 +163,6 @@ async function parseArgs(argv: string[]): Promise<Options> {
   let variant = "";
   let session = "";
   let verify = "";
-  let worktree = false;
   let json = false;
   let raw = false;
   let cont = false;
@@ -176,8 +181,9 @@ async function parseArgs(argv: string[]): Promise<Options> {
     if (role === "direct" && ["--dir", "--variant", "--session", "--continue", "--raw", "--idle-timeout"].includes(arg)) {
       throw new Refusal(`direct: ${arg} does not apply: there is no OpenCode process and no session`);
     }
-    if ((arg === "--verify" || arg === "--worktree") && role !== "worker") {
-      throw new Refusal(`${arg} is for the worker role`);
+    if (arg === "--verify" && role !== "worker") throw new Refusal(`${arg} is for the worker role`);
+    if (role === "worker" && (arg === "--session" || arg === "--continue")) {
+      throw new Refusal(`worker: ${arg} does not apply: each run has its own copy and OpenCode state`);
     }
     if (value === "" && ["--file", "--model", "--max-runtime", "--timeout", "--dir", "--variant", "--session", "--idle-timeout", "--verify", "--progress-interval"].includes(arg)) {
       throw new Refusal(`${arg} needs a value`);
@@ -200,7 +206,6 @@ async function parseArgs(argv: string[]): Promise<Options> {
       case "--session": session = value; index += 1; break;
       case "--idle-timeout": idleTimeout = value; index += 1; break;
       case "--verify": verify = value; index += 1; break;
-      case "--worktree": worktree = true; break;
       case "--continue": cont = true; break;
       case "--raw": raw = true; json = false; break;
       case "--progress-interval": progress = value; index += 1; break;
@@ -244,18 +249,22 @@ async function parseArgs(argv: string[]): Promise<Options> {
   const max = BigInt(maxRuntime);
   if (max <= 0n || max > 9223372036854775807n) throw new Refusal("--max-runtime must be greater than zero");
   const given = dir === "" ? "." : dir;
-  const target = given.startsWith("/") ? given : `${process.cwd()}/${given}`;
-  let enterable = false;
-  try { enterable = statSync(target).isDirectory(); } catch {}
-  if (!enterable) throw new Refusal("--dir does not exist");
   dir = resolve(callerDir(), given);
+  let named = "";
+  let real = "";
+  try {
+    named = realpathSync(dir);
+    real = realpathSync(given.startsWith("/") ? given : `${process.cwd()}/${given}`);
+  } catch {}
+  if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
+  if (named !== real) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
   for (const tool of ["curl", ...(agent ? ["opencode"] : [])]) {
     if (!onPath(tool)) throw new Refusal(`${tool} not found on PATH`);
   }
 
   return {
     role, model, agent, access, report: patterns, dir, variant, session, verify,
-    worktree, json, raw, continue: cont, quiet, progress: Number(progress), files, prompt,
+    json, raw, continue: cont, quiet, progress: Number(progress), files, prompt,
     idleTimeout: Number(idleTimeout), maxRuntime: Number(maxRuntime), config,
   };
 }
@@ -282,8 +291,9 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
     const request = join(dir, "request");
     writeFileSync(request, directRequest(modelId, options.prompt, options.files), { mode: 0o600 });
     if (!options.quiet) process.stderr.write(`ds-worker: role=direct model=${model} endpoint=${endpoint} raw_log=${logs.raw}\n`);
-    writeFileSync(logs.raw, "");
+    writeFileSync(logs.raw, "", { flag: "wx", mode: 0o600 });
     const httpFile = `${logs.log}.http`;
+    await start();
     const run = await runWithWatchdog(
       ["curl", "-q", "-gsS", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, `${endpoint.replace(/\/$/, "")}/chat/completions`],
       { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` },
@@ -294,28 +304,29 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
     let code = run.code;
     if (code === 0 && !http.startsWith("2")) code = 1;
     const parsed = parseReply(readFileSync(logs.raw, "utf8"), http === "" ? "000" : http, readFileSync(logs.err, "utf8"));
-    return { code, givenUp: run.givenUp, stopped: "", changed: null, verifyRc: null, parsed };
+    return { code, givenUp: run.givenUp, stopped: "", verifyRc: null, parsed };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-async function runOpenCode(options: Options, logs: { raw: string; err: string }, sandbox: SandboxPaths | null): Promise<Run> {
-  const check = checkAgent(options.agent, options.dir, options.access);
+async function runOpenCode(options: Options, cwd: string, logs: { raw: string; err: string }, sandbox: SandboxPaths | null): Promise<Run> {
+  const check = checkAgent(options.agent, cwd, options.access);
   if (check !== "ok") throw new Refusal(`agent '${options.agent}' ${check}`);
   const args = ["run", "--agent", options.agent, "--format", "json", "--standalone", "--auto"];
   if (options.model !== "") args.push("--model", options.variant === "" ? options.model : `${options.model}#${options.variant}`);
   if (options.session !== "") args.push("--session", options.session);
   if (options.continue) args.push("--continue");
   for (const file of options.files) args.push("--file", file);
-  args.push("--", `[supervisor task | role=${options.role} | cwd=${options.dir}]\n\n${options.prompt}\n\nReport using your required output format. If you cannot establish something,\nsay so explicitly rather than filling the gap with a plausible guess.`);
+  args.push("--", `[supervisor task | role=${options.role} | cwd=${cwd}]\n\n${options.prompt}\n\nReport using your required output format. If you cannot establish something,\nsay so explicitly rather than filling the gap with a plausible guess.`);
   if (!options.quiet) {
-    process.stderr.write(`ds-worker: role=${options.role} model=${options.model === "" ? "OpenCode default" : options.model} dir=${options.dir} raw_log=${logs.raw}\n`);
+    process.stderr.write(`ds-worker: role=${options.role} model=${options.model === "" ? "OpenCode default" : options.model} dir=${cwd} raw_log=${logs.raw}\n`);
   }
   const command = ["opencode", ...args];
+  await start();
   const run = await runWithWatchdog(
     sandbox === null ? command : sandboxCommand(command, sandbox),
-    { cwd: options.dir, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) },
+    { cwd, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) },
     { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
   let code = run.code;
   let givenUp: Reason = run.givenUp;
@@ -329,14 +340,30 @@ async function runOpenCode(options: Options, logs: { raw: string; err: string },
   }
   const parsed = parseEvents(readFileSync(logs.raw, "utf8"));
   const stopped = givenUp === "" ? "" : stopSession(parsed.session);
-  return { code, givenUp, stopped, changed: null, verifyRc: null, parsed };
+  return { code, givenUp, stopped, verifyRc: null, parsed };
+}
+
+async function runVerify(options: Options, cwd: string, logs: Logs, sandbox: SandboxPaths | null, run: Run): Promise<void> {
+  if (!options.quiet) process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
+  const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
+  const launcherLog = `${logs.verify}.stderr`;
+  const verify = await runWithWatchdog(
+    sandbox === null ? command : sandboxCommand(command, sandbox),
+    { cwd, stdout: logs.verify, stderr: launcherLog, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) },
+    { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+  const launcher = readIfFile(launcherLog);
+  if (launcher !== null && launcher.length > 0) appendFileSync(logs.verify, launcher);
+  const refused = sandbox !== null && sandboxRefused(verify.code, launcherLog);
+  rmSync(launcherLog, { force: true });
+  run.verifyRc = verify.code;
+  run.givenUp = refused ? "sandbox" : verify.givenUp;
 }
 
 function sandboxRefused(code: number, stderrLog: string): boolean {
   return code === 71 && /^sandbox(_apply|-exec):/m.test(headLines(stderrLog, 5));
 }
 
-function report(options: Options, run: Run, logs: { raw: string; err: string; verify: string }, sandboxed: boolean): Result {
+function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy: Copy | null): Result {
   const { parsed } = run;
   let outcome: string;
   let exit: number;
@@ -359,12 +386,18 @@ function report(options: Options, run: Run, logs: { raw: string; err: string; ve
     agent: options.agent === "" ? null : options.agent,
     model: options.model === "" ? null : options.model,
     dir: options.dir,
+    work_dir: copy === null ? null : copy.cwd,
+    run: copy === null ? null : copy.name,
     session: parsed.session,
     tools: parsed.tools,
     tokens: parsed.tokens,
     text: parsed.text,
     errors: parsed.errors,
-    changed_files: run.changed,
+    changed_files: copy === null ? null : copy.captured.changed,
+    excluded: copy === null ? null : copy.captured.excluded,
+    flagged: copy === null ? null : copy.captured.flagged,
+    patch: copy === null ? null : copy.captured.patch,
+    patch_sha256: copy === null ? null : copy.captured.sha256,
     session_stop: run.stopped === "" ? null : run.stopped,
     raw_log: logs.raw,
     stderr_log: logs.err,
@@ -373,71 +406,52 @@ function report(options: Options, run: Run, logs: { raw: string; err: string; ve
   };
 }
 
-async function main(): Promise<void> {
-  delete process.env.CDPATH;
-  delete process.env.OPENCODE_CONFIG_CONTENT;
-  const options = await parseArgs(process.argv.slice(2));
-  const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
-  const runs = join(stateDir, "runs");
-  mkdirSync(runs, { recursive: true, mode: 0o700 });
-  chmodSync(runs, 0o700);
-  const now = new Date();
-  const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}-${process.pid}`;
-  const log = join(runs, `${stamp}-${options.role}`);
-  const raw = options.role === "direct" ? `${log}.json` : `${log}.ndjson`;
-  const err = `${log}.stderr`;
-  let top = "";
-  let base = "";
-  let before: Snapshot | null = null;
-  let checkout = "";
-  let worktreeDir = "";
+const lifecycle: { run: string; started: boolean; cancelled: boolean } = { run: "", started: false, cancelled: false };
+
+function onSignal(): void {
+  if (lifecycle.started) {
+    lifecycle.cancelled = true;
+    return;
+  }
+  if (lifecycle.run !== "") removeRun(lifecycle.run);
+  process.stderr.write("ds-worker: cancelled before the run started\n");
+  process.exit(130);
+}
+
+async function start(): Promise<void> {
+  await new Promise<void>((resolveTurn) => { setImmediate(resolveTurn); });
+  lifecycle.started = true;
+}
+
+async function runWorker(options: Options, stateDir: string): Promise<{ result: Result; logs: Logs }> {
+  if (options.config.DS_WORKER_SANDBOX !== "on" && options.config.DS_WORKER_SANDBOX !== "off") {
+    throw new Refusal("DS_WORKER_SANDBOX must be on or off");
+  }
+  if (options.config.DS_WORKER_SANDBOX === "on" && process.platform !== "darwin") {
+    throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)");
+  }
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const state = realpathSync(stateDir);
+  const here = realpathSync(options.dir);
+  if (here === state || here.startsWith(`${state}/`)) throw new Refusal(`--dir ${options.dir} is inside DS_STATE_DIR`);
+  const began = Date.now();
+  let prepared: PreparedRun;
+  try {
+    prepared = prepareRun(stateDir, options.dir);
+  } catch (error) {
+    throw new Refusal(`could not prepare the worker's copy: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  lifecycle.run = prepared.run;
+  if (!options.quiet) {
+    process.stderr.write(`ds-worker: copied ${prepared.target} to ${prepared.work} in ${((Date.now() - began) / 1000).toFixed(1)}s\n`);
+  }
+  const logs: Logs = { raw: join(prepared.run, "worker.ndjson"), err: join(prepared.run, "worker.stderr"), verify: join(prepared.run, "worker.verify") };
   let sandbox: SandboxPaths | null = null;
   let run: Run;
-  let started = false;
   try {
-    if (options.role === "worker") {
-      if (options.config.DS_WORKER_SANDBOX !== "on" && options.config.DS_WORKER_SANDBOX !== "off") {
-        throw new Refusal("DS_WORKER_SANDBOX must be on or off");
-      }
-      if (options.config.DS_WORKER_SANDBOX === "on" && process.platform !== "darwin") {
-        throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)");
-      }
-    }
-    if (options.role === "worker") {
-      if (options.worktree) {
-        const prefixRun = spawnSync("git", ["-C", options.dir, "rev-parse", "--show-prefix"], { encoding: "utf8", maxBuffer: Infinity });
-        if (prefixRun.status !== 0) throw new Refusal("--worktree needs a git repository");
-        const prefix = prefixRun.stdout.replace(/\n$/, "");
-        const status = spawnSync("git", ["-C", options.dir, "status", "--porcelain"], { encoding: "utf8", maxBuffer: Infinity });
-        if (status.stdout !== "" && !options.quiet) {
-          process.stderr.write(`ds-worker: uncommitted changes in ${options.dir} are not part of the worktree\n`);
-        }
-        checkout = options.dir;
-        worktreeDir = join(stateDir, "worktrees", stamp);
-        const added = spawnSync("git", ["-C", options.dir, "worktree", "add", "--quiet", "--detach", worktreeDir, "HEAD"], { stdio: ["ignore", "pipe", "inherit"], maxBuffer: Infinity });
-        if (added.stdout.length > 0) process.stderr.write(added.stdout);
-        if (added.status !== 0) throw new Refusal("could not create the worktree");
-        let dir: string;
-        try { dir = realpathSync(join(worktreeDir, prefix)); } catch { throw new Refusal(`${prefix} is not in the last commit`); }
-        if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Refusal(`${prefix} is not in the last commit`);
-        options.dir = dir;
-      }
-      const here = realpathSync(options.dir);
-      let home = "";
-      try { home = realpathSync(process.env.HOME ?? ""); } catch {}
-      if (here === "/" || (home !== "" && here === home)) {
-        throw new Refusal(`refusing to run a writing worker with --dir ${options.dir}`);
-      }
-      const toplevel = spawnSync("git", ["-C", options.dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", maxBuffer: Infinity });
-      if (toplevel.status === 0) {
-        top = toplevel.stdout.replace(/\n$/, "");
-        base = baseCommit(top);
-        before = snapshot(top, base);
-      }
-    }
-    if (options.role === "worker" && options.config.DS_WORKER_SANDBOX === "on") {
+    if (options.config.DS_WORKER_SANDBOX === "on") {
       try {
-        sandbox = sandboxPaths(options.dir, stateDir, workerEndpoint(options.model));
+        sandbox = sandboxPaths(prepared.cwd, stateDir, workerEndpoint(options.model));
       } catch (error) {
         throw new Refusal(`the worker sandbox could not be applied (${error instanceof Error ? error.message : String(error)}); set DS_WORKER_SANDBOX=off to run without it`, 3);
       }
@@ -446,42 +460,50 @@ async function main(): Promise<void> {
         throw new Refusal(`the worker sandbox could not be applied (${problem}); set DS_WORKER_SANDBOX=off to run without it`, 3);
       }
     }
-    run = options.role === "direct" ? await runDirect(options, { log, raw, err }) : await runOpenCode(options, { raw, err }, sandbox);
-    started = true;
-    if (options.role === "worker") {
-      if (top !== "" && before !== null) run.changed = changedFiles(before, snapshot(top, base));
-      if (options.verify !== "" && run.code === 0) {
-        if (!options.quiet) process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
-        const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
-        const verify = await runWithWatchdog(
-          sandbox === null ? command : sandboxCommand(command, sandbox),
-          { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr`, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) },
-          { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
-        const launcher = readIfFile(`${log}.verify.stderr`);
-        if (launcher !== null && launcher.length > 0) appendFileSync(`${log}.verify`, launcher);
-        const refused = sandbox !== null && sandboxRefused(verify.code, `${log}.verify.stderr`);
-        rmSync(`${log}.verify.stderr`, { force: true });
-        run.verifyRc = verify.code;
-        run.givenUp = refused ? "sandbox" : verify.givenUp;
-      }
-    }
+    run = await runOpenCode(options, prepared.cwd, logs, sandbox);
   } catch (error) {
-    if (!started && worktreeDir !== "") {
-      spawnSync("git", ["-C", checkout, "worktree", "remove", "--force", worktreeDir], { stdio: "ignore" });
+    if (!lifecycle.started) {
+      removeRun(prepared.run);
+      lifecycle.run = "";
     }
     throw error;
   }
-  const result = report(options, run, { raw, err, verify: `${log}.verify` }, sandbox !== null);
+  if (options.verify !== "" && run.code === 0 && !lifecycle.cancelled) await runVerify(options, prepared.cwd, logs, sandbox, run);
+  if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
+  const captured = capture(prepared.run, prepared.before, prepared.excluded);
+  const result = report(options, run, logs, sandbox !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured });
+  writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify({ ...result, target: prepared.target, prefix: prepared.prefix }, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+  return { result, logs };
+}
+
+async function runReader(options: Options, stateDir: string): Promise<{ result: Result; logs: Logs }> {
+  const runs = join(stateDir, "runs");
+  mkdirSync(runs, { recursive: true, mode: 0o700 });
+  chmodSync(runs, 0o700);
+  const log = join(runs, `${runStamp()}-${options.role}`);
+  const logs: Logs = { raw: options.role === "direct" ? `${log}.json` : `${log}.ndjson`, err: `${log}.stderr`, verify: `${log}.verify` };
+  const run = options.role === "direct" ? await runDirect(options, { log, raw: logs.raw, err: logs.err }) : await runOpenCode(options, options.dir, logs, null);
+  return { result: report(options, run, logs, false, null), logs };
+}
+
+async function main(): Promise<void> {
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  delete process.env.CDPATH;
+  delete process.env.OPENCODE_CONFIG_CONTENT;
+  const options = await parseArgs(process.argv.slice(2));
+  const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
+  const { result, logs } = options.role === "worker" ? await runWorker(options, stateDir) : await runReader(options, stateDir);
 
   if (options.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else if (options.raw) {
-    process.stdout.write(readFileSync(raw));
+    process.stdout.write(readFileSync(logs.raw));
   } else {
     const text = result.text.replace(/\n+$/, "");
     if (text !== "") process.stdout.write(`${text}\n`);
     else {
-      process.stderr.write(`ds-worker: no text output\n${headLines(err, 40)}`);
+      process.stderr.write(`ds-worker: no text output\n${headLines(logs.err, 40)}`);
     }
     for (const error of result.errors) process.stderr.write(`${error}\n`);
     if (result.verify !== null && result.verify.exit !== 0) process.stderr.write(tailLines(result.verify.log, 20));
@@ -489,8 +511,9 @@ async function main(): Promise<void> {
   if (!options.quiet && !options.raw) {
     let summary = `--\nrole=${result.role} outcome=${result.outcome} exit=${result.exit} model=${result.model} session=${result.session} tools=${result.tools.length} raw_log=${result.raw_log}`;
     if (result.role === "worker") {
-      const changed = result.changed_files === null ? "unknown (not a git repository)" : result.changed_files.join(", ");
-      summary += `\nchanged_files=${changed} dir=${result.dir} sandbox=${result.sandbox}`;
+      summary += `\nchanged_files=${(result.changed_files ?? []).join(", ")} run=${result.run} work_dir=${result.work_dir} sandbox=${result.sandbox}`;
+      if ((result.flagged ?? []).length > 0) summary += `\nflagged=${(result.flagged ?? []).join(", ")}`;
+      summary += `\npatch=${result.patch}`;
     }
     if (result.verify !== null) summary += `\nverify exit=${result.verify.exit} log=${result.verify.log}`;
     if (result.session_stop !== null) summary += `\nsession_stop=${result.session_stop}`;

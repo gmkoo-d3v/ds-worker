@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, fstatSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
 function processTree(roots) {
     const run = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", maxBuffer: Infinity });
@@ -30,9 +30,9 @@ function processTree(roots) {
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function runWithWatchdog(command, at, limits) {
-    const outFd = openSync(at.stdout, "w");
-    const errFd = openSync(at.stderr, "w");
+    const outFd = openSync(at.stdout, "wx", 0o600);
     try {
+        const errFd = openSync(at.stderr, "wx", 0o600);
         let child;
         try {
             child = spawn(command[0] ?? "", command.slice(1), {
@@ -64,7 +64,11 @@ export async function runWithWatchdog(command, at, limits) {
             exitSignal = signal;
             notify();
         });
-        child.on("error", () => {
+        child.on("error", (error) => {
+            try {
+                appendFileSync(at.stderr, `${error.message}\n`);
+            }
+            catch { }
             spawnFailed = true;
             exited = true;
             notify();
@@ -144,6 +148,12 @@ export async function runWithWatchdog(command, at, limits) {
             }
             if (state.givenUp !== "")
                 await exitedPromise;
+            else if (child.pid !== undefined) {
+                try {
+                    process.kill(-child.pid, "SIGKILL");
+                }
+                catch { }
+            }
             let code;
             if (spawnFailed)
                 code = 127;

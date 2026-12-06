@@ -1,5 +1,7 @@
-import { type BigIntStats, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { type BigIntStats, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { cleanGitEnv, git } from "./capture.mts";
 
 export type Excluded = {
   path: string;
@@ -106,4 +108,101 @@ export function candidates(before: Scan, after: Scan): string[] {
     if (!same(before.get(path), after.get(path))) out.push(path);
   }
   return out.sort((x, y) => Buffer.compare(Buffer.from(x, "utf8"), Buffer.from(y, "utf8")));
+}
+
+export type PreparedRun = { run: string; work: string; cwd: string; base: string; before: Scan; excluded: Excluded[]; target: string; prefix: string };
+
+const NO_PUSH = "/dev/null/ds-worker-copy";
+const pad2 = (value: number): string => String(value).padStart(2, "0");
+
+export function runStamp(now: Date = new Date()): string {
+  return `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}-${process.pid}`;
+}
+
+function writerRefusal(path: string): boolean {
+  const here = normalize(path);
+  let home = "";
+  try { home = realpathSync(process.env.HOME ?? ""); } catch {}
+  return here === "/" || (home !== "" && (home === here || home.startsWith(`${here}/`)));
+}
+
+export function removeRun(path: string): void {
+  try {
+    rmSync(path, { recursive: true, force: true });
+    return;
+  } catch {}
+  const open = (dir: string): void => {
+    try {
+      if (!lstatSync(dir).isDirectory()) return;
+      chmodSync(dir, 0o700);
+      for (const name of readdirSync(dir)) open(join(dir, name));
+    } catch {}
+  };
+  open(path);
+  rmSync(path, { recursive: true, force: true });
+}
+
+function sourceTop(dir: string): string | null {
+  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
+    cwd: dir,
+    env: cleanGitEnv(),
+    encoding: "utf8",
+    maxBuffer: Infinity,
+  });
+  const top = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
+  return top === "" ? null : realpathSync(top);
+}
+
+function mustGit(gitDir: string, args: string[]): void {
+  const r = git(gitDir, args);
+  if (r.status !== 0) throw new Error(`git ${args.find((arg) => !arg.startsWith("-")) ?? ""} failed: ${r.stderr.trim()}`);
+}
+
+function workGit(source: string, run: string, work: string): void {
+  const clone = join(run, "clone");
+  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "clone", "--quiet", "--shared", "--no-checkout", "--", source, clone], {
+    cwd: run,
+    env: cleanGitEnv(),
+    encoding: "utf8",
+    maxBuffer: Infinity,
+  });
+  if (r.status !== 0) throw new Error(`git clone failed: ${`${r.stderr ?? ""}${r.error?.message ?? ""}`.trim()}`);
+  const mode = statSync(work).mode & 0o7777;
+  chmodSync(work, mode | 0o700);
+  renameSync(join(clone, ".git"), join(work, ".git"));
+  chmodSync(work, mode);
+  rmdirSync(clone);
+  const gitDir = join(work, ".git");
+  const tree = `--work-tree=${work}`;
+  mustGit(gitDir, [tree, "config", "remote.origin.pushurl", NO_PUSH]);
+  if (git(gitDir, [tree, "rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0) mustGit(gitDir, [tree, "read-tree", "HEAD"]);
+}
+
+export function prepareRun(stateDir: string, dir: string): PreparedRun {
+  const source = realpathSync(dir);
+  const top = sourceTop(source);
+  const target = top ?? source;
+  if (writerRefusal(target)) throw new Error(`${target}, the folder it would copy, is the home folder or above it`);
+  const prefix = relative(target, source);
+  const runs = join(stateDir, "runs");
+  mkdirSync(runs, { recursive: true, mode: 0o700 });
+  chmodSync(runs, 0o700);
+  const run = join(realpathSync(runs), `${runStamp()}-worker`);
+  mkdirSync(run, { mode: 0o700 });
+  try {
+    chmodSync(run, 0o700);
+    const base = join(run, "base");
+    const work = join(run, "work");
+    const excluded = copyTree(target, base, [realpathSync(stateDir)]);
+    copyTree(base, work, []);
+    for (const name of ["tmp", "opencode"]) mkdirSync(join(run, name), { mode: 0o700 });
+    mustGit(join(run, "private.git"), ["init", "-q", "--bare"]);
+    if (top !== null) workGit(target, run, work);
+    const cwd = join(work, prefix);
+    if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${prefix} was not copied`);
+    return { run, work, cwd, base, before: scanTree(work, []).scan, excluded, target, prefix };
+  } catch (error) {
+    removeRun(run);
+    throw error;
+  }
 }

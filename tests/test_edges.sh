@@ -20,6 +20,14 @@ export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='for f in "$DS_STATE_DIR"/runs/*.nd
 ds explorer --json --quiet --max-runtime 2 x; sleep 4
 check "a log that is moved during the run: the time limit still ends it" [ "$RC" -eq 124 -a ! -e "$TMP/late" ]
 export STUB_RUN=""
+echo kept >"$TMP/victim"; ln -s "$TMP/victim" "$TMP/planted.log"
+node --input-type=module -e "import { runWithWatchdog } from '$SKILL/lib/process-watchdog.mjs';
+  await runWithWatchdog(['true'], { cwd: '$TMP', stdout: '$TMP/planted.log', stderr: '$TMP/fresh.err' }, { idle: 0, max: 5, progress: 0 })" 2>/dev/null; rc=$?
+check "a log name that exists already, a link too, is not opened" [ "$rc" -ne 0 -a "$(cat "$TMP/victim")" = kept ]
+node --input-type=module -e "import { runWithWatchdog } from '$SKILL/lib/process-watchdog.mjs';
+  await runWithWatchdog(['true'], { cwd: '$TMP', stdout: '$TMP/fresh.out', stderr: '$TMP/planted.log' }, { idle: 0, max: 5, progress: 0 })" 2>/dev/null; rc=$?
+check "nor for stderr" [ "$rc" -ne 0 -a "$(cat "$TMP/victim")" = kept ]
+rm -f "$TMP/planted.log" "$TMP/fresh.out" "$TMP/fresh.err"
 
 # ---- the folder the caller is in ----
 mkdir -p "$TMP/A" "$TMP/B"; echo from-A >"$TMP/A/note"; echo from-B >"$TMP/B/note"
@@ -41,13 +49,15 @@ export STUB_RUN='touch "$(printf "\356\200\200")" "$(printf "\360\237\232\200")"
 ds worker --json --quiet x
 check "changed_files are in byte order" [ "$(field '.changed_files | map(explode[0]) | tojson')" = '[57344,128640]' ]
 git clean -fdq; export STUB_RUN=""
-TMPDIR="$TMP/none" DS_WORKER_SANDBOX=off ds worker --worktree --quiet x
-check "a run that cannot start leaves no worktree and no stack trace" \
-  eval '[ "$RC" -eq 2 ] && [ "$(git worktree list | wc -l)" -eq 1 ] && no_trace "$TMP/stderr"'
+worker_runs() { find "$DS_STATE_DIR/runs" -mindepth 1 -maxdepth 1 -name '*-worker' | wc -l | tr -d ' '; }
+before="$(worker_runs)"
+TMPDIR="$TMP/none" DS_WORKER_SANDBOX=off ds worker --quiet x
+check "a run that cannot start leaves no run folder and no stack trace" \
+  eval '[ "$RC" -eq 2 ] && [ "$(worker_runs)" = "$before" ] && no_trace "$TMP/stderr"'
 if [ "$(uname)" = Darwin ]; then
-  TMPDIR="$TMP/none" DS_WORKER_SANDBOX=on ds worker --worktree --quiet x
-  check "a sandbox that cannot be prepared: exit 3, no worktree, no stack trace" \
-    eval '[ "$RC" -eq 3 ] && [ "$(git worktree list | wc -l)" -eq 1 ] && no_trace "$TMP/stderr"'
+  TMPDIR="$TMP/none" DS_WORKER_SANDBOX=on ds worker --quiet x
+  check "a sandbox that cannot be prepared: exit 3, no run folder, no stack trace" \
+    eval '[ "$RC" -eq 3 ] && [ "$(worker_runs)" = "$before" ] && no_trace "$TMP/stderr"'
 fi
 cd "$TMP" || exit 1
 
