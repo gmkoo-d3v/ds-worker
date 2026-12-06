@@ -309,7 +309,9 @@ rm -rf ~/.local/state/ds-worker/runs
 
 - 코드는 `src/`의 TypeScript입니다. `npm install`을 한 번 실행하세요.
 - 고칠 때마다 `npm run build`를 실행하세요. 타입을 검사하고, 명령이 실행하는 JavaScript를 `skills/worker/lib/`에 씁니다. 둘 다 커밋하세요.
-- 테스트는 `bash tests/run-all.sh`로 실행하세요. `jq`가 필요하고, 모델은 호출하지 않습니다. `tests/test_types.sh`는 코드를 다시 빌드하고, 결과가 커밋된 JavaScript와 다르면 실패합니다.
+- 테스트는 `bash tests/run-all.sh`로 실행하세요. 테스트 파일들을 한꺼번에 돌립니다. `jq`가 필요하고, 모델은 호출하지 않습니다. `tests/test_types.sh`는 코드를 다시 빌드하고, 결과가 커밋된 JavaScript와 다르면 실패합니다.
+- 단위 테스트와 성질 테스트는 `tests/unit/`에 있습니다(TypeScript, `node:test`와 fast-check). `tests/test_unit.sh`가 실행합니다. 무작위 사례를 더 돌리려면 `DS_PROPERTY_RUNS=300`을 주세요. 실패한 사례는 seed와 path를 출력합니다. `DS_PROPERTY_SEED`와 `DS_PROPERTY_PATH`로 다시 재현하세요.
+- `tests/test_tla.sh`는 `apply`의 잠금을 모델 검사합니다(`models/`). `java`와 [TLA+ 릴리스](https://github.com/tlaplus/tlaplus/releases)의 `tools/tla2tools.jar`가 필요합니다. 없으면 `SKIP`을 출력합니다. `DS_TLA_FULL=1`이면 몇 분 걸리는 프로세스 4개 검사도 돌립니다.
 - macOS에서는 다른 샌드박스 밖에서 테스트를 실행하세요. 그러지 않으면 샌드박스 테스트가 `SKIP`을 출력합니다.
 
 에이전트는 [SKILL.md](skills/worker/SKILL.md)를 읽습니다. worker의 복사본, 변경 기록, `apply`가 어떻게 동작하는지는 [worker-copy.md](skills/worker/references/worker-copy.md)에 있습니다. 코드가 의존하는 OpenCode 동작은 [opencode-cli.md](skills/worker/references/opencode-cli.md)에 있습니다.

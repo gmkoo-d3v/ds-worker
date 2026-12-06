@@ -309,7 +309,9 @@ To develop:
 
 - The code is TypeScript in `src/`. Run `npm install` once.
 - After each change, run `npm run build`. It checks the types and writes the JavaScript in `skills/worker/lib/` that the commands run. Commit both.
-- Run the tests with `bash tests/run-all.sh`. They need `jq` and call no model. `tests/test_types.sh` builds the code again and fails when the result differs from the committed JavaScript.
+- Run the tests with `bash tests/run-all.sh`. It runs the test files at once. They need `jq` and call no model. `tests/test_types.sh` builds the code again and fails when the result differs from the committed JavaScript.
+- The unit and property tests are in `tests/unit/` (TypeScript, `node:test` and fast-check), run by `tests/test_unit.sh`. For more random cases, set `DS_PROPERTY_RUNS=300`. A failing case prints a seed and a path. Replay it with `DS_PROPERTY_SEED` and `DS_PROPERTY_PATH`.
+- `tests/test_tla.sh` model-checks the lock of `apply` (`models/`). It needs `java` and `tools/tla2tools.jar` from the [TLA+ releases](https://github.com/tlaplus/tlaplus/releases). Without them it prints `SKIP`. `DS_TLA_FULL=1` adds the 4-process run, which takes minutes.
 - On macOS, run the tests outside any other sandbox. Otherwise the sandbox tests print `SKIP`.
 
 Your agent reads [SKILL.md](skills/worker/SKILL.md). How the worker's copy, the record of the change and `apply` work is in [worker-copy.md](skills/worker/references/worker-copy.md). The OpenCode behavior that the code relies on is in [opencode-cli.md](skills/worker/references/opencode-cli.md).
