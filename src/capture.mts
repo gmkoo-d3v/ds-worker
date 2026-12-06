@@ -23,7 +23,7 @@ export function cleanGitEnv(): NodeJS.ProcessEnv {
   return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1" };
 }
 
-function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): { status: number; stdout: Buffer; stderr: string } {
+export function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): { status: number; stdout: Buffer; stderr: string } {
   const dir = resolve(gitDir);
   const r = spawnSync("git", [`--git-dir=${dir}`, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
     cwd: dirname(dir),
@@ -46,7 +46,7 @@ function must(gitDir: string, args: string[], opts: GitOptions = {}): Buffer {
   return r.stdout;
 }
 
-function fold(name: string): string {
+export function fold(name: string): string {
   return name.normalize("NFKC").replace(IGNORABLE, "").toUpperCase().toLowerCase();
 }
 

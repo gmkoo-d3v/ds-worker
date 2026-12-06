@@ -1,6 +1,7 @@
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { applyNamed } from "./apply.mjs";
 import { capture } from "./capture.mjs";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
@@ -13,6 +14,7 @@ const USAGE = `ds-worker — hand one unit of work to the model you configured (
 subagent). The caller is the supervisor: what this prints is a claim to verify.
 
   ds-worker <role> [options] "<prompt>"        ("-" reads the prompt from stdin)
+  ds-worker apply <run> [--allow-flagged]      write a worker run's change into its folder
 
 roles:
   explorer   read-only: map code, repeat a search, gather candidates
@@ -38,6 +40,11 @@ not for direct:
   --idle-timeout <sec>  give the run up after this long without output
 worker only:
   --verify <command>    run this in the copy afterwards and report its real result
+
+apply: <run> is the result's run, or its folder under DS_STATE_DIR/runs. It refuses
+  (exit 2, nothing written) a run that is not complete, a patch that changed since
+  the run, a path the user changed since the run, and flagged paths without
+  --allow-flagged. Exit 1: it failed part-way; it prints what it wrote and keeps the run.
 
 exit: 0 done, 1 failed, 2 not started, 3 sandbox not applied, 4 no final
   report, 5 --verify failed, 124 a time limit ended it, 130 it was cancelled
@@ -492,7 +499,8 @@ async function runWorker(options, stateDir, profile) {
         failure = `capture failed: ${error instanceof Error ? error.message : String(error)}`;
     }
     const result = report(options, run, logs, sandbox !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured, failure });
-    writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify({ ...result, target: prepared.target, prefix: prepared.prefix }, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    const record = { ...result, target: prepared.target, prefix: prepared.prefix, base_tree: captured?.baseTree ?? null, work_tree: captured?.workTree ?? null };
+    writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     return { result, logs };
 }
 async function runReader(options, stateDir) {
@@ -504,7 +512,35 @@ async function runReader(options, stateDir) {
     const run = options.role === "direct" ? await runDirect(options, { log, raw: logs.raw, err: logs.err }) : await runOpenCode(options, options.dir, logs, null);
     return { result: report(options, run, logs, false, null), logs };
 }
+function apply(args) {
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+        process.on(signal, () => { });
+    let run = "";
+    let allowFlagged = false;
+    for (const arg of args) {
+        if (arg === "-h" || arg === "--help")
+            usage();
+        else if (arg === "--allow-flagged")
+            allowFlagged = true;
+        else if (arg.startsWith("-"))
+            throw new Refusal(`apply: unknown option '${arg}'`);
+        else if (run !== "")
+            throw new Refusal("apply: give one run");
+        else
+            run = arg;
+    }
+    if (run === "")
+        throw new Refusal("apply: give the run to apply: the result's run, or its folder");
+    const applied = applyNamed(resolve(callerDir(), loadConfig().DS_STATE_DIR), run, callerDir(), allowFlagged);
+    if (applied.code === 0)
+        process.stdout.write(`${applied.message}\n`);
+    else
+        process.stderr.write(`ds-worker: apply: ${applied.message}\n`);
+    process.exitCode = applied.code;
+}
 async function main() {
+    if (process.argv[2] === "apply")
+        return apply(process.argv.slice(3));
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     process.on("SIGHUP", onSignal);

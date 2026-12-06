@@ -15,7 +15,7 @@ export function cleanGitEnv() {
     }
     return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1" };
 }
-function gitRaw(gitDir, args, opts = {}) {
+export function gitRaw(gitDir, args, opts = {}) {
     const dir = resolve(gitDir);
     const r = spawnSync("git", [`--git-dir=${dir}`, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
         cwd: dirname(dir),
@@ -36,7 +36,7 @@ function must(gitDir, args, opts = {}) {
         throw new Error(`git ${args[0]} failed: ${r.stderr.trim()}`);
     return r.stdout;
 }
-function fold(name) {
+export function fold(name) {
     return name.normalize("NFKC").replace(IGNORABLE, "").toUpperCase().toLowerCase();
 }
 export function isFlagged(path) {
