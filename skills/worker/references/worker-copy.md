@@ -190,17 +190,21 @@ a folder (anything with a `/` is taken as a path). The target is the copied root
 `result.json` names.
 
 First it takes two locks: one for the target folder and one for the run, each an atomic
-`mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid.
+`mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid and a
+random token. Only applies that share one `DS_STATE_DIR` exclude each other.
 A second apply on the same folder or run exits 2, "another apply is running for
 <target>", and writes nothing. Reason: two overlapping applies both passed the base
 check, both exited 0, and the folder ended with a mix of the two runs (found in review).
 A lock whose pid no longer exists is taken over, but only by the apply that holds
 `<lock>.break`. That apply reads the pid again and removes the lock only when it is
-still the dead holder's. Reason: `rename` has no compare-and-swap. Without the breaker,
+still the same lock, token included. Reason: `rename` has no compare-and-swap. Without the breaker,
 two applies that both saw the dead pid could clear a live lock that a third apply had
 just taken, and two applies then held one target. TLC finds that run in
 `models/ApplyLockOld.tla`; `models/ApplyLock.tla` mirrors the code and holds in every
-state (`tests/test_tla.sh`). An apply that finds the breaker held exits 2 and names it.
+state (`tests/test_tla.sh`). The token matters because a pid can be reused: a new apply
+with the dead holder's pid must not lose its lock (`models/ApplyLockPid.cfg` shows how it
+would). Release removes the lock only while it still holds this apply's token. An apply
+that finds the breaker held exits 2 and names it.
 If an apply died while holding the breaker, remove `<lock>.break` by hand. The preflight
 runs while both locks are held, and they are released when apply ends.
 
