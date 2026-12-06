@@ -232,6 +232,27 @@ ds apply "$RUN"
 check "a lock whose holder is gone is taken over, and released after" \
   eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = locked ] && [ ! -e "$(lockdir "$TMP/work")" ] && [ ! -e "$(lockdir "$R")" ]'
 git checkout -q -- a
+work 'echo token >>a'
+printf '%s 0123456789abcdef\n' "$dead" >"$TMP/stale-token"; mkdir -p "$(lockdir "$TMP/work")"; cp "$TMP/stale-token" "$(lockdir "$TMP/work")/pid"
+ds apply "$RUN"
+check "a stale lock in the pid-and-token form is taken over too" eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = token ] && [ ! -e "$(lockdir "$TMP/work")" ]'
+git checkout -q -- a
+cat >"$TMP/swap.cjs" <<'JS'
+const fs = require("fs"), rename = fs.renameSync;
+let done = false;
+fs.renameSync = function (from, to) {
+  const r = rename.apply(this, arguments);
+  if (!done && String(to).startsWith(process.env.SWAP_TARGET + "/")) { done = true; fs.writeFileSync(process.env.SWAP_LOCK + "/pid", "4242 another\n"); }
+  return r;
+};
+require("module").syncBuiltinESMExports();
+JS
+work 'echo swapped >>a'
+SWAP_TARGET="$(cd "$TMP/work" && pwd -P)" SWAP_LOCK="$(lockdir "$TMP/work")" NODE_OPTIONS="--require $TMP/swap.cjs" ds apply "$RUN"
+check "apply releases only its own lock: a lock that another holder took over meanwhile stays" \
+  eval '[ "$RC" -eq 0 ] && [ "$(cat "$(lockdir "$TMP/work")/pid")" = "4242 another" ]'
+rm -rf "$(lockdir "$TMP/work")"
+git checkout -q -- a
 work 'echo breaker >>a'; before="$(untouched)"
 hold "$(lockdir "$TMP/work")" "$dead"; hold "$(lockdir "$TMP/work").break" "$dead"
 ds apply "$RUN"
