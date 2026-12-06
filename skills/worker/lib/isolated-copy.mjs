@@ -1,23 +1,21 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { cleanGitEnv, git } from "./capture.mjs";
-function hasGitEntry(dir) {
+import { absent, realPath } from "./io.mjs";
+export function hasGitEntry(dir) {
     try {
         lstatSync(join(dir, ".git"));
         return true;
     }
-    catch {
-        return false;
+    catch (error) {
+        if (absent(error))
+            return false;
+        throw error;
     }
 }
 function normalize(path) {
-    try {
-        return realpathSync(path);
-    }
-    catch {
-        return resolve(path);
-    }
+    return realPath(path) ?? resolve(path);
 }
 function walk(root, skip, visit, excluded) {
     const skipped = new Set(skip.map(normalize));
@@ -70,7 +68,7 @@ export function copyTree(src, dst, skip) {
             dirs.push([target, mode]);
         }
         else if (stat.isSymbolicLink()) {
-            symlinkSync(readlinkSync(abs), target);
+            symlinkSync(readlinkSync(abs, { encoding: "buffer" }), target);
         }
         else {
             copyFileSync(abs, target, constants.COPYFILE_FICLONE);
@@ -112,41 +110,81 @@ export function runStamp(now = new Date()) {
 }
 function writerRefusal(path) {
     const here = normalize(path);
-    let home = "";
-    try {
-        home = realpathSync(process.env.HOME ?? "");
-    }
-    catch { }
+    const home = process.env.HOME ? realPath(process.env.HOME) ?? "" : "";
     return here === "/" || (home !== "" && (home === here || home.startsWith(`${here}/`)));
 }
 export function removeRun(path) {
+    let stat;
     try {
-        rmSync(path, { recursive: true, force: true });
-        return;
+        stat = lstatSync(path);
+    }
+    catch (error) {
+        return absent(error) ? [] : [path];
+    }
+    if (!stat.isDirectory()) {
+        try {
+            unlinkSync(path);
+            return [];
+        }
+        catch (error) {
+            return absent(error) ? [] : [path];
+        }
+    }
+    try {
+        chmodSync(path, 0o700);
     }
     catch { }
-    const open = (dir) => {
-        try {
-            if (!lstatSync(dir).isDirectory())
-                return;
-            chmodSync(dir, 0o700);
-            for (const name of readdirSync(dir))
-                open(join(dir, name));
-        }
-        catch { }
-    };
-    open(path);
-    rmSync(path, { recursive: true, force: true });
+    let names;
+    try {
+        names = readdirSync(path);
+    }
+    catch {
+        return [path];
+    }
+    const left = names.flatMap((name) => removeRun(join(path, name)));
+    if (left.length > 0)
+        return left;
+    try {
+        rmdirSync(path);
+        return [];
+    }
+    catch (error) {
+        return absent(error) ? [] : [path];
+    }
 }
 function sourceTop(dir) {
     const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
         cwd: dir,
+        env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
+        encoding: "utf8",
+        maxBuffer: Infinity,
+    });
+    const stderr = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
+    if (r.status === 128 && /^fatal: not a git repository\b/m.test(stderr))
+        return null;
+    const top = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
+    if (top === "")
+        throw new Error(`git cannot tell whether ${dir} is in a repository: ${stderr === "" ? `exit ${r.status ?? "?"}` : stderr}`);
+    return realpathSync.native(top);
+}
+function userExclude(top) {
+    const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+        cwd: top,
         env: cleanGitEnv(),
         encoding: "utf8",
         maxBuffer: Infinity,
     });
-    const top = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
-    return top === "" ? null : realpathSync(top);
+    const path = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
+    if (path === "")
+        throw new Error(`git cannot name the repository's info/exclude: ${`${r.stderr ?? ""}${r.error?.message ?? ""}`.trim()}`);
+    try {
+        return readFileSync(path);
+    }
+    catch (error) {
+        if (absent(error))
+            return Buffer.alloc(0);
+        throw error;
+    }
 }
 function mustGit(gitDir, args) {
     const r = git(gitDir, args);
@@ -175,7 +213,7 @@ function workGit(source, run, work) {
         mustGit(gitDir, [tree, "read-tree", "HEAD"]);
 }
 export function prepareRun(stateDir, dir) {
-    const source = realpathSync(dir);
+    const source = realpathSync.native(dir);
     const top = sourceTop(source);
     const target = top ?? source;
     if (writerRefusal(target))
@@ -184,23 +222,26 @@ export function prepareRun(stateDir, dir) {
     const runs = join(stateDir, "runs");
     mkdirSync(runs, { recursive: true, mode: 0o700 });
     chmodSync(runs, 0o700);
-    const run = join(realpathSync(runs), `${runStamp()}-worker`);
+    const run = join(realpathSync.native(runs), `${runStamp()}-worker`);
     mkdirSync(run, { mode: 0o700 });
     try {
         chmodSync(run, 0o700);
         const base = join(run, "base");
         const work = join(run, "work");
-        const excluded = copyTree(target, base, [realpathSync(stateDir)]);
+        const excluded = copyTree(target, base, [realpathSync.native(stateDir)]);
         copyTree(base, work, []);
         for (const name of ["tmp", "opencode"])
             mkdirSync(join(run, name), { mode: 0o700 });
         mustGit(join(run, "private.git"), ["init", "-q", "--bare"]);
-        if (top !== null)
+        if (top !== null) {
+            mkdirSync(join(run, "private.git", "info"), { recursive: true });
+            writeFileSync(join(run, "private.git", "info", "exclude"), userExclude(target), { mode: 0o600 });
             workGit(target, run, work);
+        }
         const cwd = join(work, prefix);
         if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
             throw new Error(`${prefix} was not copied`);
-        return { run, work, cwd, base, before: scanTree(work, []).scan, excluded, target, prefix };
+        return { run, work, cwd, base, before: scanTree(work, []).scan, excluded, target, prefix, ignoreRules: top !== null };
     }
     catch (error) {
         removeRun(run);

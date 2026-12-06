@@ -211,6 +211,113 @@ else
   echo "NOTE no chflags uchg here: the removal of a temporary file after a failed rename is not tested"
 fi
 
+# Locks: one apply at a time per target folder and per run, under DS_STATE_DIR/locks/<sha256 of the realpath>.
+lockdir() { printf '%s/locks/%s' "$DS_STATE_DIR" "$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").realpathSync.native(process.argv[1])).digest("hex"))' "$1")"; }
+hold() { mkdir -p "$1"; printf '%s\n' "$2" >"$1/pid"; }
+sleep 60 & live=$!
+work 'echo locked >>a'; before="$(untouched)"
+hold "$(lockdir "$TMP/work")" "$live"
+ds apply "$RUN"
+check "an apply while another holds the target's lock: exit 2, nothing written, the lock kept" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "another apply is running for $(cd "$TMP/work" && pwd -P)" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ] && [ -e "$(lockdir "$TMP/work")/pid" ]'
+rm -rf "$(lockdir "$TMP/work")"
+hold "$(lockdir "$R")" "$live"
+ds apply "$RUN"
+check "and while another holds the run's lock" eval '[ "$RC" -eq 2 ] && grep -qF "another apply is running for $(cd "$R" && pwd -P)" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+rm -rf "$(lockdir "$R")"
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+bash -c 'exit 0' & dead=$!; wait "$dead"
+hold "$(lockdir "$TMP/work")" "$dead"; hold "$(lockdir "$R")" "$dead"
+ds apply "$RUN"
+check "a lock whose holder is gone is taken over, and released after" \
+  eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = locked ] && [ ! -e "$(lockdir "$TMP/work")" ] && [ ! -e "$(lockdir "$R")" ]'
+git checkout -q -- a
+for n in $(seq 1 256); do printf 'base\n' >"note-$n"; done
+work 'for f in note-*; do echo one >"$f"; done'; one="$RUN"
+work 'for f in note-*; do echo two >"$f"; done'; two="$RUN"
+"$SKILL/bin/ds-worker" apply "$one" >/dev/null 2>&1 & p1=$!
+"$SKILL/bin/ds-worker" apply "$two" >/dev/null 2>&1 & p2=$!
+wait "$p1"; r1=$?; wait "$p2"; r2=$?
+check "two applies at once on the same folder: one applies, the other refuses, and the files are all from one run" \
+  eval '[ "$((r1 + r2))" -eq 2 ] && [ "$((r1 * r2))" -eq 0 ] && [ "$(sort -u note-* | wc -l | tr -d " ")" = 1 ]'
+rm -f note-*
+
+work 'echo inrepo >>d/k'; git init -q d; before="$(untouched)"
+ds apply "$RUN"
+check "a folder that became a repository of its own since the run: exit 2, nothing written" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "now inside a repository of its own: d/k;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+rm -rf d/.git
+
+# A NUL byte, or anything git shows as binary, hides content from a reviewer who reads the patch: it is flagged.
+node -e 'process.stdout.write(Buffer.from([1, 0, 2, 3]))' >blob.dat; git add blob.dat; git commit -qm blob
+work 'printf "console.log(1)\0\n" >hidden.js; printf "x\0" >>c; { head -c 9000 /dev/zero | tr "\0" a; printf "\0"; } >late.txt; echo "#!/bin/sh" >blob.dat'
+check "capture flags a new file with a NUL byte, an edit that adds one, a NUL past git's first 8000 bytes, and text over a binary file" \
+  [ "$(field '.flagged | sort | tojson')" = '["blob.dat","c","hidden.js","late.txt"]' ]
+check "(the patch shows the first two as GIT binary patch)" eval 'grep -q "GIT binary patch" "$(field .patch)"'
+jq '.flagged = []' "$R/result.json" >"$R/forged" && mv "$R/forged" "$R/result.json"; before="$(untouched)"
+ds apply "$RUN"
+check "apply finds them again from the trees: exit 2 without --allow-flagged, nothing written" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "flagged paths, applied only with --allow-flagged: blob.dat, c, hidden.js, late.txt;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+ds apply "$RUN" --allow-flagged
+check "and applies them with --allow-flagged" eval '[ "$RC" -eq 0 ] && cmp -s hidden.js <(printf "console.log(1)\0\n")'
+git checkout -q -- c blob.dat; rm -f hidden.js late.txt
+
+# Cleanup after a complete apply: what cannot be removed is named, and the apply still succeeds.
+cat >"$TMP/stuck.cjs" <<'JS'
+const fs = require("node:fs"), orig = fs.unlinkSync;
+fs.unlinkSync = function (p, ...args) {
+  if (typeof p === "string" && p.endsWith("-worker/work/d/k")) throw Object.assign(new Error("fixture: operation not permitted"), { code: "EPERM" });
+  return orig.call(this, p, ...args);
+};
+require("node:module").syncBuiltinESMExports();
+JS
+work 'echo cleaned >>a'
+NODE_OPTIONS="--require=$TMP/stuck.cjs" ds apply "$RUN"
+check "a file in work/ that cannot be removed: exit 0, the full listing, and a warning naming it" \
+  eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = cleaned ] && grep -qxF "  a" <<<"$OUT" && grep -q "^warning: " <<<"$OUT" && grep -qxF "  $(cd "$R" && pwd -P)/work/d/k" <<<"$OUT"'
+check "and what could be removed is gone" eval '[ ! -e "$R/base" ] && [ ! -e "$R/work/a" ] && [ -e "$R/work/d/k" ]'
+git checkout -q -- a
+if command -v chflags >/dev/null && chflags uchg d/k 2>/dev/null; then
+  chflags nouchg d/k
+  work 'echo locked-in-work >>a; chflags uchg d/k'
+  ds apply "$RUN"
+  check "chflags uchg on a file in work/: exit 0, applied, and the locked file named" \
+    eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = locked-in-work ] && grep -qxF "  $(cd "$R" && pwd -P)/work/d/k" <<<"$OUT"'
+  chflags nouchg "$R/work/d/k"
+  git checkout -q -- a
+else
+  echo "NOTE no chflags uchg here: the locked-file cleanup is tested with a failing unlink only"
+fi
+
+# A user's git attributes file is not read by ds-worker's git: changing it after the run changes nothing.
+work 'echo attrs >>a'
+mkdir -p "$XDG_CONFIG_HOME/git"; printf '* -diff\n' >"$XDG_CONFIG_HOME/git/attributes"
+ds apply "$RUN"; rm -f "$XDG_CONFIG_HOME/git/attributes"
+check "a git attributes file of the user's that changed after the run does not stop apply" eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = attrs ]'
+git checkout -q -- a
+
+work 'printf "#!/bin/sh\n" >tool; chmod 755 tool'
+old="$(umask)"; umask 0177; ds apply "$RUN"; umask "$old"
+check "a new executable keeps its exec bit under a umask that drops it" eval '[ "$RC" -eq 0 ] && [ -x tool ] && [ "$(mode tool)" = 700 ]'
+rm -f tool
+
+# Only a CLEAN_RESULT run is applied: its outcome is read from result.json, and there is no flag to override it.
+not_applied() {   # $1 = the outcome result.json must hold
+  local before want="$1"; before="$(untouched)"
+  check "(the run ended $want)" [ "$(jq -r .outcome "$R/result.json")" = "$want" ]
+  ds apply "$RUN" --allow-flagged
+  check "a $want run is refused: exit 2, its outcome named, nothing written" \
+    eval '[ "$RC" -eq 2 ] && grep -qF "the run ended $want; it is not applied" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ] && [ -d "$R/base" ]'
+}
+work 'echo v >>a' --verify 'exit 3'; not_applied VERIFY_FAILED
+work 'echo m >>a; sleep 5' --max-runtime 1; not_applied MAX_RUNTIME
+work 'echo i >>a; sleep 5' --idle-timeout 1; not_applied IDLE_TIMEOUT
+STUB_TEXT="### STATUS" work 'echo f >>a'; not_applied FINAL_ARTIFACT_MISSING
+for outcome in INTERRUPTED FAILED SANDBOX_NOT_APPLIED UNRESTRICTED_AGENT; do
+  work 'echo o >>a'; jq --arg o "$outcome" '.outcome = $o' "$R/result.json" >"$R/forged" && mv "$R/forged" "$R/result.json"
+  not_applied "$outcome"
+done
+
 touch .ci-probe; [ -e .CI-PROBE ] && insensitive=1 || insensitive=""; rm .ci-probe
 if [ -n "$insensitive" ]; then
   echo r >Readme.md; echo Z >Z

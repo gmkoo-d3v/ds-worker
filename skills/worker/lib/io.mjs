@@ -1,6 +1,27 @@
-import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { delimiter, join, sep } from "node:path";
 const CHUNK = 64 * 1024;
+export function absent(error) {
+    const code = error?.code;
+    return code === "ENOENT" || code === "ENOTDIR";
+}
+export function realPath(path) {
+    try {
+        return realpathSync.native(path);
+    }
+    catch (error) {
+        if (absent(error))
+            return null;
+        throw error;
+    }
+}
+export function insideFolder(path, folder) {
+    const here = realPath(path);
+    const there = realPath(folder);
+    if (here === null || there === null)
+        return false;
+    return here === there || here.startsWith(there.endsWith(sep) ? there : `${there}${sep}`);
+}
 export function headLines(file, count) {
     if (count <= 0)
         return "";

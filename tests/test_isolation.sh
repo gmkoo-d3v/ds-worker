@@ -101,6 +101,44 @@ skip_case "a skip path with .." "$SRC" "$SRC/deep/../.ds-state"
 skip_case "a skip path through a symlink to the root" "$SRC" "$ALIAS/.ds-state"
 skip_case "a root through a symlink, a skip path of the real one" "$ALIAS" "$STATE"
 
+# Only ENOENT and ENOTDIR mean "no .git here": any other error stops the copy (fail closed).
+mkdir -p "$TMP/eio/mod/.git"; echo fixture >"$TMP/eio/mod/.git/description"
+cat >"$TMP/eio.cjs" <<'JS'
+const fs = require("node:fs"), orig = fs.lstatSync;
+fs.lstatSync = function (p, ...args) {
+  if (p === process.env.FAULT_PATH && args.length === 0) throw Object.assign(new Error("fixture I/O error"), { code: "EIO" });
+  return orig.call(this, p, ...args);
+};
+require("node:module").syncBuiltinESMExports();
+JS
+RC=0; FAULT_PATH="$(cd "$TMP/eio" && pwd -P)/mod/.git" NODE_OPTIONS="--require=$TMP/eio.cjs" \
+  run_js "m.copyTree('$TMP/eio', '$TMP/eio-copy', [])" 2>"$TMP/eio.err" || RC=$?
+check "an I/O error on a nested .git stops the copy, and its metadata is not copied" \
+  eval '[ "$RC" -ne 0 ] && grep -q "fixture I/O error" "$TMP/eio.err" && [ ! -e "$TMP/eio-copy/mod/.git" ]'
+
+node -e 'require("fs").symlinkSync(Buffer.from([97, 255, 98]), process.argv[1])' "$TMP/rawlink-src" 2>/dev/null
+if [ -L "$TMP/rawlink-src" ]; then
+  mkdir "$TMP/rawlink"; mv "$TMP/rawlink-src" "$TMP/rawlink/l"
+  run_js "m.copyTree('$TMP/rawlink', '$TMP/rawlink-copy', [])"
+  hexlink() { node -e 'process.stdout.write(require("fs").readlinkSync(process.argv[1], { encoding: "buffer" }).toString("hex"))' "$1"; }
+  check "a link target that is not UTF-8 is copied byte for byte" [ "$(hexlink "$TMP/rawlink-copy/l")" = 61ff62 ]
+else
+  echo "NOTE this file system refuses a link target that is not UTF-8"
+fi
+
+touch "$TMP/.ci-probe"; [ -e "$TMP/.CI-PROBE" ] && insensitive=1 || insensitive=""; rm -f "$TMP/.ci-probe"
+if [ -n "$insensitive" ]; then
+  mkdir -p "$TMP/cs/State"; echo private >"$TMP/cs/State/note"
+  OUTC="$(run_js "console.log(JSON.stringify(m.copyTree('$TMP/cs', '$TMP/cs-copy', ['$TMP/cs/state'])))")"
+  check "a skip path that differs only in case is still skipped (case-insensitive file system)" \
+    eval '[ ! -e "$TMP/cs-copy/State" ] && jq -e "any(.[]; .path == \"State\" and .reason == \"ds-worker state\")" <<<"$OUTC" >/dev/null'
+  mkdir -p "$TMP/cs/State/runs"
+  RC=0; run_js "m.copyTree('$TMP/cs', '$TMP/cs/state/runs/copy', ['$TMP/cs/state'])" 2>/dev/null || RC=$?
+  check "and a copy written inside that state folder does not copy itself" [ "$RC" -eq 0 -a ! -e "$TMP/cs/State/runs/copy/State" ]
+else
+  echo "NOTE case-sensitive file system: the case alias of a skip path does not apply here"
+fi
+
 if [ "$(uname)" = Linux ]; then
   BAD="$TMP/bad"; mkdir "$BAD"; printf 'x\n' >"$BAD/ok"; printf 'x\n' >"$BAD/$(printf 'n\377b')"
   OUTB="$(run_js "console.log(JSON.stringify(m.copyTree('$BAD', '$TMP/bad-copy', [])))")"
@@ -250,8 +288,10 @@ FL="$(cap_js "console.log(JSON.stringify(['.gitattributes', 'sub/.gitmodules', '
   '.envrc', 'sub/.envrc', '.vscode/settings.json', '.idea/workspace.xml', 'package.json', 'pkg/package.json', 'Package.JSON',
   'package.j\u017fon', '.v\u017fcode/tasks.json', 'opencode.j\u017fon', 'opencode.j\u017fonc', '.hu\u017f\u212ay/pre-commit',
   '.claude/settings.json', 'sub/.claude/settings.local.json', '.CLAUDE/hooks/x.sh', '.mcp.json', 'sub/.mcp.json', '.husky/pre-commit', '.hus\u212ay/pre-push',
-  '.pre-commit-config.yaml', 'sub/.Pre-Commit-Config.yaml', '.npmrc', 'pkg/.npmrc', '.NPMRC'].filter(p => !c.isFlagged(p))))")"
-check "isFlagged: every D7 path (with .claude, .mcp.json, .husky, .pre-commit-config.yaml, .npmrc), at any depth and in any case, long s and Kelvin sign included, is flagged (missed: $FL)" test "$FL" = '[]'
-NF="$(cap_js "console.log(JSON.stringify(['src/a.ts', 'README.md', 'docs/github.md', 'package-lock.json', 'opencode.md', 'gitx', 'a/.vscodex/b', 'x.envrc', 'my.git', 'claude/x', 'mcp.json', '.husky.md', 'npmrc', 'pre-commit-config.yaml'].filter(p => c.isFlagged(p))))")"
+  '.pre-commit-config.yaml', 'sub/.Pre-Commit-Config.yaml', '.npmrc', 'pkg/.npmrc', '.NPMRC',
+  'CLAUDE.md', 'sub/claude.md', 'CLAUDE.local.md', 'AGENTS.md', 'pkg/Agents.MD', '.cursor/rules/a.mdc', 'x/.Cursor/mcp.json',
+  '.yarnrc.yml', 'pkg/.yarnrc.yml', '.pnpmfile.cjs', 'mise.toml', 'sub/.mise.toml', '.devcontainer/devcontainer.json', 'x/.devcontainer/Dockerfile'].filter(p => !c.isFlagged(p))))")"
+check "isFlagged: every D7 path (with .claude, .mcp.json, .husky, .pre-commit-config.yaml, .npmrc, CLAUDE.md, CLAUDE.local.md, AGENTS.md, .cursor, .yarnrc.yml, .pnpmfile.cjs, mise.toml, .mise.toml, .devcontainer), at any depth and in any case, long s and Kelvin sign included, is flagged (missed: $FL)" test "$FL" = '[]'
+NF="$(cap_js "console.log(JSON.stringify(['src/a.ts', 'README.md', 'docs/github.md', 'package-lock.json', 'opencode.md', 'gitx', 'a/.vscodex/b', 'x.envrc', 'my.git', 'claude/x', 'mcp.json', '.husky.md', 'npmrc', 'pre-commit-config.yaml', 'claude.mdx', 'agents/x.md', 'cursor/x', 'yarnrc.yml', 'mise.json', 'devcontainer/x'].filter(p => c.isFlagged(p))))")"
 check "isFlagged: ordinary paths are not flagged (wrongly flagged: $NF)" test "$NF" = '[]'
 finish

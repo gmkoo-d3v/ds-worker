@@ -49,7 +49,7 @@ function shims(run) {
     const mktemp = join(dir, "mktemp");
     writeFileSync(mktemp, MKTEMP, { mode: 0o755 });
     chmodSync(mktemp, 0o755);
-    return realpathSync(dir);
+    return realpathSync.native(dir);
 }
 function servicePort() {
     const status = runOpencode(["service", "status"]);
@@ -59,12 +59,12 @@ function servicePort() {
 export function sandboxPaths(run, endpoint, target) {
     const url = new URL(endpoint);
     return {
-        work: realpathSync(join(run, "work")),
-        tmp: realpathSync(join(run, "tmp")),
-        opencode: realpathSync(join(run, "opencode")),
+        work: realpathSync.native(join(run, "work")),
+        tmp: realpathSync.native(join(run, "tmp")),
+        opencode: realpathSync.native(join(run, "opencode")),
         shims: shims(run),
-        run: realpathSync(run),
-        target: realpathSync(target),
+        run: realpathSync.native(run),
+        target: realpathSync.native(target),
         modelPort: Number(url.port) || (url.protocol === "https:" ? 443 : 80),
         servicePort: servicePort(),
     };
@@ -84,11 +84,17 @@ export function sandboxProblem(paths, profile) {
     const first = (check.stderr ?? "").split("\n")[0] ?? "";
     return first !== "" ? first : `exit ${check.status ?? 127}`;
 }
+export function runEnv(run) {
+    const real = realpathSync.native(run);
+    return {
+        TMPDIR: join(real, "tmp"),
+        XDG_DATA_HOME: join(real, "opencode", "data"),
+        XDG_STATE_HOME: join(real, "opencode", "state"),
+    };
+}
 export function sandboxEnv(paths) {
     return {
+        ...runEnv(paths.run),
         PATH: `${paths.shims}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-        TMPDIR: paths.tmp,
-        XDG_DATA_HOME: join(paths.opencode, "data"),
-        XDG_STATE_HOME: join(paths.opencode, "state"),
     };
 }

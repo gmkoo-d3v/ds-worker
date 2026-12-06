@@ -2,36 +2,47 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { jqString, parseJson } from "./io.mjs";
+import { headLines, jqString, parseJson } from "./io.mjs";
+export class LaunchRefused extends Error {
+}
+export function launchRefusal(code, stderrHead) {
+    if (code !== 71)
+        return null;
+    return /^sandbox(_apply|-exec):.*$/m.exec(stderrHead)?.[0] ?? null;
+}
 export function opencode(args, cwd, wrap, env) {
     let dir;
     try {
         dir = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
     }
     catch {
-        return { ok: false, stdout: "" };
+        return { ok: false, status: null, stdout: "", stderr: "" };
     }
     const file = join(dir, "stdout");
+    const errFile = join(dir, "stderr");
+    const where = cwd ?? dir;
     const command = wrap === undefined ? ["opencode", ...args] : wrap(["opencode", ...args]);
     try {
         const fd = openSync(file, "w");
+        const errFd = openSync(errFile, "w");
         let status = null;
         try {
             status = spawnSync(command[0] ?? "", command.slice(1), {
-                cwd,
-                stdio: ["ignore", fd, "ignore"],
+                cwd: where,
+                stdio: ["ignore", fd, errFd],
                 timeout: 30000,
                 killSignal: "SIGKILL",
-                env: { ...process.env, ...env, ...(cwd ? { PWD: cwd } : {}) },
+                env: { ...process.env, ...env, PWD: where },
             }).status;
         }
         finally {
             closeSync(fd);
+            closeSync(errFd);
         }
-        return { ok: status === 0, stdout: readFileSync(file, "utf8") };
+        return { ok: status === 0, status, stdout: readFileSync(file, "utf8"), stderr: headLines(errFile, 5) };
     }
     catch {
-        return { ok: false, stdout: "" };
+        return { ok: false, status: null, stdout: "", stderr: "" };
     }
     finally {
         rmSync(dir, { recursive: true, force: true });
@@ -51,6 +62,9 @@ export function checkAgent(agent, dir, access, wrap, env) {
     let found = [];
     for (let attempt = 0; attempt < 4; attempt += 1) {
         const run = opencode(["debug", "agents", "--standalone"], dir, wrap, env);
+        const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
+        if (refused !== null)
+            throw new LaunchRefused(refused);
         found = (run.ok && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
         if (found.length > 0)
             break;
@@ -126,27 +140,4 @@ export function parseEvents(ndjson) {
         }
     }
     return { session, tools, tokens, text: texts.join("\n"), errors };
-}
-export function stopSession(id) {
-    if (id === null || id === "")
-        return "no_session";
-    const status = opencode(["service", "status"]).stdout.split("\n")[0] ?? "";
-    if (!status.startsWith("http"))
-        return "no_service";
-    const reply = opencode(["api", "session.interrupt", "--param", `sessionID=${id}`]);
-    if (!reply.ok)
-        return "failed";
-    const active = opencode(["api", "session.active"]);
-    if (!active.ok)
-        return "failed";
-    if (active.stdout.includes(`"${id}"`))
-        return "still_running";
-    let parsed;
-    try {
-        parsed = parseJson(reply.stdout);
-    }
-    catch {
-        parsed = null;
-    }
-    return at(parsed, "interrupted") === true ? "interrupted" : "not_running";
 }

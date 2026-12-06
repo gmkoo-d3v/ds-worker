@@ -2,19 +2,19 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpa
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { applyNamed } from "./apply.mts";
-import { capture } from "./capture.mts";
+import { capture, fold } from "./capture.mts";
 import type { Capture } from "./capture.mts";
 import { configPath, loadConfig } from "./config.mts";
 import type { Key } from "./config.mts";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mts";
-import { callerDir, headLines, onPath, readIfFile, tailLines } from "./io.mts";
+import { callerDir, headLines, insideFolder, onPath, readIfFile, tailLines } from "./io.mts";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mts";
 import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
 import type { GivenUp } from "./process-watchdog.mts";
-import { checkAgent, parseEvents, stopSession } from "./opencode-cli.mts";
+import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
-import { loadProfile, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
+import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
@@ -92,13 +92,12 @@ type Options = {
 type Run = {
   code: number;
   givenUp: Reason;
-  stopped: string;
   verifyRc: number | null;
   parsed: Parsed;
 };
 
 type Logs = { raw: string; err: string; verify: string };
-type Sandbox = { wrap: (command: string[]) => string[]; env: Record<string, string> };
+type Sandbox = { wrap: ((command: string[]) => string[]) | null; env: Record<string, string> };
 type Copy = { name: string; cwd: string; captured: Capture | null; failure: string };
 
 type Result = {
@@ -120,6 +119,7 @@ type Result = {
   changed_files: string[] | null;
   excluded: Excluded[] | null;
   flagged: string[] | null;
+  ignored: string[] | null;
   patch: string | null;
   patch_sha256: string | null;
   session_stop: string | null;
@@ -267,11 +267,14 @@ async function parseArgs(argv: string[]): Promise<Options> {
   let named = "";
   let real = "";
   try {
-    named = realpathSync(dir);
-    real = realpathSync(given.startsWith("/") ? given : `${process.cwd()}/${given}`);
+    named = realpathSync.native(dir);
+    real = realpathSync.native(given.startsWith("/") ? given : `${process.cwd()}/${given}`);
   } catch {}
   if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
   if (named !== real) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
+  if (real.split("/").some((part) => fold(part) === ".git")) {
+    throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
+  }
   for (const tool of ["curl", ...(agent ? ["opencode"] : [])]) {
     if (!onPath(tool)) throw new Refusal(`${tool} not found on PATH`);
   }
@@ -318,14 +321,24 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
     let code = run.code;
     if (code === 0 && !http.startsWith("2")) code = 1;
     const parsed = parseReply(readFileSync(logs.raw, "utf8"), http === "" ? "000" : http, readFileSync(logs.err, "utf8"));
-    return { code, givenUp: run.givenUp, stopped: "", verifyRc: null, parsed };
+    return { code, givenUp: run.givenUp, verifyRc: null, parsed };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
+function sandboxRefusal(problem: string): Refusal {
+  return new Refusal(`the worker sandbox could not be applied (${problem}). Run ds-worker outside your own sandbox. DS_WORKER_SANDBOX=off removes every boundary: the worker could then write the user's folder, private.git and result.json. Ask the user before you turn it off`, 3);
+}
+
 async function runOpenCode(options: Options, cwd: string, logs: { raw: string; err: string }, sandbox: Sandbox | null): Promise<Run> {
-  const check = sandbox === null ? checkAgent(options.agent, cwd, options.access) : checkAgent(options.agent, cwd, options.access, sandbox.wrap, sandbox.env);
+  let check: string;
+  try {
+    check = sandbox === null ? checkAgent(options.agent, cwd, options.access) : checkAgent(options.agent, cwd, options.access, sandbox.wrap ?? undefined, sandbox.env);
+  } catch (error) {
+    if (error instanceof LaunchRefused) throw sandboxRefusal(error.message);
+    throw error;
+  }
   if (check !== "ok") throw new Refusal(`agent '${options.agent}' ${check}`);
   const args = ["run", "--agent", options.agent, "--format", "json", "--standalone", "--auto"];
   if (options.model !== "") args.push("--model", options.variant === "" ? options.model : `${options.model}#${options.variant}`);
@@ -339,22 +352,21 @@ async function runOpenCode(options: Options, cwd: string, logs: { raw: string; e
   const command = ["opencode", ...args];
   await start();
   const run = await runWithWatchdog(
-    sandbox === null ? command : sandbox.wrap(command),
+    sandbox?.wrap ? sandbox.wrap(command) : command,
     { cwd, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandbox.env }) },
     { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
   let code = run.code;
   let givenUp: Reason = run.givenUp;
-  if (sandbox !== null && sandboxRefused(code, logs.err)) {
-    givenUp = "sandbox";
-    code = 3;
-  } else if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
+  if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
     process.stderr.write(`ds-worker: OpenCode ignored --agent ${options.agent} and ran the UNRESTRICTED default agent: discard the result and run install.sh (stderr: ${logs.err})\n`);
     givenUp = "unrestricted";
     code = 3;
+  } else if (sandbox?.wrap && sandboxRefused(code, logs.err)) {
+    givenUp = "sandbox";
+    code = 3;
   }
   const parsed = parseEvents(readFileSync(logs.raw, "utf8"));
-  const stopped = givenUp === "" ? "" : stopSession(parsed.session);
-  return { code, givenUp, stopped, verifyRc: null, parsed };
+  return { code, givenUp, verifyRc: null, parsed };
 }
 
 async function runVerify(options: Options, cwd: string, logs: Logs, sandbox: Sandbox | null, run: Run): Promise<void> {
@@ -362,19 +374,19 @@ async function runVerify(options: Options, cwd: string, logs: Logs, sandbox: San
   const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
   const launcherLog = `${logs.verify}.stderr`;
   const verify = await runWithWatchdog(
-    sandbox === null ? command : sandbox.wrap(command),
+    sandbox?.wrap ? sandbox.wrap(command) : command,
     { cwd, stdout: logs.verify, stderr: launcherLog, ...(sandbox === null ? {} : { env: sandbox.env }) },
     { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
   const launcher = readIfFile(launcherLog);
   if (launcher !== null && launcher.length > 0) appendFileSync(logs.verify, launcher);
-  const refused = sandbox !== null && sandboxRefused(verify.code, launcherLog);
+  const refused = Boolean(sandbox?.wrap) && sandboxRefused(verify.code, launcherLog);
   rmSync(launcherLog, { force: true });
   run.verifyRc = verify.code;
   run.givenUp = refused ? "sandbox" : verify.givenUp;
 }
 
 function sandboxRefused(code: number, stderrLog: string): boolean {
-  return code === 71 && /^sandbox(_apply|-exec):/m.test(headLines(stderrLog, 5));
+  return launchRefusal(code, headLines(stderrLog, 5)) !== null;
 }
 
 function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy: Copy | null): Result {
@@ -411,9 +423,10 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
     changed_files: captured === null ? null : captured.changed,
     excluded: captured === null ? null : captured.excluded,
     flagged: captured === null ? null : captured.flagged,
+    ignored: captured === null ? null : captured.ignored,
     patch: captured === null ? null : captured.patch,
     patch_sha256: captured === null ? null : captured.sha256,
-    session_stop: run.stopped === "" ? null : run.stopped,
+    session_stop: null,
     raw_log: logs.raw,
     stderr_log: logs.err,
     verify: run.verifyRc === null ? null : { command: options.verify, exit: run.verifyRc, log: logs.verify },
@@ -424,17 +437,19 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
 const lifecycle: { run: string; started: boolean; cancelled: boolean } = { run: "", started: false, cancelled: false };
 
 function onSignal(): void {
-  if (lifecycle.started) {
-    lifecycle.cancelled = true;
-    return;
-  }
+  lifecycle.cancelled = true;
+  if (lifecycle.started) return;
   if (lifecycle.run !== "") removeRun(lifecycle.run);
   process.stderr.write("ds-worker: cancelled before the run started\n");
   process.exit(130);
 }
 
-async function start(): Promise<void> {
+async function settle(): Promise<void> {
   await new Promise<void>((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });
+}
+
+async function start(): Promise<void> {
+  await settle();
   lifecycle.started = true;
 }
 
@@ -448,10 +463,6 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
   for (const key of Object.keys(process.env)) {
     if (key.startsWith("GIT_")) delete process.env[key];
   }
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const state = realpathSync(stateDir);
-  const here = realpathSync(options.dir);
-  if (here === state || here.startsWith(`${state}/`)) throw new Refusal(`--dir ${options.dir} is inside DS_STATE_DIR`);
   const began = Date.now();
   let prepared: PreparedRun;
   try {
@@ -464,7 +475,7 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
     process.stderr.write(`ds-worker: copied ${prepared.target} to ${prepared.work} in ${((Date.now() - began) / 1000).toFixed(1)}s\n`);
   }
   const logs: Logs = { raw: join(prepared.run, "worker.ndjson"), err: join(prepared.run, "worker.stderr"), verify: join(prepared.run, "worker.verify") };
-  let sandbox: Sandbox | null = null;
+  let sandbox: Sandbox = { wrap: null, env: runEnv(prepared.run) };
   let run: Run;
   try {
     if (options.config.DS_WORKER_SANDBOX === "on") {
@@ -476,9 +487,7 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
       } catch (error) {
         problem = error instanceof Error ? error.message : String(error);
       }
-      if (problem !== null) {
-        throw new Refusal(`the worker sandbox could not be applied (${problem}); set DS_WORKER_SANDBOX=off to run without it`, 3);
-      }
+      if (problem !== null) throw sandboxRefusal(problem);
     }
     run = await runOpenCode(options, prepared.cwd, logs, sandbox);
   } catch (error) {
@@ -489,15 +498,16 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
     throw error;
   }
   if (options.verify !== "" && run.code === 0 && !lifecycle.cancelled) await runVerify(options, prepared.cwd, logs, sandbox, run);
-  if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
   let captured: Capture | null = null;
   let failure = "";
   try {
-    captured = capture(prepared.run, prepared.before, prepared.excluded);
+    captured = capture(prepared.run, prepared.before, prepared.excluded, prepared.ignoreRules);
   } catch (error) {
     failure = `capture failed: ${error instanceof Error ? error.message : String(error)}`;
   }
-  const result = report(options, run, logs, sandbox !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured, failure });
+  await settle();
+  if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
+  const result = report(options, run, logs, sandbox.wrap !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured, failure });
   const record = { ...result, target: prepared.target, prefix: prepared.prefix, base_tree: captured?.baseTree ?? null, work_tree: captured?.workTree ?? null };
   writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   return { result, logs };
@@ -510,6 +520,8 @@ async function runReader(options: Options, stateDir: string): Promise<{ result: 
   const log = join(runs, `${runStamp()}-${options.role}`);
   const logs: Logs = { raw: options.role === "direct" ? `${log}.json` : `${log}.ndjson`, err: `${log}.stderr`, verify: `${log}.verify` };
   const run = options.role === "direct" ? await runDirect(options, { log, raw: logs.raw, err: logs.err }) : await runOpenCode(options, options.dir, logs, null);
+  await settle();
+  if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
   return { result: report(options, run, logs, false, null), logs };
 }
 
@@ -541,6 +553,11 @@ async function main(): Promise<void> {
   const options = await parseArgs(process.argv.slice(2));
   const profile = options.role === "worker" ? loadProfile() : "";
   const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  if (insideFolder(options.dir, stateDir)) {
+    const where = options.role === "direct" ? "the current folder" : `--dir ${options.dir}`;
+    throw new Refusal(`${where} is inside DS_STATE_DIR (${stateDir}): its files may come from a worker, and OpenCode would load them. Read a run's patch instead`);
+  }
   const { result, logs } = options.role === "worker" ? await runWorker(options, stateDir, profile) : await runReader(options, stateDir);
 
   if (options.json) {
@@ -561,10 +578,10 @@ async function main(): Promise<void> {
     if (result.role === "worker") {
       summary += `\nchanged_files=${(result.changed_files ?? []).join(", ")} run=${result.run} work_dir=${result.work_dir} sandbox=${result.sandbox}`;
       if ((result.flagged ?? []).length > 0) summary += `\nflagged=${(result.flagged ?? []).join(", ")}`;
+      if ((result.ignored ?? []).length > 0) summary += `\nignored (not in the patch, not applied)=${(result.ignored ?? []).join(", ")}`;
       summary += `\npatch=${result.patch}`;
     }
     if (result.verify !== null) summary += `\nverify exit=${result.verify.exit} log=${result.verify.log}`;
-    if (result.session_stop !== null) summary += `\nsession_stop=${result.session_stop}`;
     process.stderr.write(`${summary}\n`);
   }
   process.exitCode = result.exit;
@@ -576,7 +593,8 @@ const ignoreEpipe = (error: NodeJS.ErrnoException): void => {
 process.stdout.on("error", ignoreEpipe);
 process.stderr.on("error", ignoreEpipe);
 
-main().catch((error: unknown) => {
+main().catch(async (error: unknown) => {
+  await settle();
   if (error instanceof Refusal) {
     if (error.message !== "") process.stderr.write(`ds-worker: ${error.message}\n`);
     process.exitCode = error.code;

@@ -51,7 +51,7 @@ check "changed_files are in byte order" [ "$(field '.changed_files | map(explode
 git clean -fdq; export STUB_RUN=""
 worker_runs() { find "$DS_STATE_DIR/runs" -mindepth 1 -maxdepth 1 -name '*-worker' | wc -l | tr -d ' '; }
 before="$(worker_runs)"
-TMPDIR="$TMP/none" DS_WORKER_SANDBOX=off ds worker --quiet x
+STUB_AGENTS='[]' DS_WORKER_SANDBOX=off ds worker --quiet x
 check "a run that cannot start leaves no run folder and no stack trace" \
   eval '[ "$RC" -eq 2 ] && [ "$(worker_runs)" = "$before" ] && no_trace "$TMP/stderr"'
 if [ "$(uname)" = Darwin ]; then

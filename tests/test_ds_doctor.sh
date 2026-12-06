@@ -72,6 +72,10 @@ if [ "$(uname)" = Darwin ] && sandbox-exec -p '(version 1)(allow default)' /usr/
   check "the worker sandbox can be applied" eval '[ "$RC" -eq 0 ] && grep -qx "ok    the worker sandbox can be applied" "$TMP/out"'
   # Inside another sandbox, sandbox-exec cannot apply its own (exit 71).
   RC=0; DS_WORKER_SANDBOX=on sandbox-exec -p '(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))' "$DOC" >"$TMP/out" 2>"$TMP/err" || RC=$?
-  check "a sandbox that cannot be applied fails, with the reason" eval '[ "$RC" -eq 1 ] && grep -qxF "FAIL  the worker sandbox can be applied: sandbox-exec: sandbox_apply: Operation not permitted (DS_WORKER_SANDBOX=off turns it off)" "$TMP/out"'
+  check "a sandbox that cannot be applied fails, with the reason" eval '[ "$RC" -eq 1 ] && grep -qxF "FAIL  the worker sandbox can be applied: sandbox-exec: sandbox_apply: Operation not permitted (DS_WORKER_SANDBOX=off removes every boundary of the worker; ask the user first)" "$TMP/out"'
 fi
+mkdir -p "$DS_STATE_DIR/runs/x-worker/work"; rm -f "$TMP/opencode.calls"
+cd "$DS_STATE_DIR/runs/x-worker/work" || exit 1; RC=9; run; cd "$TMP" || exit 1
+check "ds-doctor in a folder inside DS_STATE_DIR skips its OpenCode checks, says so, and fails" \
+  eval '[ "$RC" -eq 1 ] && grep -q "^FAIL  OpenCode checks skipped: this folder is inside DS_STATE_DIR" "$TMP/out" && [ ! -e "$TMP/opencode.calls" ]'
 finish

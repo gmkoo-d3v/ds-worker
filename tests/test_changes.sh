@@ -107,6 +107,91 @@ rm -f "$TMP/checking"; STUB_CHECK='touch "$TMP/checking"; sleep 2' "$SKILL/bin/d
 for _ in $(seq 1 50); do [ -e "$TMP/checking" ] && break; sleep 0.1; done; kill -HUP "$pid"; wait "$pid"; rc=$?
 check "SIGHUP during the agent check: exit 130 and no run folder" [ "$rc" -eq 130 -a -e "$TMP/checking" -a "$(worker_runs)" = "$before" ]
 
+# Only ENOENT and ENOTDIR mean "absent". A read error at capture fails the capture; it never turns an edit into a deletion.
+cat >"$TMP/eio.cjs" <<'JS'
+const fs = require("node:fs"), orig = fs.lstatSync;
+fs.lstatSync = function (p, ...args) {
+  if (typeof p === "string" && p.endsWith("-worker/work/tracked") && args.length === 0) throw Object.assign(new Error("fixture I/O error"), { code: "EIO" });
+  return orig.call(this, p, ...args);
+};
+require("node:module").syncBuiltinESMExports();
+JS
+NODE_OPTIONS="--require=$TMP/eio.cjs" work 'echo revised >tracked'
+check "an I/O error while capture reads a file: FAILED, exit 1, no patch, the error in errors" \
+  eval '[ "$RC" -eq 1 ] && [ "$(field .outcome)" = FAILED ] && [ "$(field .patch)" = null ] && [ "$(field ".errors | any(contains(\"fixture I/O error\"))")" = true ]'
+check "and result.json is written, with no patch to apply" eval '[ "$(jq -c "[.outcome, .patch_sha256]" "$(folder)/result.json")" = "[\"FAILED\",null]" ]'
+
+mkdir -p "$TMP/badcfg/sub"; git init -q "$TMP/badcfg"; printf '\n[unfinished\n' >>"$TMP/badcfg/.git/config"
+before="$(worker_runs)"; rm -f "$TMP/argv"
+ds worker --dir "$TMP/badcfg/sub" x
+check "a git that fails for another reason than 'not a git repository' refuses the run with git's message" \
+  eval '[ "$RC" -eq 2 ] && grep -q "bad config" "$TMP/stderr" && [ ! -e "$TMP/argv" ] && [ "$(worker_runs)" = "$before" ]'
+mkdir -p "$TMP/norepo/sub"; work 'echo 1 >f' --dir "$TMP/norepo/sub"
+check "outside any repository the folder itself is copied" [ "$RC" -eq 0 -a "$(jq -r .target "$(folder)/result.json")" = "$(cd "$TMP/norepo/sub" && pwd -P)" ]
+
+refused "a worker --dir inside a repository's .git" worker --dir "$TMP/work/.git/hooks" x
+refused "an explorer --dir that is a repository's .git" explorer --dir "$TMP/work/.git" x
+check "and says why" grep -q "inside a repository's .git folder" "$TMP/stderr"
+
+export XDG_DATA_HOME="$TMP/user-data" XDG_STATE_HOME="$TMP/user-state"
+STUB_CHECK='printf "%s\n" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" >"$TMP/check-env"' \
+  work 'printf "%s\n" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" >"$TMP/run-env"' --verify 'printf "%s\n" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" >"$TMP/verify-env"'
+unset XDG_DATA_HOME XDG_STATE_HOME
+real="$(cd "$(folder)" && pwd -P)"
+for step in check run verify; do
+  check "sandbox off: the $step gets the run's own OpenCode data and state and TMPDIR" \
+    [ "$(cat "$TMP/$step-env")" = "$(printf '%s\n' "$real/opencode/data" "$real/opencode/state" "$real/tmp")" ]
+done
+check "(and the sandbox was off)" [ "$(field .sandbox)" = none ]
+
+touch "$TMP/.ci-probe"; [ -e "$TMP/.CI-PROBE" ] && insensitive=1 || insensitive=""; rm -f "$TMP/.ci-probe"
+if [ -n "$insensitive" ]; then
+  mkdir -p "$TMP/work/State"
+  DS_STATE_DIR="$TMP/work/state" work 'echo 1 >y'
+  check "a state folder named in another case is still left out of the copy" \
+    eval '[ "$RC" -eq 0 ] && [ "$(field "[.excluded[] | select(.reason == \"ds-worker state\") | .path] | tojson")" = "[\"State\"]" ] && [ ! -e "$(field .work_dir)/State" ]'
+  mkdir -p "$TMP/work/State/runs"
+  DS_STATE_DIR="$TMP/work/State" refused "a --dir inside DS_STATE_DIR, named in another case" explorer --dir "$TMP/work/state/runs" x
+  rm -rf "$TMP/work/State"
+else
+  echo "NOTE case-sensitive file system: the case alias of DS_STATE_DIR does not apply here"
+fi
+
+# Changed files that the user's own ignore rules match are not in the patch and are not applied: they are listed
+# in ignored. The rules are the .gitignore files of base/ and the repository's info/exclude as the run started.
+printf '__pycache__/\n' >>.git/info/exclude
+work 'mkdir -p node_modules/m; echo x >node_modules/m/index.js; echo 1 >kept' --verify 'mkdir -p __pycache__ && echo c >__pycache__/x.pyc'
+check "ignored files are left out of changed_files and the patch" \
+  eval '[ "$(field ".changed_files | tojson")" = "[\"kept\"]" ] && ! grep -qE "node_modules|__pycache__" "$(field .patch)"'
+check "and listed in ignored, from .gitignore and from info/exclude, written by the worker and by --verify" \
+  [ "$(field '.ignored | tojson')" = '["__pycache__/x.pyc","node_modules/m/index.js"]' -a "$(jq -c .ignored "$(folder)/result.json")" = '["__pycache__/x.pyc","node_modules/m/index.js"]' ]
+ds apply "$(field .run)"
+check "apply writes the change but not the ignored files" eval '[ "$RC" -eq 0 ] && [ -e kept ] && [ ! -e node_modules ] && [ ! -e __pycache__ ]'
+rm -f kept
+STUB_RUN='mkdir -p node_modules/m; echo x >node_modules/m/index.js' ds worker --json x
+check "the summary names the ignored files" grep -qF "ignored (not in the patch, not applied)=node_modules/m/index.js" "$TMP/stderr"
+echo 'print(1)' >a.py; git add a.py; git commit -qm py
+work 'printf "*.py\n" >>.gitignore; echo "print(2)" >a.py'
+check "a worker that adds *.py to .gitignore in its copy does not get its .py change skipped" \
+  [ "$(field '[.changed_files, .ignored, .flagged] | tojson')" = '[[".gitignore","a.py"],[],[".gitignore"]]' ]
+mkdir -p "$TMP/plainig"; printf 'skip/\n' >"$TMP/plainig/.gitignore"
+work 'mkdir skip; echo 1 >skip/f' --dir "$TMP/plainig"
+check "outside a repository there are no ignore rules: everything is in the patch" [ "$(field '[.changed_files, .ignored] | tojson')" = '[["skip/f"],[]]' ]
+
+# A signal during synchronous work (the agent check, the capture) is not lost: the run ends INTERRUPTED, exit 130.
+before="$(worker_runs)"; rm -f "$TMP/check-started"
+STUB_AGENTS='[]' STUB_CHECK='touch "$TMP/check-started"; sleep .25' "$SKILL/bin/ds-worker" worker --quiet x 2>/dev/null & pid=$!
+for _ in $(seq 1 100); do [ -e "$TMP/check-started" ] && break; sleep 0.03; done; kill -TERM "$pid"; wait "$pid"; rc=$?
+check "SIGTERM during an agent check that fails: exit 130, not 2, and no run folder" [ "$rc" -eq 130 -a -e "$TMP/check-started" -a "$(worker_runs)" = "$before" ]
+mkdir -p "$TMP/slowgit"; REALGIT="$(command -v git)"; export REALGIT
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = diff ] && { : >"$TMP/capturing"; sleep 0.7; break; }; done\nexec "$REALGIT" "$@"\n' >"$TMP/slowgit/git"; chmod +x "$TMP/slowgit/git"
+rm -f "$TMP/capturing"; STUB_RUN='echo 1 >cap'
+PATH="$TMP/slowgit:$PATH" "$SKILL/bin/ds-worker" worker --quiet --json x >"$TMP/cap.json" 2>/dev/null & pid=$!
+for _ in $(seq 1 200); do [ -e "$TMP/capturing" ] && break; sleep 0.03; done; kill -TERM "$pid"; wait "$pid"; rc=$?
+check "SIGTERM during the capture: exit 130 and INTERRUPTED, in the output and in result.json" eval \
+  '[ "$rc" -eq 130 ] && [ -e "$TMP/capturing" ] && [ "$(jq -r .outcome "$TMP/cap.json")" = INTERRUPTED ] && [ "$(jq -r .outcome "$DS_STATE_DIR/runs/$(jq -r .run "$TMP/cap.json")/result.json")" = INTERRUPTED ]'
+STUB_RUN=""
+
 mkdir -p "$TMP/nodebin"; ln -s "$(command -v node)" "$TMP/nodebin/node"
 PATH="$TMP/bin:$TMP/nodebin:/usr/bin:/bin" DS_WORKER_SANDBOX=off STUB_CHECK='mv "$TMP/bin/opencode" "$TMP/bin/opencode.gone"' ds worker --json --quiet x
 mv "$TMP/bin/opencode.gone" "$TMP/bin/opencode"

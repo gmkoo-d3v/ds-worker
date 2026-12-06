@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fold, gitRaw, hasExactName, isFlagged } from "./capture.mjs";
-import { removeRun } from "./isolated-copy.mjs";
+import { fold, gitRaw, hasExactName, isFlagged, readBlobs, unreadable } from "./capture.mjs";
+import { absent, realPath } from "./io.mjs";
+import { hasGitEntry, removeRun } from "./isolated-copy.mjs";
 const MODES = new Set(["100644", "100755", "120000"]);
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const DIFF = ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
@@ -36,7 +37,7 @@ export function resolveRun(stateDir, arg, cwd) {
     const runs = join(stateDir, "runs");
     let realRuns;
     try {
-        realRuns = realpathSync(runs);
+        realRuns = realpathSync.native(runs);
     }
     catch {
         throw new Refused(`${runs} does not exist`);
@@ -46,7 +47,7 @@ export function resolveRun(stateDir, arg, cwd) {
     const given = arg.includes("/") ? resolve(cwd, arg) : join(realRuns, arg);
     let real;
     try {
-        real = realpathSync(given);
+        real = realpathSync.native(given);
     }
     catch {
         throw new Refused(`no run ${arg}`);
@@ -109,31 +110,18 @@ function current(target, path, hash, names) {
     }
     return { kind: "other" };
 }
-function readBlobs(gitDir, oids, hash) {
-    const blobs = new Map();
-    const wanted = [...new Set(oids)];
-    if (wanted.length === 0)
-        return blobs;
-    const out = must(gitDir, ["cat-file", "--batch"], `${wanted.join("\n")}\n`);
-    let at = 0;
-    for (const oid of wanted) {
-        const end = out.indexOf(10, at);
-        const head = /^([0-9a-f]+) blob (\d+)$/.exec(out.subarray(at, end < 0 ? out.length : end).toString("utf8"));
-        if (end < 0 || head === null || head[1] !== oid)
-            throw new Refused(`blob ${oid} is missing from the run's private.git`);
-        const size = Number(head[2]);
-        const stop = end + 1 + size;
-        if (stop + 1 > out.length || out[stop] !== 10)
-            throw new Refused(`blob ${oid} came back cut short from the run's private.git`);
-        const bytes = out.subarray(end + 1, stop);
-        if (hash(bytes) !== oid)
-            throw new Refused(`blob ${oid} in the run's private.git does not hash to its id`);
-        blobs.set(oid, bytes);
-        at = stop + 1;
+function inNewRepository(target, path) {
+    const parts = path.split("/").slice(0, -1);
+    let dir = target;
+    for (const part of parts) {
+        dir = join(dir, part);
+        const stat = lstatSync(dir, { throwIfNoEntry: false });
+        if (stat === undefined || !stat.isDirectory())
+            return false;
+        if (hasGitEntry(dir))
+            return true;
     }
-    if (at !== out.length)
-        throw new Refused("the run's private.git answered more than was asked");
-    return blobs;
+    return false;
 }
 function preflight(run, target, allowFlagged) {
     const record = readRecord(run);
@@ -141,6 +129,8 @@ function preflight(run, target, allowFlagged) {
     if (typeof recorded !== "string" || typeof base !== "string" || typeof work !== "string" || !OID.test(base) || !OID.test(work) || !Array.isArray(listed)) {
         throw new Refused(`${run} is not complete: its capture failed or was not recorded`);
     }
+    if (record.outcome !== "CLEAN_RESULT")
+        throw new Refused(`the run ended ${typeof record.outcome === "string" ? record.outcome : "without an outcome"}; it is not applied`);
     for (const name of ["base", "work"]) {
         if (!lstatSync(join(run, name), { throwIfNoEntry: false })?.isDirectory())
             throw new Refused(`${run} was applied already, or is not complete: ${name}/ is missing`);
@@ -157,7 +147,7 @@ function preflight(run, target, allowFlagged) {
     if (JSON.stringify([...paths].sort()) !== JSON.stringify([...listed].sort()))
         throw new Refused("the run's changed_files do not match its patch");
     const targetStat = lstatSync(target, { throwIfNoEntry: false });
-    if (!targetStat?.isDirectory() || realpathSync(target) !== resolve(target))
+    if (!targetStat?.isDirectory() || realpathSync.native(target) !== resolve(target))
         throw new Refused(`${target}, the folder the run copied, is no longer a folder at that path`);
     const refuse = (what, found) => {
         if (found.length > 0)
@@ -166,8 +156,6 @@ function preflight(run, target, allowFlagged) {
     refuse("unsafe paths are never applied", paths.filter(unsafe));
     refuse("paths in .git are never applied", paths.filter(insideGit));
     refuse("not a file or a link", all.filter((c) => [c.before, c.after].some((side) => side !== null && (!MODES.has(side.mode) || !OID.test(side.oid)))).map((c) => c.path));
-    if (!allowFlagged)
-        refuse("flagged paths, applied only with --allow-flagged", paths.filter(isFlagged));
     const prefixes = (path) => path.split("/").slice(0, -1).map((_, i, parts) => fold(parts.slice(0, i + 1).join("/")));
     const files = new Set(paths.map(fold));
     const folders = new Set(paths.flatMap(prefixes));
@@ -190,10 +178,14 @@ function preflight(run, target, allowFlagged) {
             changed.push(change.path);
     }
     refuse("a folder on the way is now a link or a file", blocked);
+    refuse("now inside a repository of its own", paths.filter((path) => inNewRepository(target, path)));
     refuse("changed since the run", changed);
     const writes = all.filter((change) => change.after !== null);
     const blobs = readBlobs(gitDir, writes.map((change) => change.after?.oid ?? ""), hash);
     refuse("links with an empty target or a NUL byte", writes.filter((c) => c.after?.mode === "120000" && ((blobs.get(c.after.oid)?.length ?? 0) === 0 || blobs.get(c.after.oid)?.includes(0))).map((c) => c.path));
+    const hidden = new Set(unreadable(gitDir, base, work, new Map(writes.map((c) => [c.path, blobs.get(c.after?.oid ?? "") ?? Buffer.alloc(0)]))));
+    if (!allowFlagged)
+        refuse("flagged paths, applied only with --allow-flagged", paths.filter((path) => isFlagged(path) || hidden.has(path)));
     return { writes, deletes: all.filter((change) => change.after === null), blobs };
 }
 function folderOf(target, path, create, written) {
@@ -233,13 +225,11 @@ function put(target, change, blobs, written) {
         }
         else {
             const exec = after.mode === "100755";
-            const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, exec ? 0o777 : 0o666);
+            const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o666);
             try {
                 writeFileSync(fd, bytes);
-                if (existing?.isFile()) {
-                    const kept = existing.mode & 0o777;
-                    fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
-                }
+                const kept = (existing?.isFile() ? existing.mode : fstatSync(fd).mode) & 0o777;
+                fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
             }
             finally {
                 closeSync(fd);
@@ -267,7 +257,89 @@ function remove(target, path, written) {
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
-export function applyRun(run, target, allowFlagged) {
+function lock(stateDir, key, what) {
+    const locks = join(stateDir, "locks");
+    mkdirSync(locks, { recursive: true, mode: 0o700 });
+    chmodSync(locks, 0o700);
+    const path = join(locks, createHash("sha256").update(key).digest("hex"));
+    const held = () => new Refused(`another apply is running for ${what} (its lock is ${path})`);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        const fresh = mkdtempSync(join(locks, ".new-"));
+        chmodSync(fresh, 0o700);
+        writeFileSync(join(fresh, "pid"), `${process.pid}\n`, { mode: 0o600 });
+        try {
+            renameSync(fresh, path);
+            return () => { removeRun(path); };
+        }
+        catch (error) {
+            removeRun(fresh);
+            const code = error.code;
+            if (code !== "EEXIST" && code !== "ENOTEMPTY")
+                throw error;
+        }
+        let pid = 0;
+        try {
+            pid = Number(readFileSync(join(path, "pid"), "utf8").trim());
+        }
+        catch (error) {
+            if (!absent(error))
+                throw error;
+            continue;
+        }
+        if (!Number.isInteger(pid) || pid <= 0 || alive(pid))
+            throw held();
+        const stale = join(locks, `.stale-${randomBytes(8).toString("hex")}`);
+        try {
+            renameSync(path, stale);
+        }
+        catch (error) {
+            if (absent(error))
+                continue;
+            throw error;
+        }
+        let moved = "";
+        try {
+            moved = readFileSync(join(stale, "pid"), "utf8").trim();
+        }
+        catch { }
+        if (moved !== String(pid)) {
+            try {
+                renameSync(stale, path);
+            }
+            catch { }
+            throw held();
+        }
+        removeRun(stale);
+    }
+    throw held();
+}
+function alive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error.code === "EPERM";
+    }
+}
+export function applyRun(run, target, allowFlagged, stateDir) {
+    const releases = [];
+    try {
+        if (stateDir !== undefined) {
+            releases.push(lock(stateDir, realPath(target) ?? target, target));
+            releases.push(lock(stateDir, realPath(run) ?? run, run));
+        }
+        return applyLocked(run, target, allowFlagged);
+    }
+    catch (error) {
+        return { code: 2, written: [], message: `${text(error)}; nothing was written` };
+    }
+    finally {
+        for (const release of releases.reverse())
+            release();
+    }
+}
+function applyLocked(run, target, allowFlagged) {
     let plan;
     try {
         plan = preflight(run, target, allowFlagged);
@@ -289,9 +361,9 @@ export function applyRun(run, target, allowFlagged) {
     catch (error) {
         return { code: 1, written, message: `failed part-way: ${text(error)}\nthe run is kept: ${run}\nwritten so far in ${target}:${written.length === 0 ? " nothing" : listing(written)}` };
     }
-    for (const name of ["base", "work"])
-        removeRun(join(run, name));
-    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}` };
+    const left = ["base", "work"].flatMap((name) => removeRun(join(run, name)));
+    const warning = left.length === 0 ? "" : `\nwarning: the change is applied, but these could not be removed from the run folder (remove them by hand; chflags nouchg first if one is locked):${listing(left)}`;
+    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${warning}` };
 }
 export function applyNamed(stateDir, arg, cwd, allowFlagged) {
     let run;
@@ -305,5 +377,5 @@ export function applyNamed(stateDir, arg, cwd, allowFlagged) {
     }
     if (typeof target !== "string" || !target.startsWith("/"))
         return { code: 2, written: [], message: `${run}/result.json names no folder to apply to` };
-    return applyRun(run, target, allowFlagged);
+    return applyRun(run, target, allowFlagged, stateDir);
 }

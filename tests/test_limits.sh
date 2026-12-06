@@ -5,7 +5,7 @@ stub_opencode
 export HOME="$TMP/home"; mkdir -p "$HOME"
 
 STUB_RUN='sleep 20'; start=$SECONDS; ds explorer --json --quiet --idle-timeout 1 x
-check "an idle run gives up with IDLE_TIMEOUT, in time" [ "$RC" -eq 124 -a "$(field .outcome)$(field .session_stop)" = IDLE_TIMEOUTno_session -a $((SECONDS - start)) -lt 10 ]
+check "an idle run gives up with IDLE_TIMEOUT, in time" [ "$RC" -eq 124 -a "$(field .outcome)$(field .session_stop)" = IDLE_TIMEOUTnull -a $((SECONDS - start)) -lt 10 ]
 
 STUB_RUN='while :; do echo "{}"; sleep 0.2; done'
 ds explorer --json --quiet --idle-timeout 0 --max-runtime 2 x
@@ -39,16 +39,18 @@ if ps -axo pid= >/dev/null 2>&1; then
   sleep 5; check "a child in another process group is stopped too" [ ! -e "$TMP/late" ]
 else check "where ps is forbidden, it says so" grep -q 'cannot list processes' "$TMP/stderr"; fi
 
-export STUB_SERVICE=http://x; unset STUB_ACTIVE
-STUB_RUN='echo "{\"sessionID\":\"ses_1\"}"; sleep 20'
-ds explorer --json --quiet --max-runtime 1 x
-check "the service interrupts the session" [ "$RC" -eq 124 -a "$(field .session_stop)" = interrupted ]
-export STUB_ACTIVE='["ses_1"]'
-ds explorer --json --quiet --max-runtime 1 x
-check "an active session is reported as still_running" [ "$RC" -eq 124 -a "$(field .session_stop)" = still_running ]
+# Every run uses --standalone: its session lives in its private server, which dies with the run. The session id
+# comes from the event stream, which the model writes, so it is never sent to the shared background service.
+export STUB_SERVICE=http://x STUB_ACTIVE='["ses_fixture"]'
+STUB_RUN='echo "{\"sessionID\":\"ses_fixture\"}"; sleep 20'
+mkdir -p "$TMP/proj"
+for role in explorer worker; do
+  rm -f "$TMP/opencode.calls"
+  STUB_TEXT="$WORKER_REPORT" ds "$role" --dir "$TMP/proj" --json --quiet --max-runtime 1 x
+  check "$role: a run given up sends nothing to the shared service, and session_stop is null" \
+    eval '[ "$RC" -eq 124 ] && [ "$(field .session_stop)" = null ] && ! grep -qE "^(service status|api )" "$TMP/opencode.calls"'
+done
 unset STUB_SERVICE STUB_ACTIVE
-ds explorer --json --quiet --max-runtime 1 x
-check "no service is reported as no_service" [ "$RC" -eq 124 -a "$(field .session_stop)" = no_service ]
 STUB_RUN=""; STUB_TEXT="$EXPLORER_REPORT"
 ds explorer --json --quiet x
 check "a run that ended by itself has no session_stop" [ "$RC" -eq 0 -a "$(field .session_stop)" = null ]

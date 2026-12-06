@@ -100,4 +100,12 @@ STUB_AGENTS="$(agents '. + .')" refused "an agent defined twice" explorer x
 STUB_AGENTS="$(agents 'map(.mode = "subagent")')" refused "a subagent" explorer x
 STUB_AGENTS="$(agents 'map(.permissions += [{action: "edit", resource: "src/*", effect: "allow"}])')" \
   refused "a reader that may edit one folder" explorer x
+# A folder inside DS_STATE_DIR (for example a worker run's work_dir) holds worker-made files: OpenCode is not run there.
+mkdir -p "$DS_STATE_DIR/runs/20990101-000000-1-worker/work/.opencode/plugin"
+for role in explorer reviewer critic; do
+  rm -f "$TMP/opencode.calls"
+  refused "$role with --dir inside DS_STATE_DIR" "$role" --dir "$DS_STATE_DIR/runs/20990101-000000-1-worker/work" x
+  check "$role: and OpenCode is not started at all" [ ! -e "$TMP/opencode.calls" ]
+done
+check "and says why" grep -q "is inside DS_STATE_DIR" "$TMP/stderr"
 finish

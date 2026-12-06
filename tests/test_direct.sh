@@ -88,4 +88,8 @@ check "a file of blank lines works" [ "$RC" -eq 0 ]
 ds direct --model nameless "hi"; check "a model without provider is refused" [ "$RC" -eq 2 ]
 DS_MODEL_ENDPOINT="" ds direct --model other/m "hi"; check "no known address is refused" [ "$RC" -eq 2 ]
 for o in --dir --session --variant --idle-timeout; do ds direct "$o" x "hi"; check "$o is refused with exit 2" [ "$RC" -eq 2 ]; done
+mkdir -p "$DS_STATE_DIR/runs/x-worker/work"; rm -f "$TMP/opencode.calls"
+cd "$DS_STATE_DIR/runs/x-worker/work" || exit 1; RC=9; DS_MODEL_ENDPOINT="" ds direct "hi"; cd "$TMP" || exit 1
+check "direct from a folder inside DS_STATE_DIR is refused, and runs no opencode debug config there" \
+  eval '[ "$RC" -eq 2 ] && grep -q "the current folder is inside DS_STATE_DIR" "$TMP/stderr" && [ ! -e "$TMP/opencode.calls" ]'
 finish

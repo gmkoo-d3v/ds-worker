@@ -16,7 +16,23 @@ if [ "$(uname)" != Darwin ]; then
   DS_WORKER_SANDBOX=on ds worker x; check "DS_WORKER_SANDBOX=on is refused here" [ "$RC" -eq 2 ]
   finish
 fi
-sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo "SKIP sandbox-exec cannot run here (inside another sandbox?)"; exit 0; }
+# Outcome order and launcher refusals, with a fake launcher in place of /usr/bin/sandbox-exec (so this part runs
+# inside another sandbox too).
+G3="$TMP/g3"; mkdir -p "$G3"
+HOOK="$(launcher_hook)"
+printf '#!/bin/bash\nwhile [ "$1" = -D ] || [ "$1" = -p ]; do shift 2; done\nif [ "$2 $3" = "debug agents" ] && [ -n "${REFUSE_CHECK:-}" ]; then echo "sandbox-exec: fixture launch refusal" >&2; exit 71; fi\nexec "$@"\n' >"$TMP/pass-launcher"
+chmod +x "$TMP/pass-launcher"
+NODE_OPTIONS="--require $HOOK" FAKE_LAUNCHER="$TMP/pass-launcher" DS_WORKER_SANDBOX=on \
+  STUB_RUN='echo "Falling back to default agent" >&2; echo "sandbox-exec: fixture" >&2; exit 71' ds worker --dir "$G3" --json --quiet x
+check "the unrestricted agent wins over a sandbox refusal: exit 3, UNRESTRICTED_AGENT" [ "$RC" -eq 3 -a "$(field .outcome)" = UNRESTRICTED_AGENT ]
+runs_before="$(find "$DS_STATE_DIR/runs" -maxdepth 1 -name '*-worker' | wc -l | tr -d ' ')"; rm -f "$TMP/opencode.calls"
+NODE_OPTIONS="--require $HOOK" FAKE_LAUNCHER="$TMP/pass-launcher" DS_WORKER_SANDBOX=on REFUSE_CHECK=1 ds worker --dir "$G3" --json --quiet x
+check "a launcher refusal during the agent check is exit 3, the sandbox not applied, not exit 2 'not listed'" eval \
+  '[ "$RC" -eq 3 ] && grep -qF "the worker sandbox could not be applied (sandbox-exec: fixture launch refusal)" "$TMP/stderr" && ! grep -q "not listed" "$TMP/stderr"'
+check "and nothing ran, and no run folder is left" eval \
+  '! grep -q "^run " "$TMP/opencode.calls" && [ "$(find "$DS_STATE_DIR/runs" -maxdepth 1 -name "*-worker" | wc -l | tr -d " ")" = "$runs_before" ]'
+
+sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo "SKIP sandbox-exec cannot run here (inside another sandbox?)"; finish; }
 
 # The work folder and the places that must stay untouched are outside every folder the sandbox allows. Inside it,
 # the stub and the test's commands can write only the run's own places: they leave what they saw in $TMPDIR,
@@ -25,7 +41,6 @@ export BOX; BOX="$(mktemp -d /private/tmp/ds-worker-sandbox-test.XXXXXX)" || exi
 MARK="/private/var/tmp/.ds-worker-sandbox-test.$$"; export MARK
 trap 'rm -f "$MARK"; chmod -R u+w "$TMP" "$BOX"; rm -rf "$TMP" "$BOX"' EXIT
 mkdir -p "$BOX/work" && cd "$BOX/work" && git init -q . && echo 1 >a && git add a && git -c user.name=t -c user.email=t@t commit -qm x
-HOOK="$(launcher_hook)"
 # A sandbox around ds-worker: sandbox-exec cannot apply another one inside it (exit 71), as inside other sandboxes.
 OUTER='(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))'
 outer() { RC=0; OUT="$(sandbox-exec -p "$OUTER" "$SKILL/bin/ds-worker" "$@" 2>"$TMP/stderr")" || RC=$?; }
@@ -155,8 +170,8 @@ export STUB_RUN=""
 before="$(worker_runs)"; rm -f "$TMP/opencode.calls"; outer worker --json --quiet x
 check "a sandbox that cannot be applied is exit 3, and nothing runs" \
   eval '[ "$RC" -eq 3 ] && [ "$(worker_runs)" = "$before" ] && ! grep -q "^run " "$TMP/opencode.calls"' 
-check "with the reason and the way out" grep -qxF \
-  "ds-worker: the worker sandbox could not be applied (sandbox-exec: sandbox_apply: Operation not permitted); set DS_WORKER_SANDBOX=off to run without it" "$TMP/stderr"
+check "with the reason, and the warning that turning it off removes every boundary" grep -qxF \
+  "ds-worker: the worker sandbox could not be applied (sandbox-exec: sandbox_apply: Operation not permitted). Run ds-worker outside your own sandbox. DS_WORKER_SANDBOX=off removes every boundary: the worker could then write the user's folder, private.git and result.json. Ask the user before you turn it off" "$TMP/stderr"
 DS_WORKER_SANDBOX=off outer worker --json --quiet x
 check "DS_WORKER_SANDBOX=off runs without it" [ "$RC" -eq 0 -a "$(field .sandbox)" = none ]
 DS_WORKER_SANDBOX=maybe ds worker x; check "another value of DS_WORKER_SANDBOX is refused" [ "$RC" -eq 2 ]

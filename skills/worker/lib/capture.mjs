@@ -2,9 +2,11 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { absent } from "./io.mjs";
 import { candidates, scanTree } from "./isolated-copy.mjs";
-const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc"]);
-const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea", ".claude", ".husky"]);
+const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc",
+    "claude.md", "claude.local.md", "agents.md", ".yarnrc.yml", ".pnpmfile.cjs", "mise.toml", ".mise.toml"]);
+const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea", ".claude", ".husky", ".cursor", ".devcontainer"]);
 const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const ARGS_PER_CALL = 64 * 1024;
 export function cleanGitEnv() {
@@ -17,8 +19,8 @@ export function cleanGitEnv() {
 }
 export function gitRaw(gitDir, args, opts = {}) {
     const dir = resolve(gitDir);
-    const r = spawnSync("git", [`--git-dir=${dir}`, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
-        cwd: dirname(dir),
+    const r = spawnSync("git", [`--git-dir=${dir}`, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", ...args], {
+        cwd: opts.cwd ?? dirname(dir),
         env: { ...cleanGitEnv(), ...opts.env },
         input: opts.input,
         maxBuffer: Infinity,
@@ -74,8 +76,10 @@ function entryAt(root, rel, names) {
             }
         }
     }
-    catch {
-        return { kind: "none" };
+    catch (error) {
+        if (absent(error))
+            return { kind: "none" };
+        throw error;
     }
     return { kind: "none" };
 }
@@ -118,10 +122,53 @@ function writeTree(gitDir, name, entries) {
     const listed = must(gitDir, ["ls-tree", "-r", "-z", "--name-only", tree]).toString("utf8").split("\0");
     return { tree, stored: new Set(listed.filter((path) => path !== "")) };
 }
+export function readBlobs(gitDir, oids, hash) {
+    const blobs = new Map();
+    const wanted = [...new Set(oids)];
+    if (wanted.length === 0)
+        return blobs;
+    const out = must(gitDir, ["cat-file", "--batch"], { input: `${wanted.join("\n")}\n` });
+    let at = 0;
+    for (const oid of wanted) {
+        const end = out.indexOf(10, at);
+        const head = /^([0-9a-f]+) blob (\d+)$/.exec(out.subarray(at, end < 0 ? out.length : end).toString("utf8"));
+        if (end < 0 || head === null || head[1] !== oid)
+            throw new Error(`blob ${oid} is missing from the run's private.git`);
+        const size = Number(head[2]);
+        const stop = end + 1 + size;
+        if (stop + 1 > out.length || out[stop] !== 10)
+            throw new Error(`blob ${oid} came back cut short from the run's private.git`);
+        const bytes = out.subarray(end + 1, stop);
+        if (hash !== undefined && hash(bytes) !== oid)
+            throw new Error(`blob ${oid} in the run's private.git does not hash to its id`);
+        blobs.set(oid, bytes);
+        at = stop + 1;
+    }
+    if (at !== out.length)
+        throw new Error("the run's private.git answered more than was asked");
+    return blobs;
+}
+export function unreadable(gitDir, baseTree, workTree, written) {
+    const fields = must(gitDir, ["diff", "--numstat", "-z", "--no-renames", baseTree, workTree]).toString("utf8").split("\0");
+    const binary = new Set(fields.filter((field) => field.startsWith("-\t-\t")).map((field) => field.slice(4)));
+    return [...written].filter(([path, bytes]) => bytes.includes(0) || binary.has(path)).map(([path]) => path);
+}
+function ignoredBy(gitDir, base, paths) {
+    if (paths.length === 0)
+        return [];
+    const r = gitRaw(gitDir, [`--work-tree=${base}`, "-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "--stdin", "-z"], {
+        input: Buffer.concat(paths.map((path) => Buffer.from(`${path}\0`, "utf8"))),
+        cwd: base,
+    });
+    if (r.status !== 0 && r.status !== 1)
+        throw new Error(`git check-ignore failed: ${r.stderr.trim()}`);
+    const matched = new Set(r.stdout.toString("utf8").split("\0").filter((path) => path !== ""));
+    return paths.filter((path) => matched.has(path));
+}
 function within(path, excluded) {
     return excluded.some((e) => path === e.path || path.startsWith(`${e.path}/`));
 }
-export function capture(run, before, excludedAtCopy) {
+export function capture(run, before, excludedAtCopy, ignoreRules = false) {
     const root = resolve(run);
     const gitDir = join(root, "private.git");
     const base = join(root, "base");
@@ -137,6 +184,11 @@ export function capture(run, before, excludedAtCopy) {
     const paths = candidates(before, after.scan).filter((path) => !within(path, excluded));
     const baseEntries = hashSide(gitDir, base, paths);
     const workEntries = hashSide(gitDir, work, paths);
+    const ignored = ignoreRules ? ignoredBy(gitDir, base, paths.filter((path) => baseEntries.get(path) !== workEntries.get(path))) : [];
+    for (const path of ignored) {
+        baseEntries.delete(path);
+        workEntries.delete(path);
+    }
     let baseSide = writeTree(gitDir, "base", baseEntries);
     let workSide = writeTree(gitDir, "work", workEntries);
     const refused = paths.filter((path) => (baseEntries.has(path) && !baseSide.stored.has(path)) || (workEntries.has(path) && !workSide.stored.has(path)));
@@ -150,13 +202,21 @@ export function capture(run, before, excludedAtCopy) {
         workSide = writeTree(gitDir, "work", workEntries);
     }
     const changed = paths.filter((path) => baseEntries.get(path) !== workEntries.get(path));
+    const oids = new Map(changed.flatMap((path) => {
+        const entry = workEntries.get(path);
+        return entry === undefined ? [] : [[path, entry.slice(entry.indexOf(" ") + 1)]];
+    }));
+    const blobs = readBlobs(gitDir, [...oids.values()]);
+    const written = new Map([...oids].map(([path, oid]) => [path, blobs.get(oid) ?? Buffer.alloc(0)]));
+    const hidden = new Set(unreadable(gitDir, baseSide.tree, workSide.tree, written));
     const patchBytes = must(gitDir, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", baseSide.tree, workSide.tree]);
     const patch = join(root, "change.patch");
     writeFileSync(patch, patchBytes, { mode: 0o600 });
     return {
         changed,
         excluded,
-        flagged: changed.filter(isFlagged),
+        flagged: changed.filter((path) => isFlagged(path) || hidden.has(path)),
+        ignored,
         patch,
         sha256: createHash("sha256").update(patchBytes).digest("hex"),
         baseTree: baseSide.tree,
