@@ -168,9 +168,10 @@ function preflight(run, target, allowFlagged) {
     refuse("not a file or a link", all.filter((c) => [c.before, c.after].some((side) => side !== null && (!MODES.has(side.mode) || !OID.test(side.oid)))).map((c) => c.path));
     if (!allowFlagged)
         refuse("flagged paths, applied only with --allow-flagged", paths.filter(isFlagged));
-    const files = new Set(paths);
-    const folders = new Set(paths.flatMap((path) => path.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))));
-    const swapped = all.filter((c) => c.after !== null && (folders.has(c.path) || c.path.split("/").slice(0, -1).some((_, i, parts) => files.has(parts.slice(0, i + 1).join("/")))));
+    const prefixes = (path) => path.split("/").slice(0, -1).map((_, i, parts) => fold(parts.slice(0, i + 1).join("/")));
+    const files = new Set(paths.map(fold));
+    const folders = new Set(paths.flatMap(prefixes));
+    const swapped = all.filter((c) => c.after !== null && (folders.has(fold(c.path)) || prefixes(c.path).some((prefix) => files.has(prefix))));
     refuse("a file and a folder swap places, apply these by hand", swapped.map((c) => c.path));
     const folded = new Map();
     for (const path of paths)

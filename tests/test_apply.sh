@@ -142,6 +142,37 @@ work 'rm -r d; echo f >d'; before="$(untouched)"
 ds apply "$RUN"
 check "a folder the run turns into a file is refused as a swap" eval '[ "$RC" -eq 2 ] && grep -qF "swap places, apply these by hand: d;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
 
+# Rewrites a loose object of private.git in place: its first line "1" becomes "9", so its id no longer matches its bytes.
+tamper() {
+  node -e 'const fs = require("fs"), zlib = require("zlib"), file = process.argv[1];
+    const raw = zlib.inflateSync(fs.readFileSync(file)), nul = raw.indexOf(0);
+    const body = raw.subarray(nul + 1).toString().replace(/^1\n/, "9\n");
+    fs.chmodSync(file, 0o644); fs.writeFileSync(file, zlib.deflateSync(Buffer.concat([raw.subarray(0, nul + 1), Buffer.from(body)])));' \
+    "$R/private.git/objects/${1:0:2}/${1:2}"
+}
+seq 1 20 >twenty
+work 'sed -i.bak "s/^20$/twenty/" twenty && rm twenty.bak'
+tamper "$(git --git-dir="$R/private.git" rev-parse "$(jq -r .base_tree "$R/result.json"):twenty")"
+tamper "$(git --git-dir="$R/private.git" rev-parse "$(jq -r .work_tree "$R/result.json"):twenty")"
+check "(the tampered objects still give the reviewed patch)" eval 'git --git-dir="$R/private.git" diff --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color \
+  "$(jq -r .base_tree "$R/result.json")" "$(jq -r .work_tree "$R/result.json")" | cmp -s - "$R/change.patch"'
+before="$(untouched)"
+ds apply "$RUN"
+check "a blob whose bytes do not hash to its id is refused, though the patch matches" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "does not hash to its id" <<<"$ERR_OUT" && [ "$(head -1 twenty)" = 1 ] && [ "$(untouched)" = "$before" ]'
+
+work ''; one="$(printf 'one\n' | git --git-dir="$R/private.git" hash-object -w --stdin)"
+forge "$(printf '100644 blob %s\tA\n100644 blob %s\ta\n' "$one" "$one" | git --git-dir="$R/private.git" mktree)"; before="$(untouched)"
+ds apply "$RUN"
+check "a run with two names that differ only in case is refused, on any file system" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: A, a;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+echo D >Docs
+work 'rm Docs; mkdir docs; echo x >docs/x'; before="$(untouched)"
+ds apply "$RUN"
+check "a file and a folder that swap places under names differing only in case: apply these by hand" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "swap places, apply these by hand: docs/x;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
 work 'echo 10 >>a'; jq '.changed_files += ["zzz"]' "$R/result.json" >"$R/forged" && mv "$R/forged" "$R/result.json"; before="$(untouched)"
 ds apply "$RUN"
 check "changed_files that do not match the patch are refused" eval '[ "$RC" -eq 2 ] && grep -qF "changed_files do not match its patch" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
