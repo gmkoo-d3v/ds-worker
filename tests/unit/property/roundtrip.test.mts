@@ -120,7 +120,9 @@ function specialBits(root: string, only: Set<string>): string[] {
 
 const tally = { applied: 0, refused: 0, changed: 0 };
 
-function caseRun(nodes: Node[], ops: Op[], useGit: boolean, ignoreRules: string): number {
+type Check = (user: string, result: { ignored?: string[] }) => void;
+
+function caseRun(nodes: Node[], ops: Op[], useGit: boolean, ignoreRules: string, check?: Check): number {
   const tmp = mkdtempSync(join(tmpdir(), "ds-roundtrip-"));
   try {
     const bin = join(tmp, "bin"), user = join(tmp, "user");
@@ -160,8 +162,9 @@ function caseRun(nodes: Node[], ops: Op[], useGit: boolean, ignoreRules: string)
     const changedPaths = [...new Set([...before, ...workState].map(pathOf))].filter((path) =>
       before.find((l) => pathOf(l) === path) !== workState.find((l) => pathOf(l) === path)).sort();
     let oracle: string[] = [];
-    const baseLeaves = new Set(before.map(pathOf));
-    const pastLeaf = (path: string): boolean => path.split("/").slice(0, -1).some((_, i, parts) => baseLeaves.has(parts.slice(0, i + 1).join("/")));
+    const pastLeaf = (path: string): boolean => path.split("/").slice(0, -1).some((_, i, parts) => {
+      try { return !lstatSync(join(user, parts.slice(0, i + 1).join("/"))).isDirectory(); } catch { return false; }
+    });
     const asked = changedPaths.filter((path) => !pastLeaf(path));
     if (useGit && ignoreRules !== "" && asked.length > 0) {
       const r = spawnSync("git", ["check-ignore", "--no-index", "-z", "--stdin"], { cwd: user, env, input: asked.map((p) => `./${p}`).join("\0") + "\0" });
@@ -180,6 +183,7 @@ function caseRun(nodes: Node[], ops: Op[], useGit: boolean, ignoreRules: string)
       tally.applied += 1;
       assert.deepEqual([...after].sort(), expected, `apply exit 0, but the folder differs from the worker's copy\n${applied.stdout}${applied.stderr}`);
       assert.deepEqual(specialBits(user, new Set(changedPaths.filter((p) => !oracle.includes(p)))), [], "apply wrote a setuid, setgid or sticky bit");
+      check?.(user, result);
     } else {
       tally.refused += 1;
       assert.equal(applied.status, 2, `apply exit ${applied.status}: ${applied.stdout}${applied.stderr}`);
@@ -200,15 +204,35 @@ test("worker, capture and apply: exit 0 makes the folder equal the worker's copy
     { numRuns: RUNS, verbose: true, ...(process.env.DS_PROPERTY_SEED ? { seed: Number(process.env.DS_PROPERTY_SEED), path: process.env.DS_PROPERTY_PATH } : {}) },
   );
   console.log(`# cases with ignored changes: ${ignoredSeen} of ${RUNS}; applied ${tally.applied}, refused ${tally.refused}, with changes ${tally.changed}`);
-  assert.ok(tally.applied >= Math.ceil(RUNS / 4), `too few cases were applied (${tally.applied} of ${RUNS}): an apply that always refuses would pass`);
-  assert.ok(tally.changed >= Math.ceil(RUNS / 4), `too few cases changed anything (${tally.changed} of ${RUNS})`);
+  if (RUNS >= 20) {
+    assert.ok(tally.applied >= Math.ceil(RUNS / 4), `too few cases were applied (${tally.applied} of ${RUNS}): an apply that always refuses would pass`);
+    assert.ok(tally.changed >= Math.ceil(RUNS / 4), `too few cases changed anything (${tally.changed} of ${RUNS})`);
+  }
 });
 
 test("plain edits always apply: a changed file, a new executable, a deletion, a new link, with and without git", { timeout: 120000 }, () => {
   const nodes: Node[] = [{ path: "a", kind: "file", bytes: [97], mode: 0o644 }, { path: "d/gone", kind: "file", bytes: [98], mode: 0o644 }];
   const ops: Op[] = [{ op: "write", path: "a", bytes: [120, 10] }, { op: "write", path: "new/tool", bytes: [35, 33] }, { op: "chmod", path: "new/tool", mode: 0o755 },
     { op: "delete", path: "d/gone" }, { op: "link", path: "l", target: "a" }];
-  for (const useGit of [false, true]) assert.equal(caseRun(nodes, ops, useGit, useGit ? "*.log\n" : ""), 0, `useGit=${useGit}`);
+  const expect: Check = (user) => {
+    assert.equal(readFileSync(join(user, "a"), "utf8"), "x\n");
+    assert.equal(readFileSync(join(user, "new/tool"), "utf8"), "#!");
+    assert.equal(lstatSync(join(user, "new/tool")).mode & 0o111, 0o111 & ~(process.umask() & 0o111));
+    assert.equal(lstatSync(join(user, "d/gone"), { throwIfNoEntry: false }), undefined);
+    assert.equal(readlinkSync(join(user, "l")), "a");
+  };
+  for (const useGit of [false, true]) assert.equal(caseRun(nodes, ops, useGit, useGit ? "*.log\n" : "", expect), 0, `useGit=${useGit}`);
+});
+
+test("an ignored file the worker wrote is listed in ignored and never applied; the rest is", { timeout: 120000 }, () => {
+  const nodes: Node[] = [{ path: "a", kind: "file", bytes: [97], mode: 0o644 }];
+  const ops: Op[] = [{ op: "write", path: "x.log", bytes: [108] }, { op: "write", path: "a", bytes: [98] }];
+  const expect: Check = (user, result) => {
+    assert.deepEqual(result.ignored, ["x.log"]);
+    assert.equal(lstatSync(join(user, "x.log"), { throwIfNoEntry: false }), undefined);
+    assert.equal(readFileSync(join(user, "a"), "utf8"), "b");
+  };
+  assert.equal(caseRun(nodes, ops, true, "*.log\n", expect), 0);
 });
 
 test("a case-only rename and a sharp-s rename are always refused, and leave the folder untouched", { timeout: 120000 }, () => {

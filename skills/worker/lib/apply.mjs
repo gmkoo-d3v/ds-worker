@@ -261,6 +261,7 @@ function claim(locks, at, token) {
     const fresh = mkdtempSync(join(locks, ".new-"));
     chmodSync(fresh, 0o700);
     writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
+    chmodSync(join(fresh, "pid"), 0o600);
     try {
         renameSync(fresh, at);
         return true;
@@ -327,20 +328,27 @@ function alive(pid) {
 }
 export function applyRun(run, target, allowFlagged, stateDir) {
     const releases = [];
+    let result;
     try {
         if (stateDir !== undefined) {
             releases.push(lock(stateDir, realPath(target) ?? target, target));
             releases.push(lock(stateDir, realPath(run) ?? run, run));
         }
-        return applyLocked(run, target, allowFlagged);
+        result = applyLocked(run, target, allowFlagged);
     }
     catch (error) {
-        return { code: 2, written: [], message: `${text(error)}; nothing was written` };
+        result = { code: 2, written: [], message: `${text(error)}; nothing was written` };
     }
-    finally {
-        for (const release of releases.reverse())
+    const stuck = [];
+    for (const release of releases.reverse()) {
+        try {
             release();
+        }
+        catch (error) {
+            stuck.push(text(error));
+        }
     }
+    return stuck.length === 0 ? result : { ...result, message: `${result.message}\nwarning: a lock could not be released: ${stuck.join("; ")}` };
 }
 function skipped(run) {
     let ignored;

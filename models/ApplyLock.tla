@@ -10,11 +10,12 @@ variables
   path = Dead,
   breaker = "none",
   started = {},
+  exited = {},
   dead = {Dead},
   holding = {};
 
 define
-  Alive(t) == \E q \in started \ dead : SamePid(q, t)
+  Alive(t) == \E q \in started \ (dead \cup exited) : SamePid(q, t)
   SameHolder(a, b) == IF Mode = "token" THEN a = b ELSE a # "none" /\ b # "none" /\ SamePid(a, b)
 end define;
 
@@ -56,6 +57,7 @@ Loop:
       attempt := attempt + 1;
   end while;
 Held:
+  exited := exited \cup {self};
   goto Done;
 Crit:
   holding := holding \cup {self};
@@ -66,7 +68,7 @@ Leave:
     else
       path := "none";
     end if;
-    holding := holding \ {self};
+    holding := holding \ {self} || exited := exited \cup {self};
   or
     await dead = {Dead};
     dead := dead \cup {self} || holding := holding \ {self};

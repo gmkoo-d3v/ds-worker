@@ -191,7 +191,8 @@ a folder (anything with a `/` is taken as a path). The target is the copied root
 
 First it takes two locks: one for the target folder and one for the run, each an atomic
 `mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid and a
-random token. Only applies that share one `DS_STATE_DIR` exclude each other.
+random token. Only applies that share one `DS_STATE_DIR` and one process-id namespace
+exclude each other: a stale holder is found by asking the kernel about its pid.
 A second apply on the same folder or run exits 2, "another apply is running for
 <target>", and writes nothing. Reason: two overlapping applies both passed the base
 check, both exited 0, and the folder ended with a mix of the two runs (found in review).

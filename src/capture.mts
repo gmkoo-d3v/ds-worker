@@ -52,10 +52,10 @@ export function fold(name: string): string {
   let current = name;
   for (let round = 0; round < 8; round += 1) {
     const next = current.normalize("NFKC").replace(IGNORABLE, "").toLowerCase().toUpperCase().toLowerCase();
-    if (next === current) break;
+    if (next === current) return current;
     current = next;
   }
-  return current;
+  throw new Error(`a name does not settle under case folding: ${JSON.stringify(name)}`);
 }
 
 export function isFlagged(path: string): boolean {
