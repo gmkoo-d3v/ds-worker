@@ -232,6 +232,12 @@ ds apply "$RUN"
 check "a lock whose holder is gone is taken over, and released after" \
   eval '[ "$RC" -eq 0 ] && [ "$(tail -1 a)" = locked ] && [ ! -e "$(lockdir "$TMP/work")" ] && [ ! -e "$(lockdir "$R")" ]'
 git checkout -q -- a
+work 'echo breaker >>a'; before="$(untouched)"
+hold "$(lockdir "$TMP/work")" "$dead"; hold "$(lockdir "$TMP/work").break" "$dead"
+ds apply "$RUN"
+check "a stale lock while another apply clears it (its breaker is held): exit 2, nothing written, the breaker named" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "(its lock is $(lockdir "$TMP/work").break)" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+rm -rf "$(lockdir "$TMP/work")" "$(lockdir "$TMP/work").break"
 for n in $(seq 1 256); do printf 'base\n' >"note-$n"; done
 work 'for f in note-*; do echo one >"$f"; done'; one="$RUN"
 work 'for f in note-*; do echo two >"$f"; done'; two="$RUN"

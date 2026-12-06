@@ -248,48 +248,55 @@ function listing(paths: string[]): string {
   return paths.map((path) => `\n  ${path}`).join("");
 }
 
+function claim(locks: string, at: string): boolean {
+  const fresh = mkdtempSync(join(locks, ".new-"));
+  chmodSync(fresh, 0o700);
+  writeFileSync(join(fresh, "pid"), `${process.pid}\n`, { mode: 0o600 });
+  try {
+    renameSync(fresh, at);
+    return true;
+  } catch (error) {
+    removeRun(fresh);
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+    return false;
+  }
+}
+
+function holder(path: string): string | null {
+  try {
+    return readFileSync(join(path, "pid"), "utf8").trim();
+  } catch (error) {
+    if (absent(error)) return null;
+    throw error;
+  }
+}
+
 function lock(stateDir: string, key: string, what: string): () => void {
   const locks = join(stateDir, "locks");
   mkdirSync(locks, { recursive: true, mode: 0o700 });
   chmodSync(locks, 0o700);
   const path = join(locks, createHash("sha256").update(key).digest("hex"));
-  const held = (): Refused => new Refused(`another apply is running for ${what} (its lock is ${path})`);
+  const breaker = `${path}.break`;
+  const held = (at: string): Refused => new Refused(`another apply is running for ${what} (its lock is ${at})`);
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const fresh = mkdtempSync(join(locks, ".new-"));
-    chmodSync(fresh, 0o700);
-    writeFileSync(join(fresh, "pid"), `${process.pid}\n`, { mode: 0o600 });
+    if (claim(locks, path)) return () => { removeRun(path); };
+    const seen = holder(path);
+    if (seen === null) continue;
+    const pid = Number(seen);
+    if (!Number.isInteger(pid) || pid <= 0 || alive(pid)) throw held(path);
+    if (!claim(locks, breaker)) throw held(breaker);
     try {
-      renameSync(fresh, path);
-      return () => { removeRun(path); };
-    } catch (error) {
-      removeRun(fresh);
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+      if (holder(path) === seen) {
+        const stale = join(locks, `.stale-${randomBytes(8).toString("hex")}`);
+        renameSync(path, stale);
+        removeRun(stale);
+      }
+    } finally {
+      removeRun(breaker);
     }
-    let pid = 0;
-    try {
-      pid = Number(readFileSync(join(path, "pid"), "utf8").trim());
-    } catch (error) {
-      if (!absent(error)) throw error;
-      continue;
-    }
-    if (!Number.isInteger(pid) || pid <= 0 || alive(pid)) throw held();
-    const stale = join(locks, `.stale-${randomBytes(8).toString("hex")}`);
-    try {
-      renameSync(path, stale);
-    } catch (error) {
-      if (absent(error)) continue;
-      throw error;
-    }
-    let moved = "";
-    try { moved = readFileSync(join(stale, "pid"), "utf8").trim(); } catch {}
-    if (moved !== String(pid)) {
-      try { renameSync(stale, path); } catch {}
-      throw held();
-    }
-    removeRun(stale);
   }
-  throw held();
+  throw held(path);
 }
 
 function alive(pid: number): boolean {
