@@ -9,7 +9,7 @@ import { callerDir, headLines, insideFolder, onPath, readIfFile, tailLines } fro
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mjs";
 import { heading, outcomeOf, reportComplete } from "./outcome.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
-import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mjs";
+import { Interrupted, LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mjs";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
@@ -304,16 +304,26 @@ async function runDirect(options, logs) {
 function sandboxRefusal(problem) {
     return new Refusal(`the worker sandbox could not be applied (${problem}). Run ds-worker outside your own sandbox. DS_WORKER_SANDBOX=off removes every boundary: the worker could then write the user's folder, private.git and result.json. Ask the user before you turn it off`, 3);
 }
-async function runOpenCode(options, cwd, logs, sandbox) {
-    let check;
+async function checkBeforeRun(options, cwd, sandbox) {
+    lifecycle.checking = true;
     try {
-        check = sandbox === null ? checkAgent(options.agent, cwd, options.access) : checkAgent(options.agent, cwd, options.access, sandbox.wrap ?? undefined, sandbox.env);
+        return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env);
     }
     catch (error) {
+        if (error instanceof Interrupted)
+            lifecycle.cancelled = true;
         if (error instanceof LaunchRefused)
             throw sandboxRefusal(error.message);
         throw error;
     }
+    finally {
+        lifecycle.checking = false;
+        if (lifecycle.cancelled)
+            cancelBeforeStart();
+    }
+}
+async function runOpenCode(options, cwd, logs, sandbox) {
+    const check = await checkBeforeRun(options, cwd, sandbox);
     if (check !== "ok")
         throw new Refusal(`agent '${options.agent}' ${check}`);
     const args = ["run", "--agent", options.agent, "--format", "json", "--standalone", "--auto"];
@@ -404,15 +414,17 @@ function report(options, run, logs, sandboxed, copy) {
         sandbox: sandboxed ? "seatbelt" : "none",
     };
 }
-const lifecycle = { run: "", started: false, cancelled: false };
-function onSignal() {
-    lifecycle.cancelled = true;
-    if (lifecycle.started)
-        return;
+const lifecycle = { run: "", started: false, checking: false, cancelled: false };
+function cancelBeforeStart() {
     if (lifecycle.run !== "")
         removeRun(lifecycle.run);
     process.stderr.write("ds-worker: cancelled before the run started\n");
     process.exit(130);
+}
+function onSignal() {
+    lifecycle.cancelled = true;
+    if (!lifecycle.started && !lifecycle.checking)
+        cancelBeforeStart();
 }
 async function settle() {
     await new Promise((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { KEYS, configPath, loadConfig, setting } from "./config.mts";
 import { authConfig, providerBaseUrl } from "./direct-call.mts";
 import { callerDir, insideFolder, onPath, readIfFile } from "./io.mts";
-import { checkAgent, opencode } from "./opencode-cli.mts";
+import { Interrupted, checkAgent, opencode } from "./opencode-cli.mts";
 import { loadProfile, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
@@ -56,7 +56,13 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
     for (const agent of ["ds-explorer", "ds-reviewer", "doc-critic", "ds-worker"]) {
       const access = agent === "ds-worker" ? "write" : "read-only";
       if (!inState) {
-        const answer = checkAgent(agent, here, access);
+        let answer: string;
+        try {
+          answer = await checkAgent(agent, here, access);
+        } catch (error) {
+          if (error instanceof Interrupted) process.exit(130);
+          throw error;
+        }
         report(`agent ${agent}: ${answer}`, answer === "ok");
       }
       const file = join(configHome, "opencode", "agent", `${agent}.md`);

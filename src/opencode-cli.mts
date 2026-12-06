@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { asObject, at, headLines, jqString, parseJson } from "./io.mts";
+import { runWithWatchdog } from "./process-watchdog.mts";
+import type { GivenUp } from "./process-watchdog.mts";
 
 export type Parsed = { session: unknown; tools: unknown[]; tokens: unknown; text: string; errors: string[] };
 
@@ -10,34 +12,34 @@ export type Wrap = (command: string[]) => string[];
 
 export class LaunchRefused extends Error {}
 
+export class Interrupted extends Error {}
+
 export function launchRefusal(code: number | null, stderrHead: string): string | null {
   if (code !== 71) return null;
   return /^sandbox(_apply|-exec):.*$/m.exec(stderrHead)?.[0] ?? null;
 }
 
-export function opencode(args: string[], cwd?: string, wrap?: Wrap, env?: Record<string, string>): { ok: boolean; status: number | null; stdout: string; stderr: string } {
+export function opencode(args: string[], cwd?: string): { ok: boolean; status: number | null; stdout: string; stderr: string } {
   let dir: string;
   try {
-    dir = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
+    dir = mkdtempSync(join(tmpdir(), "oc-"));
   } catch {
     return { ok: false, status: null, stdout: "", stderr: "" };
   }
   const file = join(dir, "stdout");
   const errFile = join(dir, "stderr");
   const where = cwd ?? dir;
-  const command = wrap === undefined ? ["opencode", ...args] : wrap(["opencode", ...args]);
   try {
     const fd = openSync(file, "w");
     const errFd = openSync(errFile, "w");
     let status: number | null = null;
     try {
-      status = spawnSync(command[0] ?? "", command.slice(1), {
-        ...{ detached: wrap !== undefined },
+      status = spawnSync("opencode", args, {
         cwd: where,
         stdio: ["ignore", fd, errFd],
         timeout: 30000,
         killSignal: "SIGKILL",
-        env: { ...process.env, ...env, PWD: where },
+        env: { ...process.env, PWD: where },
       }).status;
     } finally {
       closeSync(fd);
@@ -48,6 +50,35 @@ export function opencode(args: string[], cwd?: string, wrap?: Wrap, env?: Record
     return { ok: false, status: null, stdout: "", stderr: "" };
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+type Listing = { status: number | null; givenUp: GivenUp; stdout: string; stderr: string };
+
+async function listAgents(dir: string, wrap?: Wrap, env?: Record<string, string>): Promise<Listing> {
+  const failed: Listing = { status: null, givenUp: "", stdout: "", stderr: "" };
+  let tmp: string;
+  try {
+    tmp = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
+  } catch {
+    return failed;
+  }
+  let givenUp: GivenUp = "";
+  try {
+    const stdout = join(tmp, "stdout");
+    const stderr = join(tmp, "stderr");
+    const command = ["opencode", "debug", "agents", "--standalone"];
+    const run = await runWithWatchdog(
+      wrap === undefined ? command : wrap(command),
+      { cwd: dir, stdout, stderr, ...(env === undefined ? {} : { env }) },
+      { idle: 0, max: 30, progress: 0 },
+    );
+    givenUp = run.givenUp;
+    return { status: run.code, givenUp, stdout: readFileSync(stdout, "utf8"), stderr: headLines(stderr, 5) };
+  } catch {
+    return { ...failed, givenUp };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -64,13 +95,14 @@ function agents(json: string): Agent[] | null {
   }
 }
 
-export function checkAgent(agent: string, dir: string, access: "read-only" | "write", wrap?: Wrap, env?: Record<string, string>): string {
+export async function checkAgent(agent: string, dir: string, access: "read-only" | "write", wrap?: Wrap, env?: Record<string, string>): Promise<string> {
   let found: Agent[] = [];
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const run = opencode(["debug", "agents", "--standalone"], dir, wrap, env);
+    const run = await listAgents(dir, wrap, env);
+    if (run.givenUp === "interrupted") throw new Interrupted("the agent check was interrupted");
     const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
     if (refused !== null) throw new LaunchRefused(refused);
-    found = (run.ok && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
+    found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
     if (found.length > 0) break;
   }
   const tools: unknown[] = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];

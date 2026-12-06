@@ -13,7 +13,7 @@ import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { heading, outcomeOf, reportComplete } from "./outcome.mts";
 import type { Reason } from "./outcome.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
-import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
+import { Interrupted, LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
@@ -327,14 +327,22 @@ function sandboxRefusal(problem: string): Refusal {
   return new Refusal(`the worker sandbox could not be applied (${problem}). Run ds-worker outside your own sandbox. DS_WORKER_SANDBOX=off removes every boundary: the worker could then write the user's folder, private.git and result.json. Ask the user before you turn it off`, 3);
 }
 
-async function runOpenCode(options: Options, cwd: string, logs: { raw: string; err: string }, sandbox: Sandbox | null): Promise<Run> {
-  let check: string;
+async function checkBeforeRun(options: Options, cwd: string, sandbox: Sandbox | null): Promise<string> {
+  lifecycle.checking = true;
   try {
-    check = sandbox === null ? checkAgent(options.agent, cwd, options.access) : checkAgent(options.agent, cwd, options.access, sandbox.wrap ?? undefined, sandbox.env);
+    return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env);
   } catch (error) {
+    if (error instanceof Interrupted) lifecycle.cancelled = true;
     if (error instanceof LaunchRefused) throw sandboxRefusal(error.message);
     throw error;
+  } finally {
+    lifecycle.checking = false;
+    if (lifecycle.cancelled) cancelBeforeStart();
   }
+}
+
+async function runOpenCode(options: Options, cwd: string, logs: { raw: string; err: string }, sandbox: Sandbox | null): Promise<Run> {
+  const check = await checkBeforeRun(options, cwd, sandbox);
   if (check !== "ok") throw new Refusal(`agent '${options.agent}' ${check}`);
   const args = ["run", "--agent", options.agent, "--format", "json", "--standalone", "--auto"];
   if (options.model !== "") args.push("--model", options.variant === "" ? options.model : `${options.model}#${options.variant}`);
@@ -427,14 +435,17 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
   };
 }
 
-const lifecycle: { run: string; started: boolean; cancelled: boolean } = { run: "", started: false, cancelled: false };
+const lifecycle: { run: string; started: boolean; checking: boolean; cancelled: boolean } = { run: "", started: false, checking: false, cancelled: false };
 
-function onSignal(): void {
-  lifecycle.cancelled = true;
-  if (lifecycle.started) return;
+function cancelBeforeStart(): never {
   if (lifecycle.run !== "") removeRun(lifecycle.run);
   process.stderr.write("ds-worker: cancelled before the run started\n");
   process.exit(130);
+}
+
+function onSignal(): void {
+  lifecycle.cancelled = true;
+  if (!lifecycle.started && !lifecycle.checking) cancelBeforeStart();
 }
 
 async function settle(): Promise<void> {

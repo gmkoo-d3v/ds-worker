@@ -97,7 +97,13 @@ the supervisor must discard such a run.
 
 Cancelling `ds-worker`, or a time limit, stops `opencode run` and every process it
 started (`src/process-watchdog.mts`): its server and each shell run in process groups
-of their own, so killing one group is not enough.
+of their own, so killing one group is not enough. The agent check and `--verify` run
+through the same watchdog. A signal during the agent check stops it within about 3 s
+(`SIGTERM`, then `SIGKILL` for its process group and every process under it), then
+ds-worker removes the run folder and exits 130, as for any signal before the run
+starts; `tests/test_check_stop.sh` holds it to 5 s. An agent-check attempt that reaches
+its 30-second limit is stopped the same way before the next attempt, and after an
+attempt that ended by itself its process group is killed.
 
 ds-worker no longer asks OpenCode's shared background service to interrupt the
 session, and `session_stop` is always null. Every run uses `--standalone`, so its
@@ -259,12 +265,10 @@ Known limits of the sandbox:
   `network-inbound` at `listen()` against the local address only. A server the worker
   starts on the LAN address answers a connection to that address (measured from this
   computer; not tried from another one), unless the firewall stops it.
-- Pressing Ctrl-C in the terminal reaches ds-worker, not the agent check, which now
-  runs in its own session: ds-worker stops when the check ends. A check usually takes
-  seconds, but it tries up to four times with a 30-second limit each, so a hanging
-  check can hold the stop for about two minutes, as a SIGTERM sent to ds-worker could
-  before. A program the check started is not stopped with it when its time runs out
-  (the run and `--verify` stop their whole process group); it stays in the sandbox.
+- Pressing Ctrl-C in the terminal reaches ds-worker, not the agent check, which runs
+  in its own session. ds-worker then stops the check and everything it started
+  (above). Before 2026-12-07 the check ran synchronously: a signal waited for up to
+  four 30-second attempts, and a program the check started outlived its time limit.
 - What the denial costs (measured; run such a check after `apply`): certificate errors
   from macOS's own TLS (above). `ps`, `top` and `sudo` are set-user-ID, which macOS
   refuses in any sandbox; `pgrep` and `pkill` cannot list processes. No

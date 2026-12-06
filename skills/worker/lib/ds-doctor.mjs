@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { KEYS, configPath, loadConfig, setting } from "./config.mjs";
 import { authConfig, providerBaseUrl } from "./direct-call.mjs";
 import { callerDir, insideFolder, onPath, readIfFile } from "./io.mjs";
-import { checkAgent, opencode } from "./opencode-cli.mjs";
+import { Interrupted, checkAgent, opencode } from "./opencode-cli.mjs";
 import { loadProfile, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mjs";
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
 const OFF = "DS_WORKER_SANDBOX=off removes every boundary of the worker; ask the user first";
@@ -59,7 +59,15 @@ else {
         for (const agent of ["ds-explorer", "ds-reviewer", "doc-critic", "ds-worker"]) {
             const access = agent === "ds-worker" ? "write" : "read-only";
             if (!inState) {
-                const answer = checkAgent(agent, here, access);
+                let answer;
+                try {
+                    answer = await checkAgent(agent, here, access);
+                }
+                catch (error) {
+                    if (error instanceof Interrupted)
+                        process.exit(130);
+                    throw error;
+                }
                 report(`agent ${agent}: ${answer}`, answer === "ok");
             }
             const file = join(configHome, "opencode", "agent", `${agent}.md`);
