@@ -14,7 +14,7 @@ tlc() {   # $1 = module, $2 = config
 }
 holds() {   # $1 = module, $2 = config, $3 = what
   local out; out="$(tlc "$1" "$2")"
-  if grep -q "No error has been found" <<<"$out"; then echo "PASS $2: $3 ($(grep -o '[0-9]* distinct states found' <<<"$out"))"
+  if grep -q "No error has been found" <<<"$out"; then echo "PASS $2: $3 ($(grep -oE '[0-9,]+ distinct states found' <<<"$out" | tail -1))"
   else echo "FAIL $2: expected no error"; tail -20 <<<"$out"; FAILED=1; fi
 }
 breaks() {   # $1 = module, $2 = config, $3 = invariant, $4 = what

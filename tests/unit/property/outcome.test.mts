@@ -53,8 +53,10 @@ test("a heading counts exactly when one whole line, blanks around it aside, is t
 test("heading() escapes every regular-expression character", () => {
   const name = fc.string({ minLength: 1, maxLength: 10 }).filter((s) => !/[\n\r \t]/.test(s));
   fc.assert(fc.property(name, (h) => reportComplete([heading(h)], `\n${h}\n`) && !reportComplete([heading(h)], `\n${h}z\n`)), { numRuns: 20000 });
-  for (const h of ["### A.B", "### (x)", "### a+b", "### [1]", "### $x^", "### a|b", "### a\\b", "### a{2}", "### a?*"]) {
+  for (const h of ["### A.B", "### a.b.c", "### (x)", "### a+b", "### [1]", "### $x^", "### a|b", "### a\\b", "### a{2}", "### a?*"]) {
     assert.equal(reportComplete([heading(h)], `\n${h}\n`), true, h);
-    assert.equal(reportComplete([heading(h)], `\n${h.replace(/[^#\s]/, "Q")}\n`), false, h);
+    const meta = [...h].findIndex((c) => ".()+[]$^|\\{}?*".includes(c));
+    const swapped = `${h.slice(0, meta)}x${h.slice(meta + 1)}`;
+    assert.equal(reportComplete([heading(h)], `\n${swapped}\n`), false, `${h} must not match ${swapped}`);
   }
 });

@@ -33,5 +33,5 @@ node_modules/
 .superpowers/
 tools/tla2tools.jar
 tools/ctx/
-tests/unit/.build/
+tests/unit/.build*/
 models/*.old

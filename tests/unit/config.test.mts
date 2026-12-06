@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import fc from "fast-check";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Config from "../../src/config.mts";
@@ -26,6 +26,7 @@ async function withConfig(text: string | null, env: Record<string, string>, body
     body((await import(`${CONFIG_URL}?${fresh}`)) as typeof Config, dir);
   } finally {
     for (const [k, v] of saved) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -79,10 +80,14 @@ test("the file's usual place is under XDG_CONFIG_HOME", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-unit-xdg-"));
   mkdirSync(join(dir, "ds-worker"));
   writeFileSync(join(dir, "ds-worker", "config"), "DS_MODEL=there/m\n");
-  await withConfig(null, { XDG_CONFIG_HOME: dir }, (c) => {
-    assert.equal(c.configPath, join(dir, "ds-worker", "config"));
-    assert.equal(c.loadConfig().DS_MODEL, "there/m");
-  });
+  try {
+    await withConfig(null, { XDG_CONFIG_HOME: dir }, (c) => {
+      assert.equal(c.configPath, join(dir, "ds-worker", "config"));
+      assert.equal(c.loadConfig().DS_MODEL, "there/m");
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("config.example and KEYS name the same keys", () =>
