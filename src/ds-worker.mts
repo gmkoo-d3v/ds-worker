@@ -126,6 +126,10 @@ type Result = {
   sandbox: string;
 };
 
+function heading(text: string): string {
+  return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
+}
+
 function usage(): never {
   process.stderr.write(USAGE);
   throw new Refusal("");
@@ -143,15 +147,15 @@ async function parseArgs(argv: string[]): Promise<Options> {
   switch (roleArg) {
     case "explorer":
       agent = "ds-explorer"; access = "read-only";
-      patterns = ["### SUMMARY", "### FINDINGS", "### SEARCH COVERAGE", "### GAPS"];
+      patterns = [heading("### SUMMARY"), heading("### FINDINGS"), heading("### SEARCH COVERAGE"), heading("### GAPS")];
       break;
     case "reviewer":
       agent = "ds-reviewer"; access = "read-only";
-      patterns = ["### VERDICT", "### LITERAL EVIDENCE", "### ROOT CAUSE CANDIDATES", "### INSUFFICIENT"];
+      patterns = [heading("### VERDICT"), heading("### LITERAL EVIDENCE"), heading("### ROOT CAUSE CANDIDATES"), heading("### INSUFFICIENT")];
       break;
     case "worker":
       agent = "ds-worker"; access = "write";
-      patterns = ["### STATUS", "### CHANGES", "### VERIFICATION", "### NOT DONE", "### RISKS"];
+      patterns = [heading("### STATUS"), heading("### CHANGES"), heading("### VERIFICATION"), heading("### NOT DONE"), heading("### RISKS")];
       break;
     case "critic":
       agent = "doc-critic"; access = "read-only";
@@ -380,8 +384,8 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
   else if (run.givenUp === "max-runtime") { outcome = "MAX_RUNTIME"; exit = 124; }
   else if (run.givenUp === "interrupted") { outcome = "INTERRUPTED"; exit = 130; }
   else if (run.code !== 0 || copy?.captured === null) { outcome = "FAILED"; exit = 1; }
-  else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || (options.role === "direct" && parsed.errors.length !== 0)) { outcome = "FINAL_ARTIFACT_MISSING"; exit = 4; }
   else if (run.verifyRc !== null && run.verifyRc !== 0) { outcome = "VERIFY_FAILED"; exit = 5; }
+  else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || parsed.errors.length !== 0) { outcome = "FINAL_ARTIFACT_MISSING"; exit = 4; }
   else { outcome = "CLEAN_RESULT"; exit = 0; }
   const captured = copy?.captured ?? null;
   const status = ({ "0": "completed", "4": "completed_missing_final_artifact", "124": "timed_out_unknown" } as Record<string, string>)[String(exit)] ?? "failed";

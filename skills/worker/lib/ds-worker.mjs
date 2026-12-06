@@ -53,6 +53,9 @@ class Refusal extends Error {
     code;
     constructor(message, code = 2) { super(message); this.code = code; }
 }
+function heading(text) {
+    return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
+}
 function usage() {
     process.stderr.write(USAGE);
     throw new Refusal("");
@@ -71,17 +74,17 @@ async function parseArgs(argv) {
         case "explorer":
             agent = "ds-explorer";
             access = "read-only";
-            patterns = ["### SUMMARY", "### FINDINGS", "### SEARCH COVERAGE", "### GAPS"];
+            patterns = [heading("### SUMMARY"), heading("### FINDINGS"), heading("### SEARCH COVERAGE"), heading("### GAPS")];
             break;
         case "reviewer":
             agent = "ds-reviewer";
             access = "read-only";
-            patterns = ["### VERDICT", "### LITERAL EVIDENCE", "### ROOT CAUSE CANDIDATES", "### INSUFFICIENT"];
+            patterns = [heading("### VERDICT"), heading("### LITERAL EVIDENCE"), heading("### ROOT CAUSE CANDIDATES"), heading("### INSUFFICIENT")];
             break;
         case "worker":
             agent = "ds-worker";
             access = "write";
-            patterns = ["### STATUS", "### CHANGES", "### VERIFICATION", "### NOT DONE", "### RISKS"];
+            patterns = [heading("### STATUS"), heading("### CHANGES"), heading("### VERIFICATION"), heading("### NOT DONE"), heading("### RISKS")];
             break;
         case "critic":
             agent = "doc-critic";
@@ -374,13 +377,13 @@ function report(options, run, logs, sandboxed, copy) {
         outcome = "FAILED";
         exit = 1;
     }
-    else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || (options.role === "direct" && parsed.errors.length !== 0)) {
-        outcome = "FINAL_ARTIFACT_MISSING";
-        exit = 4;
-    }
     else if (run.verifyRc !== null && run.verifyRc !== 0) {
         outcome = "VERIFY_FAILED";
         exit = 5;
+    }
+    else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || parsed.errors.length !== 0) {
+        outcome = "FINAL_ARTIFACT_MISSING";
+        exit = 4;
     }
     else {
         outcome = "CLEAN_RESULT";

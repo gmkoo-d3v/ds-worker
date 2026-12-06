@@ -48,6 +48,17 @@ ds worker --json --dir "$TMP/work" x
 check "a failed run is exit 1 with its error, tried once" \
   [ "$RC" -eq 1 -a "$(field '.outcome + .errors[0]')" = FAILEDboom -a "$(wc -l <"$TMP/runs")" -eq 1 ]
 ds worker --quiet --dir "$TMP/work" x; check "and its error is shown" grep -qx boom "$TMP/stderr"
+
+export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='echo "{\"type\":\"error\",\"error\":{\"message\":\"boom\"}}"'
+ds explorer --json x
+check "an explorer with every heading and an error event is exit 4" [ "$RC" -eq 4 -a "$(field '.outcome + .errors[0]')" = FINAL_ARTIFACT_MISSINGboom ]
+export STUB_TEXT=$'### SUMMARY_PLACEHOLDER\n### FINDINGS\n### SEARCH COVERAGE\n### GAPS' STUB_RUN=""
+ds explorer x; check "a heading that is only the start of a line does not count" [ "$RC" -eq 4 ]
+export STUB_TEXT=$'  ### SUMMARY  \n### FINDINGS\n### SEARCH COVERAGE\n### GAPS'
+ds explorer x; check "a heading with blanks around it still counts" [ "$RC" -eq 0 ]
+export STUB_TEXT=$'### STATUS\n'
+ds worker --json --dir "$TMP/work" --verify 'exit 3' x
+check "an incomplete worker report and a failing --verify is exit 5" [ "$RC" -eq 5 -a "$(field .outcome)" = VERIFY_FAILED ]
 export STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='echo "Falling back to default agent" >&2'
 ds explorer --json x; check "the unrestricted agent is exit 3" [ "$RC" -eq 3 -a "$(field .outcome)" = UNRESTRICTED_AGENT ]
 
