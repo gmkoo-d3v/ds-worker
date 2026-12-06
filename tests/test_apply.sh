@@ -326,6 +326,11 @@ if [ -n "$insensitive" ]; then
   ds apply "$RUN"
   check "and apply refuses it, naming both" \
     eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: README.md, Readme.md;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+  echo s >ss.txt; git add ss.txt; git commit -qm ss
+  work 'mv ss.txt ẞ.txt'; before="$(untouched)"
+  ds apply "$RUN"
+  check "a rename of ss.txt to ẞ.txt (one name on APFS) is refused as names that differ only in case or Unicode form" \
+    eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: ss.txt, ẞ.txt;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
   work 'rm Z; echo new >z'; before="$(untouched)"
   check "rm Z; echo new >z is reported as both names" [ "$(field '.changed_files | tojson')" = '["Z","z"]' ]
   ds apply "$RUN"

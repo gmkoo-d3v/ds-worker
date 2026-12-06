@@ -49,7 +49,7 @@ function must(gitDir: string, args: string[], opts: GitOptions = {}): Buffer {
 }
 
 export function fold(name: string): string {
-  return name.normalize("NFKC").replace(IGNORABLE, "").toUpperCase().toLowerCase();
+  return name.normalize("NFKC").replace(IGNORABLE, "").toLowerCase().toUpperCase().toLowerCase();
 }
 
 export function isFlagged(path: string): boolean {

@@ -39,7 +39,7 @@ function must(gitDir, args, opts = {}) {
     return r.stdout;
 }
 export function fold(name) {
-    return name.normalize("NFKC").replace(IGNORABLE, "").toUpperCase().toLowerCase();
+    return name.normalize("NFKC").replace(IGNORABLE, "").toLowerCase().toUpperCase().toLowerCase();
 }
 export function isFlagged(path) {
     const parts = path.split("/").map(fold);
