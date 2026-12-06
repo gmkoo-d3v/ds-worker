@@ -143,7 +143,7 @@ To remove ds-worker:
 
 ```bash
 rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/opencode/agent/{ds-explorer,ds-reviewer,ds-worker,doc-critic}.md
-rm -rf ~/.config/opencode/skill/worker ~/.config/ds-worker
+rm -rf ~/.config/opencode/skills/worker ~/.config/ds-worker
 ```
 
 The second command also deletes backups (`*.bak.*`) that `install.sh` made in those folders. Logs and worktrees stay in `~/.local/state/ds-worker`. If you delete that folder, run `git worktree prune` in the repositories where you used `--worktree`.

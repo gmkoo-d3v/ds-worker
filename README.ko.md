@@ -143,7 +143,7 @@ bash tests/run-all.sh        # 테스트. 모델은 호출하지 않음
 
 ```bash
 rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/opencode/agent/{ds-explorer,ds-reviewer,ds-worker,doc-critic}.md
-rm -rf ~/.config/opencode/skill/worker ~/.config/ds-worker
+rm -rf ~/.config/opencode/skills/worker ~/.config/ds-worker
 ```
 
 두 번째 명령은 `install.sh`가 그 폴더들에 만든 백업(`*.bak.*`)도 지웁니다. 로그와 worktree는 `~/.local/state/ds-worker`에 남습니다. 이 폴더를 지웠다면 `--worktree`를 썼던 저장소에서 `git worktree prune`을 실행하세요.

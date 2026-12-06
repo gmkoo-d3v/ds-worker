@@ -11,7 +11,9 @@ install --model local/one --critic-model other/two; check "a fresh install succe
 check "commands are links"            [ "$(readlink "$HOME/.local/bin/ds-worker")" = "$SKILL/bin/ds-worker" ]
 check "Claude Code and Codex get the skill" [ -f "$HOME/.claude/skills/worker/SKILL.md" -a -f "$HOME/.codex/skills/worker/SKILL.md" ]
 check "OpenCode agents are real files" [ -f "$OC/agent/ds-worker.md" -a ! -L "$OC/agent/ds-worker.md" ]
-check "OpenCode gets the skill"       cmp -s "$SKILL/SKILL.md" "$OC/skill/worker/SKILL.md"
+check "OpenCode gets the skill where it looks (skills/)" cmp -s "$SKILL/SKILL.md" "$OC/skills/worker/SKILL.md"
+check "and each reference" eval '! for r in "$SKILL"/references/*.md; do cmp -s "$r" "$OC/skills/worker/references/$(basename "$r")" || echo bad; done | grep -q bad'
+check "and nothing in the old singular skill/ folder" [ ! -e "$OC/skill" ]
 check "the models are configured"     [ "$(grep -E '^DS_MODEL(_CRITIC)?=' "$CONF" | tr '\n' ' ')" = "DS_MODEL=local/one DS_MODEL_CRITIC=other/two " ]
 
 echo "DS_IDLE_TIMEOUT=77" >>"$CONF"
@@ -63,6 +65,12 @@ rm -r skills/worker/command; echo newer >>skills/worker/agents/ds-worker.md; com
 ./install.sh >/dev/null 2>&1
 check "an update replaces our old agent without a backup" eval 'grep -q newer "$XDG_CONFIG_HOME/opencode/agent/ds-worker.md" && [ -z "$(find "$HOME" -name "*.bak.*")" ]'
 check "and removes our retired file" [ ! -e "$XDG_CONFIG_HOME/opencode/command/doc-review.md" ]
+
+OC="$XDG_CONFIG_HOME/opencode"; mkdir -p "$OC/skill/worker/references"; cp "$SKILL/SKILL.md" "$OC/skill/worker/SKILL.md"; cp "$SKILL/references/verification.md" "$OC/skill/worker/references/"
+cp "$SKILL/references/opencode-cli.md" "$OC/skill/worker/references/"; echo mine >>"$OC/skill/worker/references/opencode-cli.md"
+./install.sh >"$TMP/out" 2>&1
+check "an old singular copy of ours is removed" [ ! -e "$OC/skill/worker/SKILL.md" -a ! -e "$OC/skill/worker/references/verification.md" ]
+check "an edited one is kept, with a KEPT line" eval '[ -e "$OC/skill/worker/references/opencode-cli.md" ] && grep -q "^KEPT .*skill/worker/references/opencode-cli.md" "$TMP/out"'
 
 install --model nonsense; check "a bad model name is refused" [ $? -eq 2 ]
 NODE_OPTIONS="--require $(old_node)" install

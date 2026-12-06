@@ -58,6 +58,10 @@ else {
             const same = installed !== null && current !== null && installed.equals(current);
             report(`agent ${agent} is the current version, not a link (install.sh updates it)`, notLink && same);
         }
+        const skillCopy = join(configHome, "opencode", "skills", "worker", "SKILL.md");
+        const skillInstalled = readIfFile(skillCopy);
+        const skillCurrent = readIfFile(join(SKILL, "SKILL.md"));
+        report("OpenCode skill worker is the current version (install.sh updates it)", skillInstalled !== null && skillCurrent !== null && skillInstalled.equals(skillCurrent));
         const endpoint = config.DS_MODEL_ENDPOINT || providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "");
         if (endpoint === "")
             console.log("--    direct: no endpoint configured");

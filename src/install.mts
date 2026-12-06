@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, fileValue } from "./config.mts";
 import { onPath, readIfFile } from "./io.mts";
@@ -128,7 +128,7 @@ try {
   const references = readdirSync(join(SKILL, "references")).filter((name) => name.endsWith(".md") && !name.startsWith(".")).sort()
     .map((name) => join(SKILL, "references", name));
   for (const source of [join(SKILL, "SKILL.md"), ...references]) {
-    copy(source, join(OPENCODE, "skill", "worker", relative(SKILL, source)));
+    copy(source, join(OPENCODE, "skills", "worker", relative(SKILL, source)));
   }
 
   for (const name of ["ds-serve", "ds-worker-rr", "sync-agents"]) {
@@ -140,7 +140,14 @@ try {
       console.log(`removed ${old}`);
     }
   }
-  for (const old of [join(OPENCODE, "command", "doc-review.md"), join(OPENCODE, "skill", "worker", "references", "delegation-playbook.md"), join(OPENCODE, "skill", "worker", "references", "portability.md")]) {
+  const retired = [
+    join(OPENCODE, "command", "doc-review.md"),
+    join(OPENCODE, "skill", "worker", "SKILL.md"),
+    ...references.map((source) => join(OPENCODE, "skill", "worker", "references", basename(source))),
+    join(OPENCODE, "skill", "worker", "references", "delegation-playbook.md"),
+    join(OPENCODE, "skill", "worker", "references", "portability.md"),
+  ];
+  for (const old of retired) {
     if (!statSync(old, { throwIfNoEntry: false })?.isFile()) continue;
     if (shipped(old)) { unlinkSync(old); console.log(`removed ${old}`); }
     else console.log(`KEPT ${old}: retired, but edited since it was installed`);

@@ -15,7 +15,7 @@ chmod +x "$TMP/bin/curl"
 
 DOC="$SKILL/bin/ds-doctor"
 run() { RC=0; "$DOC" "$@" >"$TMP/out" 2>"$TMP/err" || RC=$?; }
-healthy() { mkdir -p "$XDG_CONFIG_HOME/opencode/agent"; cp "$SKILL"/agents/*.md "$XDG_CONFIG_HOME/opencode/agent/"; }
+healthy() { mkdir -p "$XDG_CONFIG_HOME/opencode/agent"; cp "$SKILL"/agents/*.md "$XDG_CONFIG_HOME/opencode/agent/"; mkdir -p "$XDG_CONFIG_HOME/opencode/skills/worker/references"; cp "$SKILL/SKILL.md" "$XDG_CONFIG_HOME/opencode/skills/worker/"; }
 
 # A file value, a key left at its default, and a key that is no longer a setting.
 printf 'DS_MAX_RUNTIME=99\nDS_REMOVED_KEY=whatever\n' >"$DS_CONFIG"
@@ -44,6 +44,12 @@ healthy; printf 'stale\n' >>"$XDG_CONFIG_HOME/opencode/agent/ds-explorer.md"
 run
 check "a stale agent copy fails" [ "$RC" -eq 1 ]
 check "and names it, pointing at install.sh" grep -q '^FAIL  agent ds-explorer is the current version' "$TMP/out"
+
+healthy; run
+check "the OpenCode skill copy is reported current" grep -q '^ok    OpenCode skill worker is the current version' "$TMP/out"
+printf 'stale\n' >>"$XDG_CONFIG_HOME/opencode/skills/worker/SKILL.md"; run
+check "a stale OpenCode skill copy fails" [ "$RC" -eq 1 ]
+check "and names install.sh" grep -q '^FAIL  OpenCode skill worker is the current version.*install.sh' "$TMP/out"
 
 healthy
 export DS_MODEL=missing/model
