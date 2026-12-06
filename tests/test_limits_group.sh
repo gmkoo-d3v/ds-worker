@@ -5,11 +5,11 @@ stub_opencode
 export HOME="$TMP/home"; mkdir -p "$HOME"
 
 # OpenCode starts its server and shells in process groups of their own.
-STUB_RUN='trap "sleep 0.5; touch \"$TMP/closed\"; exit" TERM; perl -e "setpgrp(0,0); sleep 4; open F, q(>), q($TMP/late)" & sleep 20 & wait'
-ds explorer --quiet --max-runtime 1 x
+STUB_RUN='trap "sleep 0.5; touch \"$TMP/closed\"; exit" TERM; perl -e "setpgrp(0,0); open S, q(>), q($TMP/pstarted); close S; sleep 4; open F, q(>), q($TMP/late)" & for _ in $(seq 1 40); do [ -e "$TMP/pstarted" ] && break; sleep 0.05; done; sleep 20 & wait'
+ds explorer --quiet --max-runtime 3 x
 check "a run may close down properly first" [ -e "$TMP/closed" ]
 if ps -axo pid= >/dev/null 2>&1; then
-  sleep 5; check "a child in another process group is stopped too" [ ! -e "$TMP/late" ]
+  sleep 5; check "a child in another process group is stopped too" eval '[ -e "$TMP/pstarted" ] && [ ! -e "$TMP/late" ]'
 else check "where ps is forbidden, it says so" grep -q 'cannot list processes' "$TMP/stderr"; fi
 
 # Every run uses --standalone: its session lives in its private server, which dies with the run. The session id
