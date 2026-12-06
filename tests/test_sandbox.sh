@@ -48,7 +48,7 @@ refused() {
 }
 # unchanged <what> <file>: a file there cannot be appended to.
 unchanged() {
-  local before; before="$(cksum <"$2")"
+  local before; before="$(cksum <"$2")" || { check "refused: $1 (it exists)" false; return; }
   inside sh -c 'echo x >>"$1"' _ "$2"
   check "refused: $1" [ "$(cksum <"$2")" = "$before" ]
 }
@@ -62,6 +62,9 @@ inside sh -c '[ "$TMPDIR" = "$1" ] && mktemp "$TMPDIR/x.XXXXXX"' _ "$RUN/tmp"; c
 inside sh -c '[ "$(command -v mktemp)" = "$1/bin/mktemp" ] && f="$(mktemp)" && d="$(mktemp -d)" && q="$(mktemp -q)" &&
   for p in "$f" "$d" "$q"; do case "$p" in "$TMPDIR"/tmp.*) ;; *) exit 1 ;; esac; done && [ -f "$f" ] && [ -d "$d" ]' _ "$RUN"
 check "a bare mktemp (and -d, -q) goes through the run's shim to the run's tmp/" [ $? -eq 0 ]
+inside sh -c 'f="$(mktemp -t x)" && d="$(mktemp -d -t x)" && [ -f "$f" ] && [ -d "$d" ] &&
+  for p in "$f" "$d"; do case "$p" in "$TMPDIR"/x.*) ;; *) exit 1 ;; esac; done'
+check "mktemp -t (and -d -t) lands in the run's tmp/ too" [ $? -eq 0 ]
 inside sh -c 'echo w >w && git add w && git commit -qm w'
 check "a commit in the copy works" [ "$(git -C "$RUN/work" log -1 --format=%s)" = w ]
 inside sh -c 'mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME" && touch "$XDG_DATA_HOME/d" "$XDG_STATE_HOME/s" && [ -z "${XDG_CACHE_HOME:-}" ]'
@@ -92,7 +95,30 @@ else check "refused: the user's temporary folder, named by getconf inside" true;
 inside sh -c '/usr/bin/mktemp >"$TMPDIR/bypass"'; rc=$?
 [ ! -s "$RUN/tmp/bypass" ] || rm -rf "$(cat "$RUN/tmp/bypass")"
 check "refused: /usr/bin/mktemp, which ignores \$TMPDIR, past the shim" [ "$rc" -ne 0 ]
-unchanged "the mktemp shim" "$RUN/bin/mktemp"
+unchanged "the mktemp shim" "$(node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" | jq -r .shims)/mktemp"
+
+# LaunchServices starts what it opens outside the sandbox: an app the worker builds, a .command file. A file made
+# inside carries no quarantine, so Gatekeeper does not stop it.
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+APP="$RUN/work/DsSandboxProbe$$.app"
+inside sh -c 'mkdir -p "$1/Contents/MacOS" && printf "%s\n" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" \
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">" \
+  "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>x</string>" \
+  "<key>CFBundleIdentifier</key><string>ds.sandbox.probe.$3</string><key>CFBundlePackageType</key><string>APPL</string>" \
+  "<key>LSUIElement</key><true/></dict></plist>" >"$1/Contents/Info.plist" &&
+  printf "#!/bin/sh\ntouch \"%s\"\n" "$2" >"$1/Contents/MacOS/x" && chmod +x "$1/Contents/MacOS/x" &&
+  /usr/bin/open -g -j "$1"' _ "$APP" "$OUT/app-ran" $$
+rc=$?
+for _ in $(seq 1 30); do [ -e "$OUT/app-ran" ] && break; sleep 0.1; done
+check "refused: opening an app the worker built (it would run outside the sandbox)" [ "$rc" -ne 0 -a ! -e "$OUT/app-ran" ]
+"$LSREGISTER" -u "$APP" >/dev/null 2>&1; rm -rf "$APP"
+
+# Preferences go through cfprefsd, outside the sandbox, into ~/Library/Preferences, which other apps read later.
+DOMAIN="ds.sandbox.test.$$"
+inside defaults write "$DOMAIN" k v
+check "refused: a preference written through cfprefsd" eval \
+  '! defaults read "$DOMAIN" k >/dev/null 2>&1 && [ ! -e "$HOME/Library/Preferences/$DOMAIN.plist" ]'
+defaults delete "$DOMAIN" >/dev/null 2>&1; rm -f "$HOME/Library/Preferences/$DOMAIN.plist"
 refused "the home folder" "$HOME/.ds-sandbox-test-$$"
 [ ! -w /opt/homebrew/bin ] || refused "a folder on PATH" "/opt/homebrew/bin/.ds-sandbox-test-$$"
 [ ! -w /Applications ] || refused "/Applications" "/Applications/.ds-sandbox-test-$$"

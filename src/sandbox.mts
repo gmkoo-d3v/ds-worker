@@ -25,18 +25,29 @@ export function loadProfile(): string {
 }
 
 const MKTEMP = `#!/bin/sh
+dir="\${TMPDIR:-/tmp}"
+dir="\${dir%/}"
+bare=1
 d=
 q=
+p=
+t=
 for arg in "$@"; do
   case "$arg" in
+    --) bare=; break ;;
     -d) d=-d ;;
     -q) q=-q ;;
     -dq|-qd) d=-d; q=-q ;;
-    *) exec /usr/bin/mktemp "$@" ;;
+    *) bare= ;;
+  esac
+  case "$arg" in
+    --tmpdir*|-p*|-[dqu]p*|-[dqu][dqu]p*|-[dqu][dqu][dqu]p*) p=1 ;;
+    -t*|-[dqu]t*|-[dqu][dqu]t*|-[dqu][dqu][dqu]t*) t=1 ;;
   esac
 done
-dir="\${TMPDIR:-/tmp}"
-exec /usr/bin/mktemp $d $q "\${dir%/}/tmp.XXXXXXXXXX"
+[ -z "$bare" ] || exec /usr/bin/mktemp $d $q "$dir/tmp.XXXXXXXXXX"
+[ -z "$t" ] || [ -n "$p" ] || exec /usr/bin/mktemp -p "$dir" "$@"
+exec /usr/bin/mktemp "$@"
 `;
 
 function shims(run: string): string {

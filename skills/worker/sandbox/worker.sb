@@ -37,3 +37,10 @@
 (deny network-outbound
   (remote ip (string-append "localhost:" (param "SERVICEPORT")))
   (remote ip "localhost:49374"))
+
+;; Services that act for the worker outside this sandbox. LaunchServices starts what it opens (an app or a
+;; .command file the worker made, which carries no quarantine) as an ordinary program; cfprefsd writes
+;; ~/Library/Preferences, which other programs read later; an Apple event makes another program do the work.
+(deny lsopen)
+(deny user-preference-write)
+(deny appleevent-send)
