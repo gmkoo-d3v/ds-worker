@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fold, gitRaw, isFlagged } from "./capture.mjs";
+import { fold, gitRaw, hasExactName, isFlagged } from "./capture.mjs";
 import { removeRun } from "./isolated-copy.mjs";
 const MODES = new Set(["100644", "100755", "120000"]);
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -85,14 +85,17 @@ function readNoFollow(abs) {
         closeSync(fd);
     }
 }
-function current(target, path, hash) {
+function current(target, path, hash, names) {
     const parts = path.split("/");
     let abs = target;
     for (const [i, part] of parts.entries()) {
+        const parent = abs;
         abs = join(abs, part);
         const stat = lstatSync(abs, { throwIfNoEntry: false });
         if (stat === undefined)
             return { kind: "none" };
+        if (!hasExactName(names, parent, part))
+            return { kind: "other" };
         if (i < parts.length - 1) {
             if (stat.isSymbolicLink() || !stat.isDirectory())
                 return { kind: "blocked" };
@@ -106,7 +109,7 @@ function current(target, path, hash) {
     }
     return { kind: "other" };
 }
-function readBlobs(gitDir, oids) {
+function readBlobs(gitDir, oids, hash) {
     const blobs = new Map();
     const wanted = [...new Set(oids)];
     if (wanted.length === 0)
@@ -119,9 +122,17 @@ function readBlobs(gitDir, oids) {
         if (end < 0 || head === null || head[1] !== oid)
             throw new Refused(`blob ${oid} is missing from the run's private.git`);
         const size = Number(head[2]);
-        blobs.set(oid, out.subarray(end + 1, end + 1 + size));
-        at = end + 1 + size + 1;
+        const stop = end + 1 + size;
+        if (stop + 1 > out.length || out[stop] !== 10)
+            throw new Refused(`blob ${oid} came back cut short from the run's private.git`);
+        const bytes = out.subarray(end + 1, stop);
+        if (hash(bytes) !== oid)
+            throw new Refused(`blob ${oid} in the run's private.git does not hash to its id`);
+        blobs.set(oid, bytes);
+        at = stop + 1;
     }
+    if (at !== out.length)
+        throw new Refused("the run's private.git answered more than was asked");
     return blobs;
 }
 function preflight(run, target, allowFlagged) {
@@ -161,12 +172,17 @@ function preflight(run, target, allowFlagged) {
     const folders = new Set(paths.flatMap((path) => path.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))));
     const swapped = all.filter((c) => c.after !== null && (folders.has(c.path) || c.path.split("/").slice(0, -1).some((_, i, parts) => files.has(parts.slice(0, i + 1).join("/")))));
     refuse("a file and a folder swap places, apply these by hand", swapped.map((c) => c.path));
+    const folded = new Map();
+    for (const path of paths)
+        folded.set(fold(path), [...(folded.get(fold(path)) ?? []), path]);
+    refuse("names that differ only in case or Unicode form, apply these by hand", [...folded.values()].filter((same) => same.length > 1).flat());
     const format = must(gitDir, ["rev-parse", "--show-object-format"]).toString("utf8").trim() === "sha256" ? "sha256" : "sha1";
     const hash = (bytes) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     const changed = [];
     const blocked = [];
+    const names = new Map();
     for (const change of all) {
-        const now = current(target, change.path, hash);
+        const now = current(target, change.path, hash, names);
         if (now.kind === "blocked")
             blocked.push(change.path);
         else if (change.before === null ? now.kind !== "none" : now.kind !== "blob" || now.mode !== change.before.mode || now.oid !== change.before.oid)
@@ -175,7 +191,7 @@ function preflight(run, target, allowFlagged) {
     refuse("a folder on the way is now a link or a file", blocked);
     refuse("changed since the run", changed);
     const writes = all.filter((change) => change.after !== null);
-    const blobs = readBlobs(gitDir, writes.map((change) => change.after?.oid ?? ""));
+    const blobs = readBlobs(gitDir, writes.map((change) => change.after?.oid ?? ""), hash);
     refuse("links with an empty target or a NUL byte", writes.filter((c) => c.after?.mode === "120000" && ((blobs.get(c.after.oid)?.length ?? 0) === 0 || blobs.get(c.after.oid)?.includes(0))).map((c) => c.path));
     return { writes, deletes: all.filter((change) => change.after === null), blobs };
 }
@@ -201,7 +217,9 @@ function put(target, change, blobs, written) {
     const after = change.after;
     if (after === null)
         return;
-    const bytes = blobs.get(after.oid) ?? Buffer.alloc(0);
+    const bytes = blobs.get(after.oid);
+    if (bytes === undefined)
+        throw new Error(`blob ${after.oid} for ${change.path} was not read`);
     const dir = folderOf(target, change.path, true, written) ?? target;
     const final = join(dir, change.path.split("/").pop() ?? "");
     const existing = lstatSync(final, { throwIfNoEntry: false });
@@ -218,7 +236,7 @@ function put(target, change, blobs, written) {
             try {
                 writeFileSync(fd, bytes);
                 if (existing?.isFile()) {
-                    const kept = existing.mode & 0o7777;
+                    const kept = existing.mode & 0o777;
                     fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
                 }
             }

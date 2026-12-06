@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { candidates, scanTree } from "./isolated-copy.mjs";
 const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc"]);
@@ -45,11 +45,21 @@ export function isFlagged(path) {
         return true;
     return parts.some((part) => part.startsWith(".git") || FLAGGED_DIRS.has(part));
 }
-function entryAt(root, rel) {
+export function hasExactName(names, dir, name) {
+    let listed = names.get(dir);
+    if (listed === undefined) {
+        listed = new Set(readdirSync(dir));
+        names.set(dir, listed);
+    }
+    return listed.has(name);
+}
+function entryAt(root, rel, names) {
     const parts = rel.split("/");
     let abs = root;
     try {
         for (const [i, part] of parts.entries()) {
+            if (!hasExactName(names, abs, part))
+                return { kind: "none" };
             abs = join(abs, part);
             const stat = lstatSync(abs);
             if (i < parts.length - 1) {
@@ -72,8 +82,9 @@ function entryAt(root, rel) {
 function hashSide(gitDir, root, paths) {
     const out = new Map();
     const files = [];
+    const names = new Map();
     for (const path of paths) {
-        const entry = entryAt(root, path);
+        const entry = entryAt(root, path, names);
         if (entry.kind === "link") {
             const blob = must(gitDir, ["hash-object", "-w", "--no-filters", "--stdin"], { input: entry.target }).toString("utf8").trim();
             out.set(path, `120000 ${blob}`);

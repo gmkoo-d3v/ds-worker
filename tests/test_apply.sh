@@ -79,7 +79,7 @@ work 'echo 6 >>a; echo new >ro/new'
 chmod 555 ro; ds apply "$RUN"; chmod 755 ro
 check "a failure part-way: exit 1" [ "$RC" -eq 1 ]
 check "the message lists the paths written so far" eval 'lists a && ! lists ro/new'
-check "a is written, ro/new is not, no temporary file is left" eval '[ "$(tail -1 a)" = 6 ] && [ ! -e ro/new ] && [ -z "$(find . -name ".ds-worker-*")" ]'
+check "a is written, ro/new is not" eval '[ "$(tail -1 a)" = 6 ] && [ ! -e ro/new ]'
 check "and the run folder is kept" [ -d "$R/base" -a -d "$R/work" ]
 git checkout -q -- a
 
@@ -108,7 +108,7 @@ ds apply "$RUN"
 check "the bytes come from private.git, not from work/" eval '[ "$RC" -eq 0 ] && [ "$(cat a)" = fromgit ]'
 
 work 'echo unreadable >u; chmod 000 u'; chmod -R u+rwX "$R/work"
-ds apply "$RUN"; check "a run whose capture failed is refused" eval '[ "$RC" -eq 2 ] && [ ! -e u ]'
+ds apply "$RUN"; check "a run whose capture failed is refused as such" eval '[ "$RC" -eq 2 ] && grep -qF "capture failed or was not recorded" <<<"$ERR_OUT" && [ ! -e u ]'
 
 # A run whose trees, patch and result are rewritten to name a path the capture cannot produce.
 forge() {   # $1 = the tree to apply in place of the worker's
@@ -129,11 +129,11 @@ nest() {   # a tree that holds the blob "$1" at the path of the remaining argume
 }
 work ''; forge "$(nest .. escaped)"; before="$(untouched)"
 ds apply "$RUN" --allow-flagged
-check "a path with .. is refused, even with --allow-flagged" eval '[ "$RC" -eq 2 ] && [ ! -e "$TMP/escaped" ] && [ "$(untouched)" = "$before" ]'
+check "a path with .. is refused, even with --allow-flagged" eval '[ "$RC" -eq 2 ] && grep -qF "unsafe paths are never applied: ../escaped;" <<<"$ERR_OUT" && [ ! -e "$TMP/escaped" ] && [ "$(untouched)" = "$before" ]'
 work ''; forge "$(nest .Git hooks post-checkout)"; before="$(untouched)"
 ds apply "$RUN" --allow-flagged
 check "a path in .git, in any case, is refused even with --allow-flagged" \
-  eval '[ "$RC" -eq 2 ] && [ ! -e .git/hooks/post-checkout ] && [ ! -e .Git/hooks/post-checkout ] && [ "$(untouched)" = "$before" ]'
+  eval '[ "$RC" -eq 2 ] && grep -qF "paths in .git are never applied: .Git/hooks/post-checkout;" <<<"$ERR_OUT" && [ ! -e .git/hooks/post-checkout ] && [ ! -e .Git/hooks/post-checkout ] && [ "$(untouched)" = "$before" ]'
 work 'echo 7 >>a'; jq --arg t "$(nest a)" '.work_tree = $t' "$R/result.json" >"$R/forged" && mv "$R/forged" "$R/result.json"
 ds apply "$RUN"
 check "trees that do not match the reviewed patch are refused" eval '[ "$RC" -eq 2 ] && [ "$(tail -1 a)" != escaped ]'
@@ -141,5 +141,69 @@ check "trees that do not match the reviewed patch are refused" eval '[ "$RC" -eq
 work 'rm -r d; echo f >d'; before="$(untouched)"
 ds apply "$RUN"
 check "a folder the run turns into a file is refused as a swap" eval '[ "$RC" -eq 2 ] && grep -qF "swap places, apply these by hand: d;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+work 'echo 10 >>a'; jq '.changed_files += ["zzz"]' "$R/result.json" >"$R/forged" && mv "$R/forged" "$R/result.json"; before="$(untouched)"
+ds apply "$RUN"
+check "changed_files that do not match the patch are refused" eval '[ "$RC" -eq 2 ] && grep -qF "changed_files do not match its patch" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+work 'echo 8 >>a'; cd "$TMP" || exit 1; mv work work.real; ln -s "$TMP/work.real" work
+ds apply "$RUN"; first=$RC; firstmsg="$ERR_OUT"; rm work
+ds apply "$RUN"; mv work.real work; cd "$TMP/work" || exit 1
+check "a copied folder that is now a link, or gone, is refused" \
+  eval '[ "$first" -eq 2 ] && [ "$RC" -eq 2 ] && grep -qF "no longer a folder at that path" <<<"$firstmsg" && grep -qF "no longer a folder at that path" <<<"$ERR_OUT" && [ "$(tail -1 a)" != 8 ]'
+
+work ''; forge "$(printf '160000 commit %s\tsub\n' "$(printf '1%.0s' {1..40})" | git --git-dir="$R/private.git" mktree)"; before="$(untouched)"
+ds apply "$RUN"
+check "an entry that is not a file or a link (a submodule) is refused" eval '[ "$RC" -eq 2 ] && grep -qF "not a file or a link: sub;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+work ''; nul="$(printf 'a\0b' | git --git-dir="$R/private.git" hash-object -w --stdin)"; empty="$(git --git-dir="$R/private.git" hash-object -w --stdin </dev/null)"
+forge "$(printf '120000 blob %s\tbadlink\n120000 blob %s\temptylink\n' "$nul" "$empty" | git --git-dir="$R/private.git" mktree)"; before="$(untouched)"
+ds apply "$RUN"
+check "links with a NUL byte or an empty target are refused" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "links with an empty target or a NUL byte: badlink, emptylink;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+mode() { node -e 'process.stdout.write((require("fs").lstatSync(process.argv[1]).mode & 0o7777).toString(8))' "$1"; }
+echo p >p; chmod 0640 p; echo s >su; chmod 4755 su
+work 'echo q >>p; echo t >>su'
+ds apply "$RUN"
+check "an edited file keeps its permission bits, but never setuid" eval '[ "$RC" -eq 0 ] && [ "$(mode p)" = 640 ] && [ "$(mode su)" = 755 ] && [ "$(tail -1 su)" = t ]'
+work 'chmod +x p'
+ds apply "$RUN"
+check "and a run's chmod +x gives it the exec bits its read bits allow" eval '[ "$RC" -eq 0 ] && [ "$(mode p)" = 750 ]'
+
+if command -v chflags >/dev/null && chflags uchg p 2>/dev/null; then
+  chflags nouchg p
+  work 'echo 9 >>a'
+  chflags uchg a; ds apply "$RUN"; chflags nouchg a
+  check "a rename that fails after the temporary file exists: exit 1, and the temporary file is removed" \
+    eval '[ "$RC" -eq 1 ] && grep -qF "written so far" <<<"$ERR_OUT" && [ -z "$(find . -name ".ds-worker-*")" ] && [ "$(tail -1 a)" != 9 ]'
+else
+  echo "NOTE no chflags uchg here: the removal of a temporary file after a failed rename is not tested"
+fi
+
+touch .ci-probe; [ -e .CI-PROBE ] && insensitive=1 || insensitive=""; rm .ci-probe
+if [ -n "$insensitive" ]; then
+  echo r >Readme.md; echo Z >Z
+  work 'mv Readme.md README.md'; before="$(untouched)"
+  check "a case-only rename is reported as both names" [ "$(field '.changed_files | tojson')" = '["README.md","Readme.md"]' ]
+  ds apply "$RUN"
+  check "and apply refuses it, naming both" \
+    eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: README.md, Readme.md;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+  work 'rm Z; echo new >z'; before="$(untouched)"
+  check "rm Z; echo new >z is reported as both names" [ "$(field '.changed_files | tojson')" = '["Z","z"]' ]
+  ds apply "$RUN"
+  check "and refused, naming both" eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: Z, z;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+  nfd="$(printf 'e\314\201')"; nfc="$(printf '\303\251')"; echo x >"$nfd"
+  work "mv '$nfd' '$nfc'"; before="$(untouched)"
+  check "a rename from NFD to NFC is reported as both names" [ "$(field '.changed_files | tojson')" = "$(jq -nc --arg a "$nfd" --arg b "$nfc" '[$a, $b]')" ]
+  ds apply "$RUN"
+  check "and refused" eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: $nfd, $nfc;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+  work 'echo 11 >>a'; mv a A; before="$(untouched)"
+  ds apply "$RUN"
+  check "a file the user renamed by case since the run counts as changed" \
+    eval '[ "$RC" -eq 2 ] && grep -qF "changed since the run: a;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+  mv A a
+else
+  echo "NOTE case-sensitive file system: the case-only and Unicode-form rename tests do not apply here"
+fi
 
 finish
