@@ -3,7 +3,7 @@ description: Reviews long-form documents (docs, reports, plans, task records) pr
 # mode: all — also reachable as the ds-worker `critic` persona, which runs it
 # via `opencode run --agent doc-critic`; run --agent silently falls back to the
 # unrestricted default agent when the target is mode: subagent (measured, see
-# skill/worker/references/opencode-cli.md), so it must not be subagent-only.
+# skills/worker/references/opencode-cli.md), so it must not be subagent-only.
 mode: all
 permission:
   # Default-deny first: OpenCode v2 starts every agent from `"*": allow`, so a
