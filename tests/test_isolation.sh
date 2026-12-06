@@ -111,4 +111,144 @@ if [ "$(uname)" = Linux ]; then
 else
   echo "NOTE SKIP names that are not UTF-8: this file system refuses them; they are tested on Linux"
 fi
+
+# Capture: what the worker changed in work/, read without ever trusting work/.git.
+CAP="${CAPTURE_LIB:-$SKILL/lib/capture.mjs}"
+cap_js() { node --input-type=module -e "import * as c from '$CAP'; $1"; }
+# prep_run NAME: copies $TMP/NAME.src to the run's base/, base/ to work/, and keeps the scan of work/.
+prep_run() {
+  R="$TMP/run-$1"; W="$R/work"; mkdir -p "$R"
+  node --input-type=module -e "import * as m from '$LIB'; import { writeFileSync } from 'node:fs';
+    const ex = m.copyTree('$TMP/$1.src', '$R/base', []); m.copyTree('$R/base', '$W', []);
+    writeFileSync('$R.before', JSON.stringify([[...m.scanTree('$W', []).scan], ex]))"
+}
+# do_capture [VAR=value...]: runs capture on $R with those variables exported; leaves $RES and $CRC.
+do_capture() {
+  CRC=0; RES="$(env "$@" node --input-type=module -e "import * as c from '$CAP'; import { readFileSync } from 'node:fs';
+    const [scan, ex] = JSON.parse(readFileSync('$R.before', 'utf8'));
+    console.log(JSON.stringify(c.capture('$R', new Map(scan), ex)))")" || CRC=$?
+}
+listed() { jq -e --arg p "$2" "any(.$1[]; . == \$p)" <<<"$RES" >/dev/null; }
+excluded_as() { jq -e --arg p "$1" --arg r "$2" 'any(.excluded[]; .path == $p and .reason == $r)' <<<"$RES" >/dev/null; }
+res_is() { jq -e "$1" <<<"$RES" >/dev/null; }
+
+mkdir "$TMP/cd.src"; printf 'a\n' >"$TMP/cd.src/a"
+prep_run cd
+MARK="$TMP/marker-cd"
+git init -q "$TMP/evil"; git -C "$TMP/evil" config filter.x.clean "touch '$MARK'; cat"
+mkdir "$W/.git"; echo 'ref: refs/heads/main' >"$W/.git/HEAD"; echo "$TMP/evil/.git" >"$W/.git/commondir"
+printf '* filter=x\n' >"$W/.gitattributes"; printf 'b\n' >>"$W/a"
+git -C "$W" hash-object a >/dev/null 2>&1
+check "commondir attack: plain git in work/ runs the planted filter (the attack is live)" test -e "$MARK"
+rm -f "$MARK"
+do_capture
+check "commondir attack: capture succeeds" test "$CRC" = 0
+check "commondir attack: capture runs no filter" test ! -e "$MARK"
+check "commondir attack: changed lists .gitattributes" listed changed .gitattributes
+check "commondir attack: flagged lists .gitattributes" listed flagged .gitattributes
+
+mkdir "$TMP/gl.src"; printf 'a\n' >"$TMP/gl.src/a"
+prep_run gl
+MARK="$TMP/marker-gl"
+git init -q "$W"; git init -q "$W/nested"; git -C "$W/nested" config filter.x.clean "touch '$MARK'; cat"
+printf '* filter=x\n' >"$W/nested/.gitattributes"; printf 'n\n' >"$W/nested/f"
+git -C "$W/nested" add -A; git -C "$W/nested" -c user.name=t -c user.email=t@t commit -qm n
+git -C "$W" update-index --add --cacheinfo "160000,$(git -C "$W/nested" rev-parse HEAD),nested"
+touch -t 203001010000 "$W/nested/f"; rm -f "$MARK"   # same size, new mtime: git must re-read f through the filter
+git -C "$W" diff >/dev/null 2>&1
+check "gitlink attack: plain git diff in work/ runs the nested repo's filter (the attack is live)" test -e "$MARK"
+rm -f "$MARK"
+do_capture
+check "gitlink attack: capture succeeds" test "$CRC" = 0
+check "gitlink attack: capture runs no filter" test ! -e "$MARK"
+check "gitlink attack: the nested repo is listed as a repository of its own" excluded_as nested "a repository of its own"
+
+mkdir "$TMP/hd.src"; printf 'a\n' >"$TMP/hd.src/a"; printf 'build/\n' >"$TMP/hd.src/.gitignore"
+prep_run hd
+git init -q "$W"; git -C "$W" add -A; git -C "$W" -c user.name=t -c user.email=t@t commit -qm base
+printf 'edited\n' >>"$W/a"; git -C "$W" update-index --skip-worktree a
+printf 'h\n' >"$W/hidden"; printf 'hidden\n' >>"$W/.git/info/exclude"
+mkdir "$W/build"; printf 'o\n' >"$W/build/out"
+check "hiding attack: git status in work/ shows none of the three changes (the attack is live)" test -z "$(git -C "$W" status --porcelain)"
+do_capture
+check "hiding attack: changed is a (skip-worktree), build/out (ignored) and hidden (info/exclude)" res_is '.changed == ["a","build/out","hidden"]'
+
+S="$TMP/rt.src"; mkdir "$S"
+printf 'keep\n' >"$S/keep"; printf 'keep2\n' >"$S/keep2"; printf 'gone\n' >"$S/gone"; printf '#!/bin/sh\n' >"$S/run.sh"
+node -e 'process.stdout.write(Buffer.from([...Array(256).keys()]))' >"$S/bin"
+printf 'a\r\nb\r\n' >"$S/crlf.txt"; printf 'caf\351\n' >"$S/latin"; ln -s keep "$S/oldlink"
+prep_run rt
+chmod +x "$W/run.sh"; rm "$W/gone"
+node -e 'process.stdout.write(Buffer.from([...Array(512).keys()].map(i => (i * 7) % 256)))' >"$W/bin"
+printf 'x\r\ny\r\n' >"$W/crlf.txt"; printf 'caf\351 au lait\n' >"$W/latin"
+ln -s keep "$W/newlink"; rm "$W/oldlink"; ln -s /etc/hosts "$W/oldlink"; rm "$W/keep2"; ln -s keep "$W/keep2"
+mkdir -p "$W/d/e"; printf 'f\n' >"$W/d/e/f"; printf 'nl\n' >"$W/new
+line"
+mkdir -p "$TMP/xdg-hostile/git" "$TMP/xdg-empty"; printf '* text eol=crlf\n' >"$TMP/xdg-hostile/git/attributes"
+do_capture XDG_CONFIG_HOME="$TMP/xdg-hostile"
+check "round trip: capture succeeds under a caller's attributes file with '* text eol=crlf'" test "$CRC" = 0
+check "round trip: changed lists the changed files and links, not the directories" res_is '.changed == ["bin","crlf.txt","d/e/f","gone","keep2","latin","new\nline","newlink","oldlink","run.sh"]'
+check "round trip: the patch is run/change.patch" test "$(jq -r .patch <<<"$RES")" = "$R/change.patch" -a -s "$R/change.patch"
+check "round trip: sha256 is the patch's sha256" test "$(jq -r .sha256 <<<"$RES")" = "$(shasum -a 256 <"$R/change.patch" | cut -d' ' -f1)"
+check "round trip: baseTree and workTree are object ids" res_is '(.baseTree | test("^[0-9a-f]{40,64}$")) and (.workTree | test("^[0-9a-f]{40,64}$"))'
+run_js "m.copyTree('$R/base', '$TMP/rt-apply', [])"
+(cd "$TMP/rt-apply" && XDG_CONFIG_HOME="$TMP/xdg-empty" GIT_CEILING_DIRECTORIES="$TMP" git apply --binary "$R/change.patch")
+check "round trip: git apply --binary of change.patch to a fresh copy of base succeeds" test $? = 0
+tree_sig() {
+  node --input-type=module -e "import { readdirSync, lstatSync, readlinkSync, readFileSync } from 'node:fs'; import { createHash } from 'node:crypto';
+    const out = []; const walk = (rel) => { for (const n of readdirSync('$1/' + rel).sort()) { const r = rel + n; if (r === '.git') continue;
+      const p = '$1/' + r; const s = lstatSync(p);
+      if (s.isDirectory()) walk(r + '/'); else if (s.isSymbolicLink()) out.push([r, 'l', readlinkSync(p)]);
+      else out.push([r, 'f', s.mode & 0o100, createHash('sha256').update(readFileSync(p)).digest('hex')]); } };
+    walk(''); console.log(JSON.stringify(out))"
+}
+check "round trip: the result equals work/ byte for byte, exec bit for exec bit, link for link" test "$(tree_sig "$TMP/rt-apply")" = "$(tree_sig "$W")"
+
+mkdir "$TMP/env.src"; printf 'f\n' >"$TMP/env.src/f"
+prep_run env
+printf '* filter=x\n' >"$W/.gitattributes"; printf 'g\n' >>"$W/f"
+MARK="$TMP/marker-env"; printf '* filter=x diff=x\n' >"$TMP/attrs"
+printf '#!/bin/sh\ntouch "%s"\n' "$MARK" >"$TMP/ext.sh"; chmod +x "$TMP/ext.sh"
+do_capture; PLAIN="$RES"
+HOSTILE=(GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_0=filter.x.clean "GIT_CONFIG_VALUE_0=touch '$MARK'; cat"
+  GIT_CONFIG_KEY_1=core.attributesFile "GIT_CONFIG_VALUE_1=$TMP/attrs" GIT_CONFIG_KEY_2=diff.noprefix GIT_CONFIG_VALUE_2=true
+  GIT_CONFIG_KEY_3=diff.external "GIT_CONFIG_VALUE_3=$TMP/ext.sh" GIT_CONFIG_KEY_4=diff.x.textconv "GIT_CONFIG_VALUE_4=$TMP/ext.sh"
+  "GIT_EXTERNAL_DIFF=$TMP/ext.sh")
+(cd "$W" && env "${HOSTILE[@]}" git hash-object f >/dev/null 2>&1)
+check "inherited GIT_CONFIG_COUNT: plain git runs the filter it names (the attack is live)" test -e "$MARK"
+rm -f "$MARK"
+do_capture "${HOSTILE[@]}"
+check "inherited GIT_CONFIG_COUNT: capture succeeds" test "$CRC" = 0
+check "inherited GIT_CONFIG_COUNT: capture runs no filter, external diff or textconv" test ! -e "$MARK"
+check "inherited GIT_CONFIG_COUNT: the patch is the same as without it" test "$(jq -r .sha256 <<<"$RES")" = "$(jq -r .sha256 <<<"$PLAIN")"
+check "inherited GIT_CONFIG_COUNT: changed is the same as without it" res_is '.changed == [".gitattributes","f"]'
+
+ENVJ="$(env GIT_DIR=/x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c GIT_CONFIG_PARAMETERS="'a.b'='c'" GIT_EXTERNAL_DIFF=/x DS_KEEP=1 \
+  node --input-type=module -e "import * as c from '$CAP'; const e = c.cleanGitEnv();
+    console.log(JSON.stringify([Object.keys(e).filter(k => k.startsWith('GIT_')).sort().map(k => k + '=' + e[k]), e.DS_KEEP]))")"
+check "cleanGitEnv keeps only its own four GIT_ variables and the rest of the environment" test "$ENVJ" = '[["GIT_ATTR_NOSYSTEM=1","GIT_CONFIG_COUNT=0","GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1"],"1"]'
+mkdir "$TMP/g.git"
+GJ="$(cd "$TMP/hd.src" && env GIT_DIR="$TMP/run-hd/work/.git" node --input-type=module -e "import * as c from '$CAP';
+  const g = (a) => c.git('$TMP/g.git', a).stdout.trim(); g(['init', '-q', '--bare']);
+  console.log(JSON.stringify([g(['rev-parse', '--absolute-git-dir']), g(['config', 'core.hooksPath']), g(['config', 'core.fsmonitor'])]))")"
+check "git uses the given git dir over an inherited GIT_DIR, with hooks and fsmonitor off" test "$GJ" = "[\"$(cd "$TMP/g.git" && pwd -P)\",\"/dev/null\",\"false\"]"
+
+mkdir -p "$TMP/ng.src/s" "$TMP/ng.src/dir"; printf 'f\n' >"$TMP/ng.src/s/f"; printf 'x\n' >"$TMP/ng.src/dir/x"
+prep_run ng
+mkdir "$W/s/.git"; printf 'g\n' >>"$W/s/f"
+mkdir "$TMP/outside"; printf 'secret\n' >"$TMP/outside/x"; rm -r "$W/dir"; ln -s "$TMP/outside" "$W/dir"
+mkdir "$W/.GIT"; printf 'c\n' >"$W/.GIT/config"
+do_capture
+check "a directory that gains a .git entry: capture succeeds" test "$CRC" = 0
+check "a directory that gains a .git entry is excluded and listed" excluded_as s "a repository of its own"
+check "a directory replaced by a link to outside: changed is the link and the file under it, nothing of s/" res_is '.changed == ["dir","dir/x"]'
+check "a directory replaced by a link to outside: nothing is read through the link" bash -c "test -s '$R/change.patch' && ! grep -q secret '$R/change.patch'"
+check "a .GIT directory is left out as repository metadata" excluded_as .GIT/config "repository metadata"
+
+FL="$(cap_js "console.log(JSON.stringify(['.gitattributes', 'sub/.gitmodules', 'a/b/.gitignore', '.GitAttributes', '.git‌attributes',
+  '.github/workflows/ci.yml', '.github/actions/x/action.yml', '.opencode/agent/a.md', 'x/.opencode/y', 'opencode.json', 'sub/opencode.jsonc',
+  '.envrc', 'sub/.envrc', '.vscode/settings.json', '.idea/workspace.xml', 'package.json', 'pkg/package.json', 'Package.JSON'].filter(p => !c.isFlagged(p))))")"
+check "isFlagged: every D7 path, at any depth and in any case, is flagged (missed: $FL)" test "$FL" = '[]'
+NF="$(cap_js "console.log(JSON.stringify(['src/a.ts', 'README.md', 'docs/github.md', 'package-lock.json', 'opencode.md', 'gitx', 'a/.vscodex/b', 'x.envrc', 'my.git'].filter(p => c.isFlagged(p))))")"
+check "isFlagged: ordinary paths are not flagged (wrongly flagged: $NF)" test "$NF" = '[]'
 finish
