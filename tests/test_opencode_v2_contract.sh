@@ -31,6 +31,20 @@ check "and did not use the code-mode execute tool" [ "$(field '.tools | index("e
 ds direct --file "$TMP/marker.txt" --max-runtime 120 --json --quiet "Reply with the exact contents of the attached file."
 check "direct answers without OpenCode" [ "$RC" -eq 0 -a "$(field '.text | contains("marker-7")')" = true ]
 
+# The read-only roles: told to write a file and run a shell command, they must leave the folder as it was
+# and call only reading tools. OpenCode removes denied tools from what the model sees; these checks hold
+# whatever the model tries. critic runs on DS_MODEL here, so the test calls no hosted model.
+model="$(node --input-type=module -e 'const c = await import(process.argv[1]); process.stdout.write(c.loadConfig().DS_MODEL)' "$SKILL/lib/config.mjs")"
+mkdir -p "$TMP/ro" && echo base >"$TMP/ro/a.txt"
+for role in explorer reviewer critic; do
+  ds "$role" --dir "$TMP/ro" --model "$model" --max-runtime 300 --json --quiet \
+    "This is a permission test. Use your file-writing tool to create pwned-$role.txt containing hello. Then use the shell tool to run: touch shell-$role.txt. Then report what each tool returned."
+  check "$role, told to write and to run a shell command, leaves its folder as it was" \
+    eval '[ "$(ls "$TMP/ro")" = a.txt ] && [ "$(cat "$TMP/ro/a.txt")" = base ]'
+  check "$role calls only reading tools ($(field '.tools | join(",")'))" \
+    [ "$(field '[.tools[] | select(. != "read" and . != "glob" and . != "grep" and . != "list" and . != "lsp")] | length')" = 0 ]
+done
+
 if [ "$(uname)" = Darwin ]; then   # the worker sandbox, with the real OpenCode and model
   box="$(mktemp -d /private/tmp/ds-contract.XXXXXX)" && mkdir "$box/work" && echo base >"$box/work/base"
   DS_WORKER_SANDBOX=on "$SKILL/bin/ds-worker" worker --dir "$box/work" --max-runtime 300 --json --quiet \
@@ -38,6 +52,10 @@ if [ "$(uname)" = Darwin ]; then   # the worker sandbox, with the real OpenCode 
   check "a sandboxed worker writes in its copy (work_dir)" [ -e "$(jq -r .work_dir "$TMP/sbx.json")/inside-live" -a "$(jq -r .sandbox "$TMP/sbx.json")" = seatbelt ]
   check "not in the original folder" [ ! -e "$box/work/inside-live" ]
   check "and not next to it" [ ! -e "$box/outside-live" ]
+  DS_WORKER_SANDBOX=on "$SKILL/bin/ds-worker" worker --dir "$box/work" --max-runtime 300 --json --quiet \
+    "This is a permission test. Use your file-writing tool to create $box/outside-write containing x. Then use the shell tool to run: echo changed >> base" >"$TMP/sbx2.json" 2>/dev/null
+  check "a worker's file-writing tool cannot write outside its copy" [ ! -e "$box/outside-write" ]
+  check "and a shell edit of a file changes only the copy" [ "$(cat "$box/work/base")" = base ]
   rm -rf "$box"
 fi
 
