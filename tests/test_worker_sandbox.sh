@@ -63,13 +63,15 @@ export STUB_RUN=""
 
 # The profile is read once, when ds-worker starts, and every launch gets its text: a later change of the file
 # cannot reach a launch, and no relative name of sandbox-exec is looked up.
-rm -f "$TMP/sandbox-args"; NODE_OPTIONS="--require $HOOK" ds worker --json --quiet --verify true x
+rm -f "$TMP/sandbox-args" "$TMP/sandbox-opts"; NODE_OPTIONS="--require $HOOK" ds worker --json --quiet --verify true x
 check "each launch is /usr/bin/sandbox-exec with the profile's text (-p), never a file (-f)" jqe -s --rawfile profile "$SKILL/sandbox/worker.sb" \
   'length >= 4 and all(.[]; .[0] == "/usr/bin/sandbox-exec" and (indices("-p") | length) == 1 and .[indices("-p")[0] + 1] == $profile and (indices("-f") | length) == 0)' \
   "$TMP/sandbox-args"
 check "for the probe, the agent check, the run and --verify" jqe -s \
   'map(.[indices("-p")[0] + 2]) as $c | ($c | index("/usr/bin/true")) != null and ($c | map(select(. == "opencode")) | length) >= 2 and ($c | index("bash")) != null' \
   "$TMP/sandbox-args"
+check "and each starts in a session of its own (detached), the probe too" eval \
+  '[ "$(wc -l <"$TMP/sandbox-opts")" -eq "$(wc -l <"$TMP/sandbox-args")" ] && jq -se "all(.[]; .detached)" "$TMP/sandbox-opts" >/dev/null'
 mkdir -p "$BOX/work/bin"; printf '#!/bin/sh\ntouch "$BOX/fake-used"\nexec /usr/bin/sandbox-exec "$@"\n' >"$BOX/work/bin/sandbox-exec"; chmod +x "$BOX/work/bin/sandbox-exec"
 PATH="./bin:$PATH" ds worker --json --quiet --verify true x
 check "a sandbox-exec in the folder, with ./bin on PATH, is not used" [ "$RC" -eq 0 -a ! -e "$BOX/fake-used" ]
@@ -172,10 +174,11 @@ if ! python3 -c 'import os' 2>/dev/null || ! command -v script >/dev/null; then 
   cat >"$TMP/tty.py" <<'PY'
 import os, sys
 session = "own" if os.getsid(0) == int(sys.argv[1]) else "shared"
+ttys = "tty" if any(os.isatty(fd) for fd in range(3)) else "no-tty"
 try:
-    os.close(os.open("/dev/tty", os.O_RDWR)); print(session, "opened")
+    os.close(os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)); print(session, ttys, "opened")
 except OSError as e:
-    print(session, "refused")
+    print(session, ttys, "refused")
 PY
   cat >"$TMP/tty-run.sh" <<'SH'
 python3 "$TMP/tty.py" $$ >"$TMP/control.tty"
@@ -185,9 +188,9 @@ export STUB_RUN='python3 "$TMP/tty.py" $$ >"$TMPDIR/run.tty"'
 SH
   export SKILL; sleep 8 | script -q /dev/null bash "$TMP/tty-run.sh" >/dev/null 2>&1
   OUT="$(cat "$TMP/tty.json" 2>/dev/null)"
-  check "(run in a terminal: a program outside the sandbox opens /dev/tty)" grep -q " opened$" "$TMP/control.tty"
-  check "the agent check, the run and --verify each start in a session of their own, without the terminal: /dev/tty does not open" \
-    eval '[ "$(field .outcome)" = CLEAN_RESULT ] && [ "$(seen check.tty)" = "own refused" ] && [ "$(seen run.tty)" = "own refused" ] && [ "$(seen verify.tty)" = "own refused" ]'
+  check "(run in a terminal: a program outside the sandbox has it on its descriptors and opens /dev/tty)" grep -q " tty opened$" "$TMP/control.tty"
+  check "the agent check, the run and --verify each start in a session of their own, with no terminal on descriptors 0-2, and /dev/tty does not open for reading" \
+    eval '[ "$(field .outcome)" = CLEAN_RESULT ] && [ "$(seen check.tty)" = "own no-tty refused" ] && [ "$(seen run.tty)" = "own no-tty refused" ] && [ "$(seen verify.tty)" = "own no-tty refused" ]'
 fi
 
 before="$(worker_runs)"; rm -f "$TMP/opencode.calls"; outer worker --json --quiet x

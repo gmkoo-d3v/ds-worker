@@ -281,7 +281,7 @@ darwin notifications (`com.apple.system.notification_center`) and
 - `(allow file-map-executable)` — programs load libraries and native modules from wherever they can read them.
 - `(allow sysctl-read)` — runtimes read the system's facts (processor count, memory, OS version) at start; a broad allowance kept for compatibility, every key is readable, as outside a sandbox.
 - `(allow signal (target same-sandbox))` — a program may stop what it started, never a program outside the sandbox (the supervising agent, ds-worker, the user's apps).
-- `(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))` — Python's `multiprocessing` (Pool, Lock, Queue) names its semaphores `/mp-...`; other names are refused.
+- `(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))` — Python's `multiprocessing` (Pool, Lock, Queue) names its semaphores `/mp-...`; other names are refused, and an `/mp-...` name made outside could be opened or removed only by guessing it (random, not listable).
 - `(allow file-write* (subpath (param "WORK")))` — the copy, which the worker is there to change.
 - `(allow file-write* (subpath (param "TMP")))` — the run's own `$TMPDIR`.
 - `(allow file-write* (subpath (param "OPENCODE")))` — OpenCode's data and state for this run (`XDG_DATA_HOME`, `XDG_STATE_HOME`).
@@ -329,14 +329,16 @@ A check that fails only inside the sandbox runs after `apply`, outside it.
 
 ### Certificate errors in `--verify`
 
-OpenCode (Bun) and Node verify HTTPS certificates themselves, so a hosted model works
-as outside. Programs whose TLS falls back to macOS's trust services (Apple's
+OpenCode (Bun) and Node verify HTTPS certificates themselves, so TLS to a hosted model
+works as outside (a stored login for one is a separate, untested matter, see
+`opencode-cli.md`). Programs whose TLS falls back to macOS's trust services (Apple's
 `/usr/bin/curl`, git, Xcode's `/usr/bin/python3`) cannot reach those services inside:
 some valid certificates then fail with `SSL certificate problem: unable to get local
 issuer certificate` (curl exit 60). Bad certificates are still refused. curl and git
 pass when given a current certificate bundle (`curl --cacert`, `GIT_SSL_CAINFO`;
-measured with Homebrew's `ca-certificates`); Xcode's python3 did not take
-`SSL_CERT_FILE`. Otherwise run that check after `apply`.
+measured with Homebrew's `ca-certificates`). Set the variable inside the `--verify`
+command: ds-worker removes every inherited `GIT_*` variable. Xcode's python3 did not
+take `SSL_CERT_FILE`. Otherwise run that check after `apply`.
 
 ## Known limits
 

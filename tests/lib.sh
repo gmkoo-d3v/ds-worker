@@ -56,6 +56,7 @@ const fs = require("fs");
 const watch = (original) => function (file, args, ...rest) {
   if (file === "/usr/bin/sandbox-exec") {
     fs.appendFileSync(`${process.env.TMP}/sandbox-args`, `${JSON.stringify([file, ...args])}\n`);
+    fs.appendFileSync(`${process.env.TMP}/sandbox-opts`, `${JSON.stringify({ detached: Boolean(rest[0] && rest[0].detached) })}\n`);
     if (process.env.FAKE_LAUNCHER) file = process.env.FAKE_LAUNCHER;
   }
   return original.call(this, file, args, ...rest);

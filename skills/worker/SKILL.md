@@ -202,7 +202,8 @@ the full instruction. `--json` gives the session id and tokens.
 - Certificate errors in a sandboxed `--verify` log (macOS; `unable to get local
   issuer certificate`, curl exit 60) — Apple's `curl`, git and Xcode's `python3` cannot
   reach macOS's certificate services in the sandbox. Give curl or git a current bundle
-  (`curl --cacert`, `GIT_SSL_CAINFO`), or run the check yourself after `apply`.
+  inside the `--verify` command (`curl --cacert`, `GIT_SSL_CAINFO=...`; inherited
+  `GIT_*` variables are removed), or run the check yourself after `apply`.
 
 Why the worker works this way, and its known limits:
 [references/worker-copy.md](references/worker-copy.md) (the copy, capture and

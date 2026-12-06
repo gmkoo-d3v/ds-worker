@@ -151,8 +151,10 @@ its `--verify` was refused:
 ds-worker starts each sandboxed step (the agent check, `opencode run`, `--verify`, and
 the probe before them) in a session of its own (`detached`), so no step has a
 controlling terminal: `/dev/tty` does not open, and no step can type into or print to
-the terminal ds-worker runs in. Its standard input is closed, and its output goes to
-the run's log files.
+the terminal ds-worker runs in. No step gets a terminal on its standard descriptors:
+standard input is closed, the agent check writes to temporary files that ds-worker
+reads and removes, the probe to pipes, and `opencode run` and `--verify` to the run's
+log files.
 
 Reads stay open, except terminal devices (`/dev/tty*`, `/dev/pty*`, `/dev/ptmx`):
 reading another terminal takes the keys the user types there. The sandboxed process
@@ -225,7 +227,9 @@ self-signed ones refused). Programs whose TLS falls back to macOS's own trust se
 (Apple's `/usr/bin/curl`, git from Apple and from Homebrew, Xcode's `/usr/bin/python3`)
 cannot reach those services: they still refuse a bad certificate, but also some valid
 ones (`SSL certificate problem: unable to get local issuer certificate`, curl exit 60;
-measured: example.com failed, github.com passed). `tests/test_sandbox.sh` shows both.
+measured: example.com failed, github.com passed). `tests/test_sandbox.sh` checks the
+curl failure on example.com (a dated observation: it is skipped if that site's chain
+changes) and Node verifying the same site.
 
 Services: of the Mach and XPC services, only the one that answers user and group names
 (`com.apple.system.opendirectoryd.libinfo`) may be looked up by name. The refused ones
@@ -256,14 +260,20 @@ Known limits of the sandbox:
   starts on the LAN address answers a connection to that address (measured from this
   computer; not tried from another one), unless the firewall stops it.
 - Pressing Ctrl-C in the terminal reaches ds-worker, not the agent check, which now
-  runs in its own session: ds-worker stops when the check ends (seconds; at most its
-  30-second limit).
+  runs in its own session: ds-worker stops when the check ends. A check usually takes
+  seconds, but it tries up to four times with a 30-second limit each, so a hanging
+  check can hold the stop for about two minutes, as a SIGTERM sent to ds-worker could
+  before. A program the check started is not stopped with it when its time runs out
+  (the run and `--verify` stop their whole process group); it stays in the sandbox.
 - What the denial costs (measured; run such a check after `apply`): certificate errors
   from macOS's own TLS (above). `ps`, `top` and `sudo` are set-user-ID, which macOS
   refuses in any sandbox; `pgrep` and `pkill` cannot list processes. No
   pseudo-terminal: OpenCode runs its shell commands without one. Python's
   `multiprocessing.shared_memory`, and semaphores not named `/mp-...` (joblib's loky),
-  are refused: shared memory and a semaphore name can belong to a program outside.
+  are refused: shared memory and a semaphore name can belong to a program outside. A
+  semaphore named `/mp-...` can be opened and removed inside even when a Python program
+  outside made it: Python picks those names at random and macOS cannot list them, so
+  the worker would have to guess one.
   FSEvents is refused: OpenCode logs `failed to subscribe` for its config folders and
   watches the work folder another way. The toolchains measured, and what they need, are
   listed in `worker-copy.md`.

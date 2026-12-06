@@ -33,12 +33,12 @@ import { spawnSync } from "node:child_process";
 const [run, ...command] = process.argv.slice(2);
 const s = await import(`${process.env.SKILL}/lib/sandbox.mjs`);
 const paths = s.sandboxPaths(run, "http://127.0.0.1:8888/v1");
-const full = s.sandboxCommand(command, paths, s.loadProfile());
+const full = s.sandboxCommand(command, paths, process.env.BASE_PROFILE ?? s.loadProfile());
 const done = spawnSync(full[0], full.slice(1), { cwd: paths.work, stdio: "inherit", env: { ...process.env, ...s.sandboxEnv(paths) } });
 process.exitCode = done.status ?? 1;
 NODE
 inside() { node "$TMP/in.mjs" "$RUN" "$@"; }
-base() { (cd "$RUN/work" && sandbox-exec -p '(version 1)(allow default)' "$@"); }
+base() { BASE_PROFILE='(version 1)(allow default)' node "$TMP/in.mjs" "$RUN" "$@"; }
 inside /usr/bin/true || { check "a command runs inside the worker sandbox" false; finish; }
 base /usr/bin/true || { check "a command runs inside an allow-default sandbox" false; finish; }
 
@@ -83,9 +83,11 @@ PY
     "com.apple.TrustEvaluationAgent|certificate trust for Apple's LibreSSL"
   )
   names=(com.apple.system.opendirectoryd.libinfo); for s in "${services[@]}"; do names+=("${s%%|*}"); done
-  base python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.base" 2>/dev/null
-  inside python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.inside" 2>/dev/null
+  base python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.base" 2>/dev/null; rc_base=$?
+  inside python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.inside" 2>/dev/null; rc_inside=$?
   state() { awk -v n="$2" '$1 == n { print $2 }' "$OUT/lookup.$1"; }
+  check "the lookup probe ran to the end in both sandboxes" eval \
+    '[ "$rc_base" -eq 0 ] && [ "$rc_inside" -eq 0 ] && [ "$(wc -l <"$OUT/lookup.base")" -eq "${#names[@]}" ] && [ "$(wc -l <"$OUT/lookup.inside")" -eq "${#names[@]}" ] && [ "$(state base com.apple.system.opendirectoryd.libinfo)" = reached ]'
   check "the one Mach service the profile allows answers inside: user and group names (opendirectoryd.libinfo)" \
     [ "$(state inside com.apple.system.opendirectoryd.libinfo)" = reached ]
   for s in "${services[@]}"; do
@@ -96,10 +98,11 @@ PY
 
   cat >"$TMP/term.py" <<'PY'
 import fcntl, os, termios
-try:
-    os.close(os.open("/dev/tty", os.O_RDWR)); print("open-ok")
-except OSError as e:
-    print("open-refused", e.errno)
+for flag, name in ((os.O_RDONLY, "read"), (os.O_WRONLY, "write")):
+    try:
+        os.close(os.open("/dev/tty", flag)); print(name + "-ok")
+    except OSError as e:
+        print(name + "-refused", e.errno)
 try:
     for c in b"ds-injected\n":
         fcntl.ioctl(0, termios.TIOCSTI, bytes([c]))
@@ -112,12 +115,13 @@ name="$1"; shift
 "$@" >"$OUT/$name.probe" 2>/dev/null
 line=""; read -r -t 2 line; printf '%s\n' "$line" >"$OUT/$name.read"
 SH
-  sleep 4 | script -q /dev/null bash "$TMP/term.sh" base sandbox-exec -p '(version 1)(allow default)' python3 "$TMP/term.py" >/dev/null 2>&1
+  sleep 4 | script -q /dev/null bash "$TMP/term.sh" base env BASE_PROFILE='(version 1)(allow default)' node "$TMP/in.mjs" "$RUN" python3 "$TMP/term.py" >/dev/null 2>&1
   sleep 4 | script -q /dev/null bash "$TMP/term.sh" inside node "$TMP/in.mjs" "$RUN" python3 "$TMP/term.py" >/dev/null 2>&1
-  if [ "$(cat "$OUT/base.read" 2>/dev/null)" != ds-injected ] || ! grep -qx open-ok "$OUT/base.probe"; then
+  if [ "$(cat "$OUT/base.read" 2>/dev/null)" != ds-injected ] || ! grep -qx read-ok "$OUT/base.probe" || ! grep -qx write-ok "$OUT/base.probe"; then
     echo "SKIP the terminal cannot be opened or typed into in an allow-default sandbox here"
   else
-    check "refused: opening the controlling terminal (/dev/tty), which an allow-default sandbox opens" grep -qx "open-refused 1" "$OUT/inside.probe"
+    check "refused: opening the controlling terminal (/dev/tty) for reading, which an allow-default sandbox opens" grep -qx "read-refused 1" "$OUT/inside.probe"
+    check "refused: opening it for writing" grep -qx "write-refused 1" "$OUT/inside.probe"
     check "refused: typing into the terminal through an inherited descriptor (TIOCSTI), which the shell would then run" \
       eval 'grep -qx "ioctl-refused 1" "$OUT/inside.probe" && [ -z "$(cat "$OUT/inside.read")" ]'
   fi
@@ -142,29 +146,67 @@ lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 tokens = {}
 for key in sys.argv[2:]:
     token, seen = ctypes.c_int(), ctypes.c_int()
-    if lib.notify_register_check(key.encode(), ctypes.byref(token)) != 0:
-        sys.exit(1)
-    lib.notify_check(token, ctypes.byref(seen))
+    if lib.notify_register_check(key.encode(), ctypes.byref(token)) != 0 or lib.notify_check(token, ctypes.byref(seen)) != 0:
+        sys.exit(2)
     tokens[key] = token
 print("ready", flush=True)
 end = time.time() + float(sys.argv[1])
 while time.time() < end:
     for key, token in tokens.items():
         seen = ctypes.c_int()
-        lib.notify_check(token, ctypes.byref(seen))
+        if lib.notify_check(token, ctypes.byref(seen)) != 0:
+            sys.exit(2)
         if seen.value:
             print(key, flush=True)
     time.sleep(0.05)
 PY
   K="ds.sandbox.$TAG"
-  python3 "$TMP/waiter.py" 8 "$K.base" "$K.inside" "$K.control" >"$OUT/notify" 2>&1 & pids+=("$!")
+  python3 "$TMP/waiter.py" 5 "$K.base" "$K.inside" "$K.control" >"$OUT/notify" 2>&1 & waiter=$!; pids+=("$waiter")
   for _ in $(seq 1 50); do grep -qx ready "$OUT/notify" && break; sleep 0.1; done
-  base notifyutil -p "$K.base" >/dev/null 2>&1
-  inside notifyutil -p "$K.inside" >/dev/null 2>&1
-  notifyutil -p "$K.control"
-  for _ in $(seq 1 40); do grep -qx "$K.control" "$OUT/notify" && break; sleep 0.1; done
-  if ! grep -qx "$K.control" "$OUT/notify" || ! grep -qx "$K.base" "$OUT/notify"; then echo "SKIP darwin notifications from an allow-default sandbox are not delivered here"; else
-    check "refused: posting a darwin notification (notifyutil -p) to a program outside" eval '! grep -qx "$K.inside" "$OUT/notify"'
+  if ! grep -qx ready "$OUT/notify"; then check "the notification observer starts" false; else
+    base notifyutil -p "$K.base" >/dev/null 2>&1
+    inside notifyutil -p "$K.inside" >/dev/null 2>&1
+    notifyutil -p "$K.control"
+    wait "$waiter"; rc=$?
+    if [ "$rc" -ne 0 ]; then check "the notification observer runs its whole window (exit $rc)" false
+    elif ! grep -qx "$K.control" "$OUT/notify" || ! grep -qx "$K.base" "$OUT/notify"; then echo "SKIP darwin notifications from an allow-default sandbox are not delivered here"
+    else check "refused: posting a darwin notification (notifyutil -p) to a program outside, over a 5-second window" eval '! grep -qx "$K.inside" "$OUT/notify"'
+    fi
+  fi
+
+  cat >"$TMP/sem.py" <<'PY'
+import _multiprocessing as mp, sys
+op, name = sys.argv[1], sys.argv[2]
+try:
+    if op == "create":
+        mp.SemLock(1, 1, 1, name, False)
+    elif op == "open":
+        mp.SemLock._rebuild(0, 1, 1, name)
+    else:
+        mp.sem_unlink(name)
+    print("ok")
+except OSError as e:
+    print("refused", e.errno)
+PY
+  cat >"$TMP/mp.py" <<'PY'
+import multiprocessing as m
+if __name__ == "__main__":
+    lock = m.Lock(); assert lock.acquire(False); lock.release()
+    with m.Pool(1) as pool:
+        print(pool.apply(abs, (-7,)))
+PY
+  check "Python's multiprocessing (Lock, Pool) works inside: its semaphores are named /mp-..." [ "$(inside python3 "$TMP/mp.py" 2>/dev/null)" = 7 ]
+  S="/ds$$"
+  if [ "$(base python3 "$TMP/sem.py" create "${S}b" 2>/dev/null)" != ok ]; then echo "SKIP an allow-default sandbox cannot create a named semaphore here"; else
+    python3 "$TMP/sem.py" create "${S}o" >/dev/null
+    check "refused: creating a semaphore not named /mp-..." [ "$(inside python3 "$TMP/sem.py" create "${S}i" 2>/dev/null)" = "refused 1" ]
+    check "refused: opening one that a program outside made" [ "$(inside python3 "$TMP/sem.py" open "${S}o" 2>/dev/null)" = "refused 1" ]
+    check "refused: removing it" eval '[ "$(inside python3 "$TMP/sem.py" unlink "${S}o" 2>/dev/null)" = "refused 1" ] && [ "$(python3 "$TMP/sem.py" open "${S}o")" = ok ]'
+    python3 "$TMP/sem.py" unlink "${S}o" >/dev/null; python3 "$TMP/sem.py" unlink "${S}b" >/dev/null
+    python3 "$TMP/sem.py" create "/mp-ds$$" >/dev/null
+    check "allowed, the documented exception: opening and removing an /mp-... semaphore, also one made outside" eval \
+      '[ "$(inside python3 "$TMP/sem.py" open "/mp-ds$$" 2>/dev/null)" = ok ] && [ "$(inside python3 "$TMP/sem.py" unlink "/mp-ds$$" 2>/dev/null)" = ok ]'
+    python3 "$TMP/sem.py" unlink "/mp-ds$$" >/dev/null
   fi
 fi
 
@@ -182,36 +224,43 @@ cat >"$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>$TAG</string></array></dict></array></dict></plist>
 PLIST
 printf '#!/bin/sh\ntouch "%s"\n' "$OUT/app-ran" >"$APP/Contents/MacOS/x"; chmod +x "$APP/Contents/MacOS/x"
-registered() { "$LSREGISTER" -dump 2>/dev/null | grep -F "ds.sandbox.$TAG" >/dev/null; }
+registered() {
+  "$LSREGISTER" -dump >"$OUT/lsdump" 2>/dev/null && [ -s "$OUT/lsdump" ] || { echo "lsregister -dump failed" >&2; return 2; }
+  grep -Eq "[[:space:]]ds\.sandbox\.$TAG([[:space:](]|\$)" "$OUT/lsdump"
+}
 base "$LSREGISTER" -f "$APP" >/dev/null 2>&1
 if ! registered; then echo "SKIP lsregister -f does not register from an allow-default sandbox here"; else
   "$LSREGISTER" -u "$APP" >/dev/null 2>&1
   if registered; then check "the probe app is unregistered again" false; else
     inside "$LSREGISTER" -f "$APP" >/dev/null 2>&1; rc=$?
-    check "refused: registering an app the worker built in LaunchServices (lsregister -f), with its URL scheme" eval '[ "$rc" -ne 0 ] && ! registered'
+    registered; reg=$?
+    check "refused: registering an app the worker built in LaunchServices (lsregister -f), with its URL scheme" eval '[ "$rc" -ne 0 ] && [ "$reg" -eq 1 ]'
   fi
 fi
 "$LSREGISTER" -u "$APP" >/dev/null 2>&1
-check "the probe app is not registered after the test, and never ran" eval '! registered && [ ! -e "$OUT/app-ran" ]'
+registered; rc=$?
+check "the probe app is not registered after the test (the dump succeeded), and never ran" eval '[ "$rc" -eq 1 ] && [ ! -e "$OUT/app-ran" ]'
 
 cat >"$TMP/pb.js" <<'JS'
 ObjC.import('AppKit');
 function run(argv) {
   var pb = $.NSPasteboard.pasteboardWithName(argv[0]);
+  if (pb.isNil()) return 'no-pasteboard';
   if (argv[1] === 'write') { pb.clearContents; return pb.setStringForType(argv[2], $.NSPasteboardTypeString) ? 'written' : 'refused'; }
-  if (argv[1] === 'read') { var s = pb.stringForType($.NSPasteboardTypeString); return ObjC.unwrap(s) || ''; }
+  if (argv[1] === 'read') { var s = pb.stringForType($.NSPasteboardTypeString); return 'value:' + (ObjC.unwrap(s) || ''); }
   pb.releaseGlobally; return 'released';
 }
 JS
 pb() { osascript -l JavaScript "$TMP/pb.js" "$PB" "$@" 2>/dev/null; }
 base osascript -l JavaScript "$TMP/pb.js" "$PB" write "$TAG-base" >/dev/null 2>&1
-if [ "$(pb read)" != "$TAG-base" ]; then echo "SKIP a pasteboard cannot be written from an allow-default sandbox here"; else
-  inside osascript -l JavaScript "$TMP/pb.js" "$PB" write "$TAG-inside" >/dev/null 2>&1
-  check "refused: writing a pasteboard (pbcopy writes the clipboard the same way; the user may paste it into a terminal)" [ "$(pb read)" = "$TAG-base" ]
+if [ "$(pb read)" != "value:$TAG-base" ]; then echo "SKIP a pasteboard cannot be written from an allow-default sandbox here"; else
+  got="$(inside osascript -l JavaScript "$TMP/pb.js" "$PB" write "$TAG-inside" 2>/dev/null)"
+  check "refused: writing a pasteboard (pbcopy writes the clipboard the same way; the user may paste it into a terminal)" \
+    eval '{ [ "$got" = no-pasteboard ] || [ "$got" = refused ]; } && [ "$(pb read)" = "value:$TAG-base" ]'
   pb write "$TAG-outside" >/dev/null
-  if [ "$(base osascript -l JavaScript "$TMP/pb.js" "$PB" read 2>/dev/null)" != "$TAG-outside" ]; then echo "SKIP a pasteboard cannot be read from an allow-default sandbox here"; else
+  if [ "$(base osascript -l JavaScript "$TMP/pb.js" "$PB" read 2>/dev/null)" != "value:$TAG-outside" ]; then echo "SKIP a pasteboard cannot be read from an allow-default sandbox here"; else
     check "refused: reading a pasteboard (pbpaste reads the clipboard the same way)" \
-      [ "$(inside osascript -l JavaScript "$TMP/pb.js" "$PB" read 2>/dev/null)" != "$TAG-outside" ]
+      [ "$(inside osascript -l JavaScript "$TMP/pb.js" "$PB" read 2>/dev/null)" = no-pasteboard ]
   fi
 fi
 
