@@ -66,8 +66,10 @@ model, one run.
 Worker output is a claim, not a fact. Open every `file:line` from `explorer` before
 quoting it. A `worker`'s `VERIFICATION` without command output is unverified; run
 the command yourself. A `reviewer`'s diagnosis is a hypothesis — run its test.
-Check the extent of a `worker`'s edit with `changed_files`, `flagged`, `excluded`
-and the patch, before `ds-worker apply`.
+Check the extent of a `worker`'s edit with `changed_files`, `flagged`, `ignored`,
+`excluded` and the patch, before `ds-worker apply`. Never run OpenCode, `ds-worker` or
+the project's commands in a run's `work_dir`: it holds what the worker wrote. Read the
+patch instead.
 Procedure: [references/verification.md](references/verification.md).
 
 ## The worker flow: run, review, apply
@@ -91,19 +93,28 @@ reason; run it yourself after `apply`.
    to the patch.
 
 2. Review before anything reaches the user's folder:
-   - `changed_files`: every file the run changed in the copy, ignored files included.
-     Anything outside the scope you set means the run is not usable as it is.
+   - `changed_files`: every file the patch carries, which is what `apply` writes.
+     Files that `--verify` wrote are included and get applied too. Anything outside
+     the scope you set means the run is not usable as it is.
+   - `ignored`: changed files that the user's ignore rules match (`.gitignore` as
+     the run found it, and `.git/info/exclude`), such as `node_modules/` or
+     `__pycache__/`. They are not in the patch and are never applied. A source
+     outside git has no ignore rules.
    - `flagged`: changed files that make a tool run code later (`package.json`,
      `.git*` such as `.github/` and `.gitattributes`, `.opencode/`, `opencode.json`,
      `.envrc`, `.vscode/`, `.idea/`, `.claude/`, `.mcp.json`, `.husky/`,
-     `.pre-commit-config.yaml`, `.npmrc`, at any depth). Read each one in the patch.
+     `.pre-commit-config.yaml`, `.npmrc`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+     `.cursor/`, `.yarnrc.yml`, `.pnpmfile.cjs`, `mise.toml`, `.mise.toml`,
+     `.devcontainer/`, at any depth), and every file whose new content git shows as
+     binary (a NUL byte): its hunk is a `GIT binary patch` you cannot read. Read each
+     one in the patch; decode a binary hunk before you approve it.
    - `excluded`: what was not copied or not captured, with the reason (`.git`,
      nested repositories, special files). A change there is lost.
    - the patch, at the path in `patch`:
 
      ```bash
      cat <patch>
-     jq '.changed_files, .flagged, .excluded' "$(dirname <patch>)/result.json"
+     jq '.changed_files, .flagged, .ignored, .excluded' "$(dirname <patch>)/result.json"
      ```
 
 3. Apply it, from any folder:
@@ -115,9 +126,12 @@ reason; run it yourself after `apply`.
 
    Use `--allow-flagged` only after you have read every flagged file in the patch.
 
-   Exit 0: applied; `base/` and `work/` are removed, the patch and logs stay. Then run
-   the verification command yourself in the user's folder. Exit 2: nothing was
-   written; the message names the reason and the paths:
+   Exit 0: applied; `base/` and `work/` are removed, the patch and logs stay. A
+   `warning:` lists what could not be removed (a file the worker locked); the change
+   is applied all the same. Then run the verification command yourself in the user's
+   folder. Exit 2: nothing was written; the message names the reason and the paths:
+   - `the run ended <OUTCOME>; it is not applied`: only a `CLEAN_RESULT` run is
+     applied. There is no override; re-run the worker.
    - `changed since the run`: the user's file differs from the one the worker started
      from. Re-run the worker on the current files; never copy over it.
    - `flagged paths, applied only with --allow-flagged`: read them, then decide.
@@ -125,6 +139,10 @@ reason; run it yourself after `apply`.
      swap places. Make that change yourself.
    - `not complete`, `applied already`, `does not match the sha256`: the run's capture
      failed, it was applied, or its files changed. Do not force it; re-run.
+   - `another apply is running for`: wait for it, then try again. The message names
+     the lock; a lock whose process is gone is taken over by itself.
+   - `now inside a repository of its own`: a folder on the way became a git
+     repository after the run. Tell the user.
    - `unsafe paths`, `paths in .git`, `a folder on the way is now a link`,
      `no longer a folder at that path`: something is wrong with the run or the target.
      Stop and tell the user.
@@ -133,8 +151,8 @@ reason; run it yourself after `apply`.
    user that list.
 
 `apply` writes into the folder the run copied: the repository's top folder, not only
-`--dir`. It stages nothing in git. A run whose outcome is not `CLEAN_RESULT` (5, 124,
-130) can still be applied, but only on purpose, after you read its patch.
+`--dir`. It stages nothing in git. A run whose outcome is not `CLEAN_RESULT` (1, 3, 4,
+5, 124, 130) is never applied.
 
 ## Parallelism and sessions
 
@@ -153,25 +171,31 @@ the full instruction. `--json` gives the session id and tokens.
   Do not retry blindly.
 - 2 — not started (bad arguments, no model, missing tool, agent not installed or
   with more permissions than its role allows, `--dir` missing, `--dir` with `..`
-  through a link). For `worker` also: `--session` or `--continue`; `--dir` is `/`,
-  the home folder or above it, or its repository is the home folder; `--dir` is
-  inside `DS_STATE_DIR`. Fix the cause.
+  through a link, `--dir` inside `DS_STATE_DIR` (for `direct`: the current folder),
+  `--dir` inside a `.git` folder). For `worker` also: `--session` or `--continue`;
+  `--dir` is `/`, the home folder or above it, or its repository is the home folder;
+  git fails in `--dir` for another reason than "not a git repository". Fix the cause.
 - 3 — OpenCode ran the unrestricted default agent: discard the run, never apply it,
   and re-run `install.sh`. Or (worker, macOS) the sandbox could not be applied: when
   that happens before the run, nothing ran; when it hits `--verify`, the worker
   already ran, in the copy, and the user's folder is untouched. Run `ds-worker`
-  outside your own sandbox, or set `DS_WORKER_SANDBOX=off` for the call.
+  outside your own sandbox. `DS_WORKER_SANDBOX=off` removes every boundary: the
+  worker could then write the user's folder, `private.git` and `result.json`. Never
+  set it on your own; ask the user first.
 - 4 — no required final report, or OpenCode reported an error. For a read-only role,
   continue the same `--session` and ask for it; otherwise treat the run as incomplete.
 - 5 — `--verify` failed: the work is not done. Read the verify log.
 - 124 — a time limit ended it; the work is uncertain. Inspect `raw_log`, `stderr_log`,
   `changed_files` and the patch; never automatically re-run a writing task.
-- 130 — cancelled; check `session_stop`. The user's folder is untouched; a run
-  cancelled before it started leaves no run folder.
+- 130 — cancelled, also when the signal came during the agent check or the capture.
+  The user's folder is untouched; a run cancelled before it started leaves no run
+  folder. `session_stop` is always null: every run has its own private server.
 - `Operation not permitted` in a sandboxed `--verify` log (macOS) — the command wrote
   outside the copy and the run's `tmp`: a cache in the home folder, or the Darwin user
-  temp folder (some Xcode and clang tools, a bare `mktemp` in `bash -lc`). Set
-  `DS_WORKER_SANDBOX=off` for that call, or run the check yourself after `apply`.
+  temp folder (some Xcode and clang tools, a bare `mktemp` in `bash -lc`). Move the
+  cache into the project (an environment variable or a flag of the tool), or run the
+  check yourself after `apply`. Do not turn the sandbox off for it without asking the
+  user (see 3).
 
 Why the worker works this way, and its known limits:
 [references/worker-copy.md](references/worker-copy.md) (the copy, capture and

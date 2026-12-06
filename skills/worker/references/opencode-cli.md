@@ -30,7 +30,12 @@ opencode run --agent <name> --format json --standalone --auto \
 - `--` before the prompt — ends option parsing, so the prompt is not read as the
   value of `--file`.
 
-`run` has no `--dir`: the agent works in the process's working directory.
+`run` has no `--dir`: the agent works in the process's working directory. OpenCode
+loads plugins and config from that folder, so ds-worker never starts it in a folder
+inside `DS_STATE_DIR` (every role refuses such a `--dir`): a worker's `work/` is there,
+and a plugin planted in it ran as the user when a read-only role was pointed at it
+(found in review). A call that needs no project folder (`service status`) runs in a
+fresh empty temporary folder, not in ds-worker's own working directory.
 ds-worker starts `opencode run` with that directory, and `PWD`, set to `--dir` for the
 read-only roles, and to `work/<prefix>` in the run's copy for `worker`
 (`src/process-watchdog.mts`).
@@ -65,7 +70,12 @@ starts cold, so on a busy computer one answer often lacked our agents.
 a private server up to 4 times, until one lists the agent. It never asks the
 background service: the service runs with its own environment and folder state, so
 its answer can describe another agent than the one the run gets. The same check runs
-for `ds-doctor`, without a sandbox.
+for `ds-doctor`, without a sandbox; `ds-doctor` skips it in a folder inside
+`DS_STATE_DIR`.
+
+When the sandboxed check's launcher fails with exit 71 and a `sandbox-exec:` or
+`sandbox_apply:` line, ds-worker stops with exit 3, "the worker sandbox could not be
+applied", not exit 2 "is not listed": the sandbox, not the agent, is what failed.
 
 The agent is usable only when, after the last deny-everything rule
 (`action:"*"`, `resource:"*"`, `effect:"deny"`), the allowed actions are within the
@@ -79,23 +89,27 @@ agent. ds-worker refuses such an agent, because the persona and its permissions
 would not apply.
 
 After the run, ds-worker looks for `Falling back to default agent` in stderr and
-exits 3. That line means the unrestricted default agent ran.
+exits 3. That line means the unrestricted default agent ran. It is checked before a
+sandbox refusal: `UNRESTRICTED_AGENT` wins over `SANDBOX_NOT_APPLIED` (D12), because
+the supervisor must discard such a run.
 
 ## Stopping a run ds-worker gave up on
 
-A run that ds-worker killed can live on in OpenCode's background service.
-`stopSession` (`src/opencode-cli.mts`) asks the service to interrupt it; the result
-is `session_stop`:
+Cancelling `ds-worker`, or a time limit, stops `opencode run` and every process it
+started (`src/process-watchdog.mts`): its server and each shell run in process groups
+of their own, so killing one group is not enough.
 
-- `opencode service status` — its first line starts with `http` when a service is
-  running.
-- `opencode api session.interrupt --param sessionID=<id>` — interrupts the session.
-- `opencode api session.active` — lists active sessions; if it contains the id, the
-  run is still going.
+ds-worker no longer asks OpenCode's shared background service to interrupt the
+session, and `session_stop` is always null. Every run uses `--standalone`, so its
+session lives in its private server, which dies with the run. The session id comes
+from the event stream, which the model and the worker control, and sending it to the
+shared service, outside any sandbox, could interrupt someone else's session (found in
+review; Ruling 28).
 
-Cancelling `ds-worker`, or a time limit, first stops `opencode run` and every
-process it started (`src/process-watchdog.mts`): its server and each shell run in
-process groups of their own, so killing one group is not enough.
+Known limit: a process that double-forks into a new session (`setsid`) can escape the
+process-tree stop and keep running after the run. For a `worker` it can keep writing
+`work/` after capture; what is applied still equals the patch, because `apply` reads
+its bytes from `private.git`.
 
 ## Model names
 
@@ -113,7 +127,10 @@ prints, the last one that defines `providers.<p>.settings.baseURL` or
 environment. `--standalone` matters: the background service expands `{env:}` with its
 own environment (an empty string on v2.4.5). If `debug config` fails or prints no list
 of sources, ds-worker reads the global `opencode.jsonc` instead. With no baseURL at
-all, the port is 443. `direct` and `ds-doctor` use the same lookup.
+all, the port is 443. `direct` and `ds-doctor` use the same lookup, in the folder they
+run in, when `DS_MODEL_ENDPOINT` is not set: that loads the project's plugins too, so
+`direct` refuses to run from a folder inside `DS_STATE_DIR`, and setting
+`DS_MODEL_ENDPOINT` avoids OpenCode for `direct` entirely.
 
 ## The worker sandbox (macOS)
 
@@ -148,7 +165,9 @@ Why these places:
   Darwin user temp or cache folder directly get `Operation not permitted`: some Xcode
   and clang tools, programs that use `NSTemporaryDirectory`. So does a bare `mktemp`
   in a login shell (`bash -lc`, `zsh -lc`): `path_helper` puts `/usr/bin` ahead of the
-  shim. The way out is `DS_WORKER_SANDBOX=off` for that call.
+  shim. Move such a cache into the project, or run that check after `apply`.
+  `DS_WORKER_SANDBOX=off` is not a routine way out: it removes every boundary (see
+  below), and the supervising AI must ask the user before using it.
 - **OpenCode's data is empty and per run.** The user's `~/.local/share/opencode` holds
   plugins, repositories and a database that OpenCode uses later outside any sandbox; a
   shared ds-worker data folder would let one worker run plant something for the next.
@@ -188,8 +207,12 @@ Known limits of the sandbox:
   examined (other XPC and Mach services) stay reachable.
 - Reads are open: the worker can read whatever the user can, and send it to the
   model, which on port 443 can be most of the web.
-- With `DS_WORKER_SANDBOX=off` none of the above applies: no `TMPDIR`, `XDG_*` or
-  `PATH` change, and OpenCode uses the user's own data.
+- With `DS_WORKER_SANDBOX=off` none of the write, network or service limits apply:
+  the worker can write the user's folder, the run's `private.git`, `base/` and
+  `result.json`, and other runs. Only the run's own `TMPDIR`, `XDG_DATA_HOME` and
+  `XDG_STATE_HOME` remain (D2: OpenCode state is per run, with or without the
+  sandbox); the `PATH` shim is a sandbox matter and is left out. This is why the exit-3
+  message and the docs tell the supervising AI to ask the user before turning it off.
 - Linux has no ds-worker sandbox. The copy still keeps ds-worker from writing `--dir`,
   but the worker's commands can write wherever the account can. Isolate it with
   bubblewrap and a separate account.

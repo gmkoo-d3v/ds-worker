@@ -15,13 +15,28 @@ Each worker run gets `$DS_STATE_DIR/runs/<stamp>-worker/` (mode 700), for exampl
   `<prefix>` is `--dir` relative to the copied root.
 - `private.git/` — a bare repository that only ds-worker uses: the blobs and trees of
   the capture.
-- `tmp/` — the run's `TMPDIR` (sandbox on).
-- `opencode/` — the run's OpenCode data and state (sandbox on).
+- `tmp/` — the run's `TMPDIR`, with the sandbox on or off.
+- `opencode/` — the run's OpenCode data and state (`XDG_DATA_HOME`, `XDG_STATE_HOME`),
+  with the sandbox on or off: each run's sessions and plugins stay in its own folder.
 - `bin/` — the `mktemp` shim (sandbox on).
 - `worker.ndjson`, `worker.stderr`, `worker.verify` — the logs.
 - `change.patch` and `result.json`.
 
 The read-only roles have no run folder; their logs are `runs/<stamp>-<role>.*`.
+
+`work/` holds what the worker wrote, so it is untrusted. OpenCode loads plugins and
+config from the folder it runs in, and project commands (`npm test`, `make`) run what
+the folder says. So every role refuses a `--dir` inside `DS_STATE_DIR`, `direct`
+refuses to run from a folder inside it, and `ds-doctor` skips its OpenCode checks
+there (found in review: a plugin planted in `work/` ran as the user when an explorer
+was pointed at the printed `work_dir`). Read the patch instead of running anything in
+`work_dir`. Paths are compared after `realpath` with the file system's own spelling
+(`realpathSync.native`): on APFS the JavaScript `realpath` keeps the case it was
+given, so `state/` and `State/` would not match.
+
+Every role also refuses a `--dir` with a path component that folds to `.git`
+(`repo/.git/hooks`): that folder would become the copied root, and a `pre-commit`
+the worker made there would be applied unflagged and run on the next commit.
 
 ## The copy
 
@@ -46,14 +61,25 @@ Not copied, and listed in `excluded` with a reason:
 
 Refused before anything is copied (exit 2): `--dir` equal to `/`, to `$HOME` or to an
 ancestor of `$HOME`, or a `--dir` whose repository is the home folder (the copy would be
-the whole home folder); a `--dir` inside `DS_STATE_DIR`; `--session` and `--continue`.
+the whole home folder); a `--dir` inside `DS_STATE_DIR`; `--session` and `--continue`;
+a `--dir` where git fails for any reason other than "not a git repository" (a broken
+`.git/config`, for example), with git's message. Reason: treating every git failure as
+"no repository" silently copied only the subfolder.
+
+I/O errors fail closed. Only `ENOENT` and `ENOTDIR` mean "absent"; any other error
+while the copy looks for a nested `.git`, or while capture reads an entry, stops that
+step. Before, an `EIO` made a nested repository look absent (its metadata was copied),
+and made an edited file look deleted (the patch deleted it while the run reported
+`CLEAN_RESULT`). A link's target is copied as bytes, so a target that is not UTF-8
+stays the same.
 For every role, a `--dir` that names another folder than its real path (`..` after a
 link) is refused, so the folder that is checked is the folder that is used.
 
-`work/.git` is a throwaway repository: a `git clone --shared` of the user's repository,
-with `HEAD` read into its index and its push URL set to `/dev/null/ds-worker-copy`. The
-worker sees the history and `git diff`. ds-worker never reads it: it can hold anything
-the worker wrote.
+For a git source, `work/.git` is a throwaway repository: a `git clone --shared` of the
+user's repository, with `HEAD` read into its index and its push URL set to
+`/dev/null/ds-worker-copy`. The worker sees the history and `git diff`. ds-worker never
+reads it after the worker has run: it can hold anything the worker wrote. A source
+outside git has no `work/.git`.
 
 The worker role removes every inherited `GIT_*` variable before it starts, so the
 worker's and `--verify`'s git see none of them. Otherwise a caller's `GIT_DIR` or
@@ -62,7 +88,12 @@ worker's and `--verify`'s git see none of them. Otherwise a caller's `GIT_DIR` o
 `--verify` that fetches private git dependencies may fail.
 
 `SIGINT`, `SIGTERM` or `SIGHUP` before the run starts removes the run folder and exits
-130. A sandbox that cannot be applied, or a failed agent check, also removes it.
+130. A sandbox that cannot be applied, or a failed agent check, also removes it. A
+signal sets a cancel flag whenever it comes. Node runs the handler only when the event
+loop turns, so ds-worker lets it turn after the synchronous agent check and after the
+capture: a signal during either ends the run `INTERRUPTED`, exit 130 (before the run
+starts: no run folder; after: `result.json` is kept). Before, a signal during the capture
+gave `CLEAN_RESULT`, and one during a failing agent check gave exit 2.
 
 ## Capture
 
@@ -81,17 +112,37 @@ stopped, so nothing changes `work/` while it reads.
    `base_tree` and `work_tree` as well.
 
 `changed_files` is every path whose content, type or executable bit differs between
-`base/` and `work/`, ignored files included, `excluded` paths left out. Folders are not
+`base/` and `work/`, `excluded` and `ignored` paths left out. Files that `--verify`
+wrote are in it, and are applied.
+
+`ignored` lists the changed paths that the user's ignore rules match (owner decision,
+2026-12-06): `node_modules/`, `__pycache__/` and other build output that the worker or
+`--verify` wrote. They are left out of both trees and the patch, so `apply` never
+writes them. The rules come only from the pristine side: the `.gitignore` files in
+`base/`, and the repository's `info/exclude`, copied into `private.git/info/exclude`
+when the run starts. ds-worker runs `git check-ignore --no-index --stdin -z` with
+`--git-dir=private.git --work-tree=base` and `core.excludesFile=/dev/null`, so the
+result depends neither on `work/` (a worker that adds `*.py` to its `.gitignore` does
+not hide its `.py` change; that `.gitignore` change is flagged) nor on the user's global
+ignore file. A source outside git has no ignore rules: everything is in the patch. Folders are not
 listed: an empty folder the worker made is not captured. A path git refuses to store
 (a name it treats as its own metadata) is moved to `excluded`.
 
-ds-worker's own git runs only against `private.git`, with `--git-dir`,
-`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `--no-ext-diff`, `--no-textconv`,
-`--no-filters`, and an environment without any inherited `GIT_*`, with
-`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_COUNT=0` and
-`GIT_ATTR_NOSYSTEM=1`. Reason: a clean filter or fsmonitor from the user's config, a
-commondir or a gitlink ran inside ds-worker's git when it read the worker's folder
-(found in review). It never runs git in `work/`.
+Capture and apply run git only against `private.git`, with `--git-dir`,
+`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.attributesFile=/dev/null`,
+`--no-ext-diff`, `--no-textconv`, `--no-filters`, and an environment without any
+inherited `GIT_*`, with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_COUNT=0` and `GIT_ATTR_NOSYSTEM=1`. Reason: a clean filter or fsmonitor
+from the user's config, a commondir or a gitlink ran inside ds-worker's git when it read
+the worker's folder (found in review). `core.attributesFile` is pinned because the
+user's `$XDG_CONFIG_HOME/git/attributes` (`*.txt -diff`) changes how the same trees
+print, so a run captured before such a change failed apply's sha256 check.
+
+Before the worker runs, `prepareRun` also runs git elsewhere, with the same clean
+environment and hooks and fsmonitor off: `rev-parse` (the top folder and the path of
+`info/exclude`) and `clone --shared` in the user's repository, and `config` and
+`read-tree` on the fresh `work/.git`. After the worker has started, ds-worker never runs
+git in `work/`.
 
 A capture that fails, for example on a file the worker left unreadable, makes the run
 `FAILED`, exit 1, unless 3, 124 or 130 applies. The error is in `errors`, the capture
@@ -103,9 +154,22 @@ fields are null, and `result.json` is still written. Such a run cannot be applie
 without `--allow-flagged`:
 
 - any path component starting with `.git`: `.gitattributes`, `.gitmodules`, `.github/**`;
-- any component named `.opencode`, `.vscode`, `.idea`, `.claude` or `.husky`;
+- any component named `.opencode`, `.vscode`, `.idea`, `.claude`, `.husky`, `.cursor`
+  or `.devcontainer`;
 - a file named `opencode.json`, `opencode.jsonc`, `.envrc`, `.mcp.json`,
-  `.pre-commit-config.yaml`, `.npmrc` or `package.json`, at any depth.
+  `.pre-commit-config.yaml`, `.npmrc`, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`,
+  `AGENTS.md`, `.yarnrc.yml`, `.pnpmfile.cjs`, `mise.toml` or `.mise.toml`, at any
+  depth (agent instructions, package-manager hooks, tool-version managers and dev
+  containers all make a tool act on their content later);
+- any changed path whose new content contains a NUL byte or that git shows as binary
+  (`git diff --numstat` prints `-`), new files included (Ruling 27). One NUL byte turns
+  a source change into a `GIT binary patch` hunk that a reviewer cannot read, so hidden
+  code would be applied and run by `node index.js` or `./build.sh` (found in review).
+  Decode such a hunk before approving it: `git --git-dir=<run>/private.git cat-file -p
+  <work_tree>:<path> | od -c | less`.
+
+Capture puts the path rule and the content rule together in `flagged`. `apply` does not
+trust that list: it recomputes both rules from the trees in `private.git`.
 
 Names are compared after NFKC, removal of invisible format characters, and case folding,
 because APFS opens `.GitAttributes` or `package.jſon` (long s) as the flagged name; `ſ`
@@ -117,11 +181,23 @@ counts as `s`, `K` (Kelvin sign) as `k`.
 a folder (anything with a `/` is taken as a path). The target is the copied root that
 `result.json` names.
 
+First it takes two locks: one for the target folder and one for the run, each an atomic
+`mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid.
+A second apply on the same folder or run exits 2, "another apply is running for
+<target>", and writes nothing. Reason: two overlapping applies both passed the base
+check, both exited 0, and the folder ended with a mix of the two runs (found in review).
+A lock whose pid no longer exists is taken over. The preflight runs while both locks
+are held, and they are released when apply ends.
+
 Before it writes anything, apply checks the following. Any failure is exit 2 with nothing
 written:
 
 - `result.json` is readable and names complete capture fields; `base/` and `work/` are
   still there (a run that was applied has neither);
+- the recorded `outcome` is `CLEAN_RESULT`. Otherwise: "the run ended <OUTCOME>; it is
+  not applied", with no override (owner decision, 2026-12-06, reversing Ruling 21). A
+  run that failed its `--verify`, hit a time limit, was cancelled, lost its final report
+  or ran the unrestricted agent is not a reviewed, finished change;
 - `change.patch` hashes to `patch_sha256`, and the diff of the recorded trees in
   `private.git` hashes to it too; the tree's paths equal `changed_files`;
 - the target is still a folder at that path, not a link;
@@ -132,6 +208,9 @@ written:
   ("apply these by hand");
 - no link with an empty target or a NUL byte;
 - no parent folder in the user's folder that became a link or a file;
+- no parent folder inside the target that now holds a `.git` entry ("now inside a
+  repository of its own"): the copy leaves nested repositories out, so apply must not
+  write into one that appeared after the run;
 - every path, in the user's folder, still matches the base tree: same exact name, same
   content and executable bit, or still absent for an added file. Otherwise "changed
   since the run". A rename to another case or Unicode form counts as a change.
@@ -139,17 +218,22 @@ written:
 Then it writes. The bytes come from `private.git`, never from `work/`, and each blob is
 hashed again against its id. Each file goes to a temporary name in its folder, then is
 renamed into place. Links are recreated as links. The user's mode bits are kept, apart
-from setuid, setgid and sticky, which are dropped; a new file gets the default mode.
+from setuid, setgid and sticky, which are dropped. A new file gets the default mode
+(the umask applies) and then its mode is set explicitly with `fchmod`, so a reviewed
+executable bit survives a umask such as `0177` (the user's read bits decide which
+exec bits it gets).
 Deletions come last. Folders that deletions empty stay. The user's `.git` and index are
 never touched.
 
 Exit 0: applied; `base/` and `work/` are removed, the patch, `private.git`, the logs and
-`result.json` stay. Exit 1: it failed part-way; it prints what it wrote and keeps the
-run. `SIGINT`, `SIGTERM` and `SIGHUP` are ignored while apply runs, so a write is not cut
+`result.json` stay. If part of them cannot be removed (a worker can leave a file with
+`chflags uchg` in `work/`), apply removes what it can and still exits 0, with the full
+listing and a `warning:` naming what is left. Before, that ended in exit 1 with no
+listing, after every write had succeeded, and the run could never be retried. Exit 1:
+it failed part-way; it prints what it wrote and keeps the run. `SIGINT`, `SIGTERM` and `SIGHUP` are ignored while apply runs, so a write is not cut
 in half.
 
-apply does not look at the outcome. A run that ended with 5, 124 or 130 can be applied
-after review, on purpose.
+Only a `CLEAN_RESULT` run is applied (see above).
 
 ## Known limits
 
@@ -166,3 +250,15 @@ after review, on purpose.
   hand"). The fold check is broader than APFS and also refuses two distinct files on
   Linux.
 - A deletion of a path that is already gone is listed as written.
+- **A daemon that outlives the run.** A process the worker double-forks into a new
+  session (`setsid`) can escape the process-tree stop and keep writing `work/` after
+  capture. What it writes later is not applied: apply takes its bytes from the trees in
+  `private.git`, so what is applied equals the reviewed patch. With the sandbox off it
+  can also write elsewhere (see above).
+- **Ignore rules match without the index.** `check-ignore --no-index` ignores whether a
+  file is tracked, so a tracked file under an ignored folder (force-added `dist/`) is
+  listed in `ignored` and not applied. It is listed, so nothing is hidden; apply it by
+  hand.
+- **Taking over a stale lock** renames it aside and checks the pid it held; two
+  applies that take over the same stale lock at the same instant can, in a narrow race,
+  both go on. Node has no `flock`.
