@@ -39,6 +39,7 @@ touch -t 202001010000 "$W/a" "$W/b" "$W/g" "$W/h"
 ln -s a "$W/lnk"
 BEFORE="$(run_js "const s = m.scanTree('$W', []); console.log(JSON.stringify([...s.scan]))")"
 sleep 1
+echo 1 >"$W/e0/x"
 echo x >>"$W/a"; touch -r "$W/b" "$W/a"
 chmod +x "$W/c"
 printf "X" | dd of="$W/h" bs=1 count=1 conv=notrunc 2>/dev/null; touch -r "$W/b" "$W/h"
@@ -47,8 +48,9 @@ mkdir "$W/e"; echo 1 >"$W/e/f"
 cp -p "$W/g" "$TMP/g.orig"; printf 'v2-g\n' >"$TMP/g.new"; touch -r "$W/g" "$TMP/g.new"; mv "$TMP/g.new" "$W/g"
 AFTER="$(run_js "const s = m.scanTree('$W', []); console.log(JSON.stringify([...s.scan]))")"
 GOT="$(run_js "console.log(JSON.stringify(m.candidates(new Map($BEFORE), new Map($AFTER))))")"
-check "candidates finds a, c, d, e, e/f, g and h (h: same size, same mtime, written in place)" test "$GOT" = '["a","c","d","e","e/f","g","h"]'
-check "the mtime of a is restored, so only ctime shows the change" test "$(stat -f %m "$W/a" 2>/dev/null || stat -c %Y "$W/a")" = "$(stat -f %m "$W/b" 2>/dev/null || stat -c %Y "$W/b")"
+check "candidates finds a, c, d, e, e/f, e0/x, g and h, and not the directory e0 whose content changed (h: same size, same mtime, written in place)" test "$GOT" = '["a","c","d","e","e/f","e0/x","g","h"]'
+mtime() { if [ "$(uname)" = Darwin ]; then stat -f %m "$1"; else stat -c %Y "$1"; fi; }
+check "the mtime of a is restored, so only ctime shows the change" test "$(mtime "$W/a")" = "$(mtime "$W/b")"
 check "an unchanged file and an unchanged link are not candidates" bash -c "! jq -e 'index(\"b\") or index(\"lnk\") or index(\"e0\")' <<<'$GOT' >/dev/null"
 
 SC="$(run_js "const s = m.scanTree('$W', []); console.log(JSON.stringify({f: s.scan.get('a'), l: s.scan.get('lnk'), d: s.scan.get('e0')}))")"
@@ -63,4 +65,50 @@ START=$SECONDS
 run_js "m.copyTree('$BIG', '$TMP/big-copy', []); const a = m.scanTree('$TMP/big-copy', []); const b = m.scanTree('$TMP/big-copy', []); if (a.scan.size < 20000 || m.candidates(a.scan, b.scan).length) process.exit(1)"
 RC=$?; ELAPSED=$((SECONDS - START))
 check "20000 files: copy and two scans finish in under 30 s (took ${ELAPSED}s)" test "$RC" = 0 -a "$ELAPSED" -lt 30
+
+touch -t 202001010000 "$TMP/ref"
+scn() {
+  local name="$1" setup="$2" mutate="$3" want="$4" dir before after got
+  dir="$(mktemp -d "$TMP/scn.XXXXXX")"
+  (cd "$dir" && eval "$setup")
+  before="$(run_js "console.log(JSON.stringify([...m.scanTree('$dir', []).scan]))")"
+  sleep 0.05
+  (cd "$dir" && eval "$mutate")
+  after="$(run_js "console.log(JSON.stringify([...m.scanTree('$dir', []).scan]))")"
+  got="$(run_js "console.log(JSON.stringify(m.candidates(new Map($before), new Map($after))))")"
+  check "$name: $want" test "$got" = "$want"
+}
+scn "a file replaced by a symlink" 'echo hi >f' 'rm f; ln -s /etc/hosts f' '["f"]'
+scn "a symlink replaced by a file" 'ln -s x l' 'rm l; echo hi >l' '["l"]'
+scn "a directory replaced by a file" 'mkdir d; echo 1 >d/x' 'rm -r d; echo hi >d' '["d","d/x"]'
+scn "an edit through a hard link shows under both names" 'echo aaaa >f; ln f h; touch -r "$TMP/ref" f' 'printf X | dd of=h bs=1 count=1 conv=notrunc 2>/dev/null; touch -r "$TMP/ref" f' '["f","h"]'
+scn "a swap by rename moves the inodes" 'echo a >x; echo b >y; touch -r "$TMP/ref" x y' 'mv x t; mv y x; mv t y; touch -r "$TMP/ref" x y' '["x","y"]'
+scn "a rename" 'echo a >old' 'mv old new' '["new","old"]'
+scn "a new .git in a subdirectory removes that subtree" 'mkdir s; echo 1 >s/f' 'mkdir s/.git' '["s","s/f"]'
+
+ALIAS="$TMP/alias"; ln -s "$SRC" "$ALIAS"
+skip_case() {
+  local name="$1" root="$2" skipp="$3" out
+  rm -rf "$TMP/sk"
+  out="$(run_js "console.log(JSON.stringify(m.copyTree('$root', '$TMP/sk', ['$skipp'])))")"
+  check "$name: not copied" test ! -e "$TMP/sk/.ds-state"
+  check "$name: listed as ds-worker state" bash -c "jq -e 'any(.[]; .path == \".ds-state\" and .reason == \"ds-worker state\")' <<<'$out' >/dev/null"
+  local sc; sc="$(run_js "console.log(JSON.stringify([...m.scanTree('$root', ['$skipp']).scan.keys()]))")"
+  check "$name: not scanned" bash -c "! jq -e 'any(.[]; startswith(\".ds-state\"))' <<<'$sc' >/dev/null"
+}
+skip_case "a skip path with a trailing slash" "$SRC" "$STATE/"
+skip_case "a skip path with .." "$SRC" "$SRC/deep/../.ds-state"
+skip_case "a skip path through a symlink to the root" "$SRC" "$ALIAS/.ds-state"
+skip_case "a root through a symlink, a skip path of the real one" "$ALIAS" "$STATE"
+
+if [ "$(uname)" = Linux ]; then
+  BAD="$TMP/bad"; mkdir "$BAD"; printf 'x\n' >"$BAD/ok"; printf 'x\n' >"$BAD/$(printf 'n\377b')"
+  OUTB="$(run_js "console.log(JSON.stringify(m.copyTree('$BAD', '$TMP/bad-copy', [])))")"
+  check "a name that is not UTF-8 is left out, the others are copied" test "$(ls "$TMP/bad-copy")" = ok
+  check "a name that is not UTF-8 is listed with its reason" bash -c "jq -e 'length == 1 and .[0].reason == \"name is not valid UTF-8\"' <<<'$OUTB' >/dev/null"
+  SCB="$(run_js "const r = m.scanTree('$BAD', []); console.log(JSON.stringify([[...r.scan.keys()], r.excluded.length]))")"
+  check "a name that is not UTF-8 is not scanned" test "$SCB" = '[["ok"],1]'
+else
+  echo "NOTE SKIP names that are not UTF-8: this file system refuses them; they are tested on Linux"
+fi
 finish

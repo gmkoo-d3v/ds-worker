@@ -1,9 +1,9 @@
-import { type BigIntStats, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { type BigIntStats, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export type Excluded = {
   path: string;
-  reason: "repository metadata" | "a repository of its own" | "ds-worker state" | "not a regular file";
+  reason: "repository metadata" | "a repository of its own" | "ds-worker state" | "not a regular file" | "name is not valid UTF-8";
 };
 export type Scan = Map<string, string>;
 
@@ -18,10 +18,23 @@ function hasGitEntry(dir: string): boolean {
   }
 }
 
+function normalize(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function walk(root: string, skip: string[], visit: Visit, excluded: Excluded[]): void {
-  const skipped = new Set(skip);
+  const skipped = new Set(skip.map(normalize));
   const descend = (rel: string, abs: string): void => {
-    for (const name of readdirSync(abs)) {
+    for (const raw of readdirSync(abs, { encoding: "buffer" })) {
+      const name = raw.toString("utf8");
+      if (!Buffer.from(name, "utf8").equals(raw)) {
+        excluded.push({ path: rel === "" ? name : `${rel}/${name}`, reason: "name is not valid UTF-8" });
+        continue;
+      }
       const childRel = rel === "" ? name : `${rel}/${name}`;
       const childAbs = join(abs, name);
       if (rel === "" && name === ".git") {
@@ -47,12 +60,12 @@ function walk(root: string, skip: string[], visit: Visit, excluded: Excluded[]):
       }
     }
   };
-  descend("", root);
+  descend("", normalize(root));
 }
 
 export function copyTree(src: string, dst: string, skip: string[]): Excluded[] {
   const excluded: Excluded[] = [];
-  const top = lstatSync(src);
+  const top = lstatSync(normalize(src));
   mkdirSync(dst, { recursive: true });
   const dirs: Array<[string, number]> = [[dst, top.mode & 0o7777]];
   walk(src, skip, (rel, abs, stat) => {

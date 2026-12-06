@@ -1,5 +1,5 @@
-import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
 function hasGitEntry(dir) {
     try {
         lstatSync(join(dir, ".git"));
@@ -9,10 +9,23 @@ function hasGitEntry(dir) {
         return false;
     }
 }
+function normalize(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch {
+        return resolve(path);
+    }
+}
 function walk(root, skip, visit, excluded) {
-    const skipped = new Set(skip);
+    const skipped = new Set(skip.map(normalize));
     const descend = (rel, abs) => {
-        for (const name of readdirSync(abs)) {
+        for (const raw of readdirSync(abs, { encoding: "buffer" })) {
+            const name = raw.toString("utf8");
+            if (!Buffer.from(name, "utf8").equals(raw)) {
+                excluded.push({ path: rel === "" ? name : `${rel}/${name}`, reason: "name is not valid UTF-8" });
+                continue;
+            }
             const childRel = rel === "" ? name : `${rel}/${name}`;
             const childAbs = join(abs, name);
             if (rel === "" && name === ".git") {
@@ -40,11 +53,11 @@ function walk(root, skip, visit, excluded) {
             }
         }
     };
-    descend("", root);
+    descend("", normalize(root));
 }
 export function copyTree(src, dst, skip) {
     const excluded = [];
-    const top = lstatSync(src);
+    const top = lstatSync(normalize(src));
     mkdirSync(dst, { recursive: true });
     const dirs = [[dst, top.mode & 0o7777]];
     walk(src, skip, (rel, abs, stat) => {
