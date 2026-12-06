@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { opencode as runOpencode } from "./opencode-cli.mts";
 import { providerBaseUrl } from "./direct-call.mts";
 
-export type SandboxPaths = { work: string; tmp: string; userTmp: string; opencode: string; run: string; target: string;
+export type SandboxPaths = { work: string; tmp: string; opencode: string; shims: string; run: string; target: string;
   modelPort: number; servicePort: number };
 
 const LAUNCHER = "/usr/bin/sandbox-exec";
@@ -24,15 +24,28 @@ export function loadProfile(): string {
   }
 }
 
-function userTmp(fallback: string): string {
-  const named = (spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).stdout ?? "").trim();
-  if (!named.startsWith("/")) return fallback;
-  try {
-    const real = realpathSync(named);
-    return real === "/" ? fallback : real;
-  } catch {
-    return fallback;
-  }
+const MKTEMP = `#!/bin/sh
+d=
+q=
+for arg in "$@"; do
+  case "$arg" in
+    -d) d=-d ;;
+    -q) q=-q ;;
+    -dq|-qd) d=-d; q=-q ;;
+    *) exec /usr/bin/mktemp "$@" ;;
+  esac
+done
+dir="\${TMPDIR:-/tmp}"
+exec /usr/bin/mktemp $d $q "\${dir%/}/tmp.XXXXXXXXXX"
+`;
+
+function shims(run: string): string {
+  const dir = join(run, "bin");
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  const mktemp = join(dir, "mktemp");
+  writeFileSync(mktemp, MKTEMP, { mode: 0o755 });
+  chmodSync(mktemp, 0o755);
+  return realpathSync(dir);
 }
 
 function servicePort(): number {
@@ -43,12 +56,11 @@ function servicePort(): number {
 
 export function sandboxPaths(run: string, endpoint: string, target: string): SandboxPaths {
   const url = new URL(endpoint);
-  const tmp = realpathSync(join(run, "tmp"));
   return {
     work: realpathSync(join(run, "work")),
-    tmp,
-    userTmp: userTmp(tmp),
+    tmp: realpathSync(join(run, "tmp")),
     opencode: realpathSync(join(run, "opencode")),
+    shims: shims(run),
     run: realpathSync(run),
     target: realpathSync(target),
     modelPort: Number(url.port) || (url.protocol === "https:" ? 443 : 80),
@@ -57,7 +69,7 @@ export function sandboxPaths(run: string, endpoint: string, target: string): San
 }
 
 export function sandboxCommand(command: string[], paths: SandboxPaths, profile: string): string[] {
-  const params = { WORK: paths.work, TMP: paths.tmp, USERTMP: paths.userTmp, OPENCODE: paths.opencode, RUNS: dirname(paths.run),
+  const params = { WORK: paths.work, TMP: paths.tmp, OPENCODE: paths.opencode, RUNS: dirname(paths.run),
     TARGET: paths.target, PORT: String(paths.modelPort), SERVICEPORT: String(paths.servicePort) };
   return [LAUNCHER, ...Object.entries(params).flatMap(([key, value]) => ["-D", `${key}=${value}`]), "-p", profile, ...command];
 }
@@ -73,6 +85,7 @@ export function sandboxProblem(paths: SandboxPaths, profile: string): string | n
 
 export function sandboxEnv(paths: SandboxPaths): Record<string, string> {
   return {
+    PATH: `${paths.shims}:${process.env.PATH ?? "/usr/bin:/bin"}`,
     TMPDIR: paths.tmp,
     XDG_DATA_HOME: join(paths.opencode, "data"),
     XDG_STATE_HOME: join(paths.opencode, "state"),

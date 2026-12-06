@@ -71,6 +71,8 @@ STUB
   export TMP PATH="$TMP/bin:$PATH" DS_CONFIG="$TMP/config" DS_STATE_DIR="$TMP/state" XDG_CONFIG_HOME="$TMP/xdg" DS_MODEL=local/model
   unset DS_MODEL_CRITIC DS_MODEL_ENDPOINT DS_MODEL_API_KEY_ENV DS_IDLE_TIMEOUT DS_MAX_RUNTIME STUB_AGENTS STUB_CONFIG
   export STUB_RUN="" STUB_TEXT=""
+  # The stub writes its records to $TMP, which a sandboxed worker cannot write: the sandbox's own tests turn it on.
+  export DS_WORKER_SANDBOX=off
 }
 
 # A file for NODE_OPTIONS=--require that watches ds-worker start /usr/bin/sandbox-exec: each launch is one JSON

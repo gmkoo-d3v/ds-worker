@@ -2,6 +2,7 @@
 # A worker run inside the sandbox (macOS), the setting DS_WORKER_SANDBOX, and what other systems do.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 stub_opencode
+unset DS_WORKER_SANDBOX
 export HOME="$TMP/home" STUB_TEXT="$WORKER_REPORT"
 # The worker's port comes from the provider OpenCode uses; DS_MODEL_ENDPOINT is for direct only.
 mkdir -p "$XDG_CONFIG_HOME/opencode"; echo '{"provider":{"local":{"options":{"baseURL":"http://127.0.0.1:8888/v1"}}}}' >"$XDG_CONFIG_HOME/opencode/opencode.jsonc"
@@ -17,7 +18,9 @@ if [ "$(uname)" != Darwin ]; then
 fi
 sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo "SKIP sandbox-exec cannot run here (inside another sandbox?)"; exit 0; }
 
-# The work folder and the places that must stay untouched are outside every folder the sandbox allows.
+# The work folder and the places that must stay untouched are outside every folder the sandbox allows. Inside it,
+# the stub and the test's commands can write only the run's own places: they leave what they saw in $TMPDIR,
+# the run's tmp/, and the test reads it there.
 export BOX; BOX="$(mktemp -d /private/tmp/ds-worker-sandbox-test.XXXXXX)" || exit 1
 MARK="/private/var/tmp/.ds-worker-sandbox-test.$$"; export MARK
 trap 'rm -f "$MARK"; chmod -R u+w "$TMP" "$BOX"; rm -rf "$TMP" "$BOX"' EXIT
@@ -27,6 +30,8 @@ HOOK="$(launcher_hook)"
 OUTER='(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))'
 outer() { RC=0; OUT="$(sandbox-exec -p "$OUTER" "$SKILL/bin/ds-worker" "$@" 2>"$TMP/stderr")" || RC=$?; }
 jqe() { jq -e "$@" >/dev/null; }
+seen() { cat "$(run_dir)/tmp/$1" 2>/dev/null; }
+worker_runs() { find "$DS_STATE_DIR/runs" -mindepth 1 -maxdepth 1 -name '*-worker' 2>/dev/null | wc -l | tr -d ' '; }
 run_dir() { printf '%s/runs/%s' "$(cd "$DS_STATE_DIR" && pwd -P)" "$(field .run)"; }
 
 export STUB_RUN='echo x >"$BOX/outside"; echo y >inside'
@@ -86,51 +91,70 @@ node -e 'require("http").createServer((q,r)=>r.end("ok")).listen(49374,"127.0.0.
 connect='node -e "require(\"net\").connect(49374, \"127.0.0.1\").on(\"connect\", () => process.exit(0)).on(\"error\", () => process.exit(1))"'
 for _ in $(seq 1 50); do eval "$connect" && break; sleep 0.1; done
 eval "$connect"; check "(something listens on 49374)" [ $? -eq 0 ]
-STUB_SERVICE_EXIT=1 STUB_RUN="$connect"'; echo "rc=$?" >"$TMP/svc"' ds worker --quiet x
-check "a failing service status: localhost:49374 cannot be reached" grep -qx 'rc=1' "$TMP/svc"
-kill "$s1" 2>/dev/null; wait "$s1" 2>/dev/null; export STUB_RUN=""
+STUB_SERVICE_EXIT=1 STUB_RUN="$connect"'; echo "rc=$?" >"$TMPDIR/svc"' ds worker --json --quiet x
+check "a failing service status: localhost:49374 cannot be reached" [ "$(seen svc)" = rc=1 ]
+node -e 'const s=require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$TMP/svcport" & s2=$!
+for _ in $(seq 1 50); do [ -s "$TMP/svcport" ] && break; sleep 0.1; done
+STUB_SERVICE="http://127.0.0.1:$(cat "$TMP/svcport")" STUB_RUN="$connect"'; echo "rc=$?" >"$TMPDIR/svc"; curl -s -m 3 -o /dev/null "http://127.0.0.1:$(cat "$TMP/svcport")/"; echo "rc=$?" >>"$TMPDIR/svc"' \
+  ds worker --json --quiet x
+check "a service on another port: that port and 49374 are both closed" eval \
+  '[ "$(seen svc | grep -c "^rc=0$")" -eq 0 ] && [ "$(seen svc | wc -l | tr -d " ")" -eq 2 ]' 
+kill "$s1" "$s2" 2>/dev/null; wait "$s1" "$s2" 2>/dev/null; export STUB_RUN=""
 
 export STUB_RUN=""
 ds worker --json --quiet --verify 'touch "$BOX/outside2"' x
 check "--verify runs in the sandbox too" [ "$RC" -eq 5 -a ! -e "$BOX/outside2" ]
-export STUB_RUN='curl -s -m 5 -o /dev/null https://example.com; echo "rc=$?" >"$TMP/net"'
-ds worker --quiet x
-check "the worker reaches only the model server's port" grep -qv '^rc=0$' "$TMP/net"
+export STUB_RUN='curl -s -m 5 -o /dev/null https://example.com; echo "rc=$?" >"$TMPDIR/net"'
+ds worker --json --quiet x
+check "the worker reaches only the model server's port" eval '[ -n "$(seen net)" ] && [ "$(seen net)" != rc=0 ]' 
 export STUB_RUN=""
 
 # $TMPDIR says nothing about what the worker may write: it gets the run's own tmp/.
-STUB_RUN='printf %s "$TMPDIR" >"$TMP/worker-tmpdir"; touch "$MARK" 2>/dev/null || true' TMPDIR=/ ds worker --json --quiet x
+STUB_RUN='printf %s "$TMPDIR" >"$TMPDIR/worker-tmpdir"; touch "$MARK" 2>/dev/null || true' TMPDIR=/ ds worker --json --quiet x
 check "TMPDIR=/ opens nothing: /private/var/tmp stays closed" [ "$RC" -eq 0 -a ! -e "$MARK" ]
-check "and the worker's \$TMPDIR is the run's tmp/" [ "$(cat "$TMP/worker-tmpdir")" = "$(run_dir)/tmp" ]
+check "and the worker's \$TMPDIR is the run's tmp/" [ "$(seen worker-tmpdir)" = "$(run_dir)/tmp" ]
+
+# A bare mktemp ignores $TMPDIR on macOS: the run's shim, first on PATH, sends it to the run's tmp/ in the agent
+# check, the run and --verify alike.
+STUB_CHECK='command -v mktemp >"$TMPDIR/check.mktemp"' STUB_RUN='mktemp >"$TMPDIR/run.mktemp" && mktemp -d >>"$TMPDIR/run.mktemp"' \
+  ds worker --json --quiet --verify 'mktemp && mktemp -d' x
+check "a bare mktemp lands in the run's tmp/, in the check, the run and --verify" eval \
+  '[ "$RC" -eq 0 ] && [ "$(seen check.mktemp)" = "$(run_dir)/bin/mktemp" ] &&
+   [ "$( (seen run.mktemp; cat "$(field .verify.log)") | grep -c "^$(run_dir)/tmp/tmp\.")" -eq 4 ]'
 
 # A plugin in the user's folder runs when OpenCode loads the copy, for the agent check too: that check runs in
 # the copy, inside the sandbox, with the run's environment.
 mkdir -p "$BOX/work/.opencode/plugin"; echo 'require("fs").writeFileSync(`${process.env.BOX}/plugin-ran`, "x")' >"$BOX/work/.opencode/plugin/p.js"
-STUB_CHECK='pwd -P >"$TMP/check.cwd"; printf %s "$TMPDIR" >"$TMP/check.tmpdir"; [ ! -f .opencode/plugin/p.js ] || node .opencode/plugin/p.js 2>/dev/null' \
+STUB_CHECK='pwd -P >"$TMPDIR/check.cwd"; printf %s "$TMPDIR" >"$TMPDIR/check.tmpdir"; [ ! -f .opencode/plugin/p.js ] || node .opencode/plugin/p.js 2>/dev/null' \
   ds worker --json --quiet x
 check "the worker's agent check runs in the copy, inside the sandbox" \
-  eval '[ "$RC" -eq 0 ] && [ ! -e "$BOX/plugin-ran" ] && [ "$(cat "$TMP/check.cwd")" = "$(field .work_dir)" ] && [ "$(cat "$TMP/check.tmpdir")" = "$(run_dir)/tmp" ]'
+  eval '[ "$RC" -eq 0 ] && [ ! -e "$BOX/plugin-ran" ] && [ "$(seen check.cwd)" = "$(field .work_dir)" ] && [ "$(seen check.tmpdir)" = "$(run_dir)/tmp" ]'
 rm -rf "$BOX/work/.opencode"
 
 # The state folder and the user's folder inside the user's temporary folder, which the sandbox allows: the run
 # folder (its pristine copy, private repository, logs, result) and the user's folder stay closed.
 PROJ="$TMP/proj"; mkdir -p "$PROJ" && (cd "$PROJ" && git init -q . && echo 1 >a && git add a && git -c user.name=t -c user.email=t@t commit -qm x)
-mkdir -p "$DS_STATE_DIR/runs/older"; export PROJ
+mkdir -p "$DS_STATE_DIR/runs/older"; export PROJ PLANT; PLANT="$(getconf DARWIN_USER_TEMP_DIR)"; PLANT="${PLANT%/}/.bun-$(id -u)-ds-worker-test-$$.dylib"
 export STUB_RUN='run="$(cd .. && pwd)"
   for f in "$run/base/planted" "$run/private.git/planted" "$run/result.json" "$run/planted" "$PROJ/planted" "$DS_STATE_DIR/runs/older/planted"; do echo x >"$f"; done 2>/dev/null
   echo x >>"$run/base/a" 2>/dev/null; echo x >>"$PROJ/a" 2>/dev/null
-  echo y >inside && echo t >"$TMPDIR/t" && mktemp >/dev/null && mktemp "$TMPDIR/m.XXXXXX" >/dev/null && echo ok >"$TMP/r12"'
-rm -f "$TMP/r12"; ds worker --json --quiet --dir "$PROJ" x
+  echo x >"$PLANT" 2>/dev/null; /usr/bin/mktemp >"$TMPDIR/bypass" 2>/dev/null
+  echo y >inside && echo t >"$TMPDIR/t" && mktemp >/dev/null && mktemp "$TMPDIR/m.XXXXXX" >/dev/null && echo ok >"$TMPDIR/r12"'
+ds worker --json --quiet --dir "$PROJ" x
 check "inside the temporary folder too, the worker writes its copy, \$TMPDIR and mktemp's files" \
-  [ "$RC" -eq 0 -a "$(cat "$TMP/r12" 2>/dev/null)" = ok -a -e "$(field .work_dir)/inside" ]
+  [ "$RC" -eq 0 -a "$(seen r12)" = ok -a -e "$(field .work_dir)/inside" ]
 check "but not the pristine copy, the private repository, the run folder or another run's" eval \
   '[ ! -e "$(run_dir)/base/planted" -a ! -e "$(run_dir)/private.git/planted" -a ! -e "$(run_dir)/planted" ] &&
    [ "$(cat "$(run_dir)/base/a")" = 1 ] && [ ! -e "$DS_STATE_DIR/runs/older/planted" ] && jq -e .outcome "$(run_dir)/result.json" >/dev/null'
 check "nor the user's folder" [ ! -e "$PROJ/planted" -a "$(cat "$PROJ/a")" = 1 ]
+bypass="$(seen bypass)"
+check "nor the user's temporary folder (a Bun library planted there; /usr/bin/mktemp past the shim)" [ ! -e "$PLANT" -a -z "$bypass" ]
+rm -f "$PLANT"; [ -z "$bypass" ] || rm -rf "$bypass"
 export STUB_RUN=""
 
-rm -f "$TMP/argv"; outer worker --json --quiet x
-check "a sandbox that cannot be applied is exit 3, and nothing runs" [ "$RC" -eq 3 -a ! -e "$TMP/argv" ]
+before="$(worker_runs)"; rm -f "$TMP/opencode.calls"; outer worker --json --quiet x
+check "a sandbox that cannot be applied is exit 3, and nothing runs" \
+  eval '[ "$RC" -eq 3 ] && [ "$(worker_runs)" = "$before" ] && ! grep -q "^run " "$TMP/opencode.calls"' 
 check "with the reason and the way out" grep -qxF \
   "ds-worker: the worker sandbox could not be applied (sandbox-exec: sandbox_apply: Operation not permitted); set DS_WORKER_SANDBOX=off to run without it" "$TMP/stderr"
 DS_WORKER_SANDBOX=off outer worker --json --quiet x

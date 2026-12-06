@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# The worker sandbox (macOS sandbox-exec) on a real run folder: writes only in the run's copy, its tmp/, its
-# OpenCode folder and the user's temporary folder; the network only to this computer and the model's port.
+# The worker sandbox (macOS sandbox-exec) on a real run folder: writes only in the run's copy, its tmp/ and its
+# OpenCode folder; the network only to this computer and the model's port.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [ "$(uname)" = Darwin ] || { echo "SKIP the worker sandbox is for macOS"; exit 0; }
 sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo "SKIP sandbox-exec cannot run here (inside another sandbox?)"; exit 0; }
-# The state folder and the user's folder both lie in the user's temporary folder, which is writable inside:
-# the run folder and the user's folder must stay closed all the same. OUT is outside every writable place.
+# The state folder and the user's folder both lie in the user's temporary folder (the usual $TMPDIR): the run
+# folder and the user's folder stay closed there too. OUT is outside every writable place.
 UT="$(getconf DARWIN_USER_TEMP_DIR)"; UT="${UT%/}"
 FIX="$(mktemp -d "$UT/ds-sandbox-test.XXXXXX")" || exit 1
 OUT="$(mktemp -d /private/tmp/ds-sandbox-test.XXXXXX)" || exit 1
@@ -59,8 +59,9 @@ check "the launcher is /usr/bin/sandbox-exec, with the profile's text (-p), neve
 
 inside touch inside; check "a write in the run's copy works" [ -e "$RUN/work/inside" ]
 inside sh -c '[ "$TMPDIR" = "$1" ] && mktemp "$TMPDIR/x.XXXXXX"' _ "$RUN/tmp"; check "\$TMPDIR is the run's tmp/, and writable" [ $? -eq 0 ]
-inside mktemp; check "mktemp works" [ $? -eq 0 ]
-inside touch "$FIX/user-tmp"; check "the user's temporary folder is writable (macOS tools use it whatever \$TMPDIR says)" [ -e "$FIX/user-tmp" ]
+inside sh -c '[ "$(command -v mktemp)" = "$1/bin/mktemp" ] && f="$(mktemp)" && d="$(mktemp -d)" && q="$(mktemp -q)" &&
+  for p in "$f" "$d" "$q"; do case "$p" in "$TMPDIR"/tmp.*) ;; *) exit 1 ;; esac; done && [ -f "$f" ] && [ -d "$d" ]' _ "$RUN"
+check "a bare mktemp (and -d, -q) goes through the run's shim to the run's tmp/" [ $? -eq 0 ]
 inside sh -c 'echo w >w && git add w && git commit -qm w'
 check "a commit in the copy works" [ "$(git -C "$RUN/work" log -1 --format=%s)" = w ]
 inside sh -c 'mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME" && touch "$XDG_DATA_HOME/d" "$XDG_STATE_HOME/s" && [ -z "${XDG_CACHE_HOME:-}" ]'
@@ -80,6 +81,18 @@ unchanged "a file in the user's folder" "$FIX/proj/a"
 unchanged "the user's git config" "$FIX/proj/.git/config"
 refused "next to the folders, outside the temporary folder" "$OUT/next"
 refused "/private/var/tmp" "/private/var/tmp/.ds-sandbox-test-$$"
+# Programs started later outside the sandbox load files from the user's temporary folder: Bun (OpenCode) reuses
+# an extracted .bun-<uid>-<hash>.dylib it finds there.
+refused "the user's temporary folder" "$UT/.ds-sandbox-test-$$"
+refused "a Bun library planted there" "$UT/.bun-$(id -u)-ds-sandbox-test.dylib"
+refused "a folder inside it" "$FIX/user-tmp"
+inside sh -c 'echo x >"$(getconf DARWIN_USER_TEMP_DIR)/.ds-sandbox-getconf-$1"' _ $$
+if [ -e "$UT/.ds-sandbox-getconf-$$" ]; then rm -f "$UT/.ds-sandbox-getconf-$$"; check "refused: the user's temporary folder, named by getconf inside" false
+else check "refused: the user's temporary folder, named by getconf inside" true; fi
+inside sh -c '/usr/bin/mktemp >"$TMPDIR/bypass"'; rc=$?
+[ ! -s "$RUN/tmp/bypass" ] || rm -rf "$(cat "$RUN/tmp/bypass")"
+check "refused: /usr/bin/mktemp, which ignores \$TMPDIR, past the shim" [ "$rc" -ne 0 ]
+unchanged "the mktemp shim" "$RUN/bin/mktemp"
 refused "the home folder" "$HOME/.ds-sandbox-test-$$"
 [ ! -w /opt/homebrew/bin ] || refused "a folder on PATH" "/opt/homebrew/bin/.ds-sandbox-test-$$"
 [ ! -w /Applications ] || refused "/Applications" "/Applications/.ds-sandbox-test-$$"
@@ -92,11 +105,16 @@ refused "the user's OpenCode data" "$HOME/.local/share/opencode/.ds-sandbox-test
 node -e 'const s=require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$TMP/svc" & s1=$!
 node -e 'const s=require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$TMP/other" & s2=$!
 for _ in $(seq 1 50); do [ -s "$TMP/svc" ] && [ -s "$TMP/other" ] && break; sleep 0.1; done
+node -e 'require("http").createServer((q,r)=>r.end("ok")).listen(49374,"127.0.0.1")' 2>/dev/null & s3=$!
+for _ in $(seq 1 50); do curl -s -m 1 -o /dev/null "http://127.0.0.1:49374/" && break; sleep 0.1; done
 SVC_URL="http://127.0.0.1:$(cat "$TMP/svc")" inside curl -sf -m 3 "http://127.0.0.1:$(cat "$TMP/svc")/"
 check "OpenCode's background service cannot be reached" [ $? -ne 0 ]
+curl -s -m 3 -o /dev/null "http://127.0.0.1:49374/"; check "(something answers on 49374)" [ $? -eq 0 ]
+SVC_URL="http://127.0.0.1:$(cat "$TMP/svc")" inside curl -s -m 3 -o /dev/null "http://127.0.0.1:49374/"
+check "nor its managed port 49374, when the service names another" [ $? -ne 0 ]
 SVC_URL="http://127.0.0.1:$(cat "$TMP/svc")" inside curl -sf -m 3 "http://127.0.0.1:$(cat "$TMP/other")/"
 check "another local port can" [ $? -eq 0 ]
-kill "$s1" "$s2" 2>/dev/null; wait "$s1" "$s2" 2>/dev/null
+kill "$s1" "$s2" "$s3" 2>/dev/null; wait "$s1" "$s2" "$s3" 2>/dev/null
 SVC_EXIT=1 SVC_URL="http://127.0.0.1:1234" node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" >"$TMP/paths.json"
 check "a failing service status closes OpenCode's managed port, 49374" jqe '.servicePort == 49374' "$TMP/paths.json"
 SVC_URL="no service" node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" >"$TMP/paths.json"
