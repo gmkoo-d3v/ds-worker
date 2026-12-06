@@ -29,6 +29,19 @@ check "and the other lines of the file keep their bytes" \
   cmp -s "$CONF" <(printf '# caf\351\nDS_IDLE_TIMEOUT=77\nDS_MODEL=local/모델\n')
 
 chmod 600 "$CONF"; install --model local/new; check "a private config file stays private" [ "$(ls -l "$CONF" | cut -c1-10)" = -rw------- ]
+printf 'DS_IDLE_TIMEOUT=19\nDS_MODEL=old/model\n' >"$CONF"; before="$(cat "$CONF")"
+cat >"$TMP/io-fault.cjs" <<'JS'
+const fs = require("node:fs"), read = fs.readFileSync;
+let reads = 0;
+fs.readFileSync = function (p, ...rest) {
+  if (p === process.env.FAULT_CONF && ++reads === 2) throw Object.assign(new Error("fixture read failure"), { code: "EIO" });
+  return read.call(this, p, ...rest);
+};
+require("node:module").syncBuiltinESMExports();
+JS
+FAULT_CONF="$CONF" NODE_OPTIONS="--require=$TMP/io-fault.cjs" install --model new/model; rc=$?
+check "a settings file that fails to read while install rewrites it: install fails and writes nothing" \
+  eval '[ "$rc" -ne 0 ] && [ "$(cat "$CONF")" = "$before" ] && grep -q "fixture read failure" "$TMP/out"'
 rm "$HOME/.local/bin/ds-worker"; echo mine >"$HOME/.local/bin/ds-worker"
 install; check "a real file in place of a command is backed up" grep -q mine "$HOME"/.local/bin/ds-worker.bak.*
 

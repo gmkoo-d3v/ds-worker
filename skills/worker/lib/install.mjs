@@ -187,7 +187,7 @@ try {
         if (value === "")
             continue;
         const drop = new RegExp(`^\\s*${key}\\s*=`);
-        const rest = (readIfFile(configPath) ?? Buffer.alloc(0)).toString("latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
+        const rest = readFileSync(configPath).toString("latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
         put(realpathSync(configPath), Buffer.concat([Buffer.from(`${rest}\n`, "latin1"), Buffer.from(`${key}=${value}\n`, "utf8")]));
     }
     if (fileValue("DS_MODEL") === "")
