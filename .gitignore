@@ -34,3 +34,4 @@ node_modules/
 tools/tla2tools.jar
 tools/ctx/
 tests/unit/.build/
+models/*.old

@@ -97,6 +97,16 @@ export function readIfFile(path: string): Buffer | null {
   }
 }
 
+export function at(value: unknown, key: string): unknown {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)[key]
+    : null;
+}
+
+export function asObject<T>(value: unknown): T | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as T) : null;
+}
+
 export function parseJson(text: string): unknown {
   return JSON.parse(text.replace(/^\uFEFF/, ""));
 }

@@ -2,7 +2,7 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { headLines, jqString, parseJson } from "./io.mts";
+import { asObject, at, headLines, jqString, parseJson } from "./io.mts";
 
 export type Parsed = { session: unknown; tools: unknown[]; tokens: unknown; text: string; errors: string[] };
 
@@ -89,16 +89,6 @@ export function checkAgent(agent: string, dir: string, access: "read-only" | "wr
 
 type OpenCodeEvent = { type?: unknown; sessionID?: unknown; part?: unknown; error?: unknown };
 type Part = { tool?: unknown; text?: unknown; tokens?: unknown };
-
-function asObject<T>(value: unknown): T | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as T) : null;
-}
-
-function at(value: unknown, key: string): unknown {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)[key]
-    : null;
-}
 
 export function parseEvents(ndjson: string): Parsed {
   const events: OpenCodeEvent[] = [];

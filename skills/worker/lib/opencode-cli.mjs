@@ -2,7 +2,7 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { headLines, jqString, parseJson } from "./io.mjs";
+import { asObject, at, headLines, jqString, parseJson } from "./io.mjs";
 export class LaunchRefused extends Error {
 }
 export function launchRefusal(code, stderrHead) {
@@ -84,14 +84,6 @@ export function checkAgent(agent, dir, access, wrap, env) {
     return current?.mode != null && deny >= 0 && extra.length === 0
         ? "ok"
         : "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)";
-}
-function asObject(value) {
-    return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
-}
-function at(value, key) {
-    return typeof value === "object" && value !== null && !Array.isArray(value)
-        ? value[key]
-        : null;
 }
 export function parseEvents(ndjson) {
     const events = [];

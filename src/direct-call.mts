@@ -1,17 +1,7 @@
 import { readFileSync } from "node:fs";
-import { jqString, parseJson, readIfFile } from "./io.mts";
+import { asObject, at, jqString, parseJson, readIfFile } from "./io.mts";
 import { opencode } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
-
-function at(value: unknown, key: string): unknown {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)[key]
-    : null;
-}
-
-function asObject<T>(value: unknown): T | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as T) : null;
-}
 
 type Reply = { choices?: unknown; usage?: unknown; error?: unknown; detail?: unknown };
 type Choice = { message?: unknown; finish_reason?: unknown };
