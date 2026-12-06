@@ -94,7 +94,7 @@ else {
                 run = mkdtempSync(join(tmpdir(), "ds-doctor-"));
                 for (const name of ["work", "tmp", "opencode"])
                     mkdirSync(join(run, name));
-                const paths = sandboxPaths(run, workerEndpoint(config.DS_MODEL, callerDir()), resolve(callerDir()));
+                const paths = sandboxPaths(run, workerEndpoint(config.DS_MODEL, callerDir()));
                 const problem = sandboxProblem(paths, loadProfile());
                 report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (${OFF})`}`, problem === null);
             }

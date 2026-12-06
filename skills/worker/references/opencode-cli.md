@@ -140,17 +140,23 @@ The launcher is a fixed path, not looked up on `PATH`. ds-worker reads the profi
 when it starts and passes its text with `-p`, each parameter with `-D`, so nothing
 written during the run changes the profile of a later step.
 
-Writes are a whitelist. The sandboxed process can write only:
+The profile denies everything first (`(deny default)`), then allows one thing per
+line: what the worker was measured to need. `worker-copy.md` ("The sandbox profile,
+rule by rule") gives each line its reason, and `tests/test_sandbox_default_deny.sh`
+fails when a line has none. A refusal is logged with the word ds-worker; to see what
+a run or its `--verify` was refused:
+`log show --last 10m --style compact --predicate 'eventMessage CONTAINS "ds-worker"'`.
+
+Reads stay open. The sandboxed process can write only:
 - `work/`, the copy;
 - `<run>/tmp`, which is its `TMPDIR`;
 - `<run>/opencode`, which holds its `XDG_DATA_HOME` (`opencode/data`) and
   `XDG_STATE_HOME` (`opencode/state`);
 - `/dev/null`, `/dev/tty` and `/dev/fd/*`.
 
-After that the whole `runs/` folder (this run's `base/`, `private.git/`, logs and
-`result.json`, and every other run) and the user's copied root are denied, even where
-they lie inside a writable folder such as a temp folder. Then `work/`, `<run>/tmp`
-and `<run>/opencode` are allowed again (a later rule wins). Reads stay open.
+Everything else is refused: the whole `runs/` folder (this run's `base/`,
+`private.git/`, logs and `result.json`, and every other run), the user's copied root,
+the temp folders, wherever they lie.
 
 The environment of the sandboxed steps also sets `PATH` with `<run>/bin` first. It
 holds a `mktemp` shim, which the worker cannot write: a bare `mktemp`, `mktemp -d`
@@ -158,16 +164,19 @@ and `mktemp -t x` create their file in `$TMPDIR`; anything else goes to
 `/usr/bin/mktemp` unchanged.
 
 Why these places:
-- **The user temp folder is not writable.** `DARWIN_USER_TEMP_DIR` (the folder
-  `getconf DARWIN_USER_TEMP_DIR` names) holds `.bun-*.dylib` files that OpenCode (Bun)
-  loads outside any sandbox, and reuses unchecked. A worker that could write there
-  could plant code that the next unsandboxed `opencode` runs. Tools that write the
-  Darwin user temp or cache folder directly get `Operation not permitted`: some Xcode
-  and clang tools, programs that use `NSTemporaryDirectory`. So does a bare `mktemp`
-  in a login shell (`bash -lc`, `zsh -lc`): `path_helper` puts `/usr/bin` ahead of the
-  shim. Move such a cache into the project, or run that check after `apply`.
-  `DS_WORKER_SANDBOX=off` is not a routine way out: it removes every boundary (see
-  below), and the supervising AI must ask the user before using it.
+- **The user temp folder is not writable, and not named.** `DARWIN_USER_TEMP_DIR`
+  (the folder `getconf DARWIN_USER_TEMP_DIR` names outside) holds `.bun-*.dylib` files
+  that OpenCode (Bun) loads outside any sandbox, and reuses unchecked. A worker that
+  could write there could plant code that the next unsandboxed `opencode` runs. Inside,
+  the system does not even name it: `dirhelper` is refused, so
+  `confstr(_CS_DARWIN_USER_TEMP_DIR)` fails, and `getconf`, `/usr/bin/mktemp` (also in
+  a login shell, where `path_helper` puts `/usr/bin` ahead of the shim) and
+  `NSTemporaryDirectory` fall back to `$TMPDIR`, the run's `tmp/` (measured on macOS
+  27.2). The Darwin user cache folder is not named either. A tool that writes a path
+  it worked out by itself still gets `Operation not permitted`. Move such a cache into
+  the project, or run that check after `apply`. `DS_WORKER_SANDBOX=off` is not a
+  routine way out: it removes every boundary (see below), and the supervising AI must
+  ask the user before using it.
 - **OpenCode's data is empty and per run.** The user's `~/.local/share/opencode` holds
   plugins, repositories and a database that OpenCode uses later outside any sandbox; a
   shared ds-worker data folder would let one worker run plant something for the next.
@@ -184,29 +193,56 @@ Why these places:
   through a folder the sandbox can change (an independent review showed
   `rsync --delete` following a link planted there and deleting another folder's
   files).
-- **The run folders and the user's folder are denied.** ds-worker reads `base/`,
+- **The run folders and the user's folder are not writable.** ds-worker reads `base/`,
   `private.git/` and `result.json` after the run, and `apply` trusts them; an older
   run waiting for `apply` must not change either.
 
-Network: outbound is a whitelist too. Allowed: localhost on any port (OpenCode's private
-server needs it, on a port that cannot be chosen), the model port on any host (Seatbelt
-accepts only `*` or `localhost` as a host), and the name resolver. Denied after that:
-the port of OpenCode's background service, as `opencode service status` names it when
-the run starts, and 49374, its managed port, whatever that command says. The service
-runs outside any sandbox and runs agents for whoever asks on localhost; `GET /session`
-answered without a password (measured).
+Network: outbound allows localhost on any port (OpenCode's private server needs it, on
+a port that cannot be chosen), the model port on any host (Seatbelt accepts only `*` or
+`localhost` as a host), and the name resolver. Denied after that: the port of
+OpenCode's background service, as `opencode service status` names it when the run
+starts, and 49374, its managed port, whatever that command says. The service runs
+outside any sandbox and runs agents for whoever asks on localhost; `GET /session`
+answered without a password (measured). Listening is allowed on localhost only, which
+Seatbelt takes to mean every address of this computer (see the limits).
 
-Also denied, because each makes a program outside the sandbox act for the worker:
-`lsopen` (LaunchServices: `open`, an `.app` or a `.command` file the worker made, which
-carries no quarantine, would start as an ordinary program), `user-preference-write`
-(`defaults write` goes through cfprefsd to `~/Library/Preferences`, which other programs
-read later) and `appleevent-send` (another app does the work).
+Services: of the Mach and XPC services, only the one that answers user and group names
+(`com.apple.system.opendirectoryd.libinfo`) is allowed. Every service that acts for
+the worker outside the sandbox is refused: the ones examined first (LaunchServices
+`open`, cfprefsd's `defaults write`, Apple events) and those nobody had examined, which
+the earlier `(allow default)` profile reached (measured 2026-12-07, each refused now,
+`tests/test_sandbox_default_deny.sh`): the clipboard (`pbcopy`, `pbpaste`), Shortcuts
+(`shortcuts list`; `shortcuts run` would likely run a user's shortcut outside, not
+tried because it runs the user's own content), the
+LaunchServices database (`lsregister -f` registered an app the worker built, with its
+URL scheme), darwin and distributed notifications, the keychain, TCC, the window
+server, FSEvents. Signals reach only programs in the same sandbox: the earlier profile
+let the worker kill any program of the user's, ds-worker and the supervising agent
+included. No `ioctl` is allowed: the agent check is not detached and keeps the terminal
+ds-worker runs in, and with the earlier profile a program in the check (a plugin in the
+user's folder, for one) could type a command into that terminal (TIOCSTI), which the
+shell then ran outside (measured in a pseudo-terminal).
 
 Known limits of the sandbox:
-- It denies named classes on top of `(allow default)`. macOS services nobody has
-  examined (other XPC and Mach services) stay reachable.
 - Reads are open: the worker can read whatever the user can, and send it to the
   model, which on port 443 can be most of the web.
+- Listening is not limited to 127.0.0.1. Seatbelt counts every address of this
+  computer, and a listener on all of them (`0.0.0.0`), as localhost, and it checks
+  `network-inbound` at `listen()` against the local address only. A server the worker
+  starts on the LAN address answers a connection to that address (measured from this
+  computer; not tried from another one), unless the firewall stops it.
+- `/dev/tty` stays writable, as before: a program in the agent check can print to the
+  terminal ds-worker runs in, escape sequences included.
+- What the denial costs (measured; run such a check after `apply`): Apple's
+  `/usr/bin/curl` and Xcode's `/usr/bin/python3` cannot verify some TLS certificates
+  (`unable to get local issuer certificate`: their LibreSSL asks TrustEvaluationAgent,
+  which is refused; OpenCode, Node, git and Python with `certifi` verify by
+  themselves). `ps`, `top` and `sudo` are set-user-ID, which macOS refuses in any
+  sandbox; `pgrep` and `pkill` cannot list processes. No pseudo-terminal: OpenCode
+  runs its shell commands without one. Python's `multiprocessing.shared_memory` is
+  refused (a shared memory segment can belong to a program outside). FSEvents is
+  refused: OpenCode logs `failed to subscribe` for its config folders and watches the
+  work folder another way. Xcode's build tools need services the profile refuses.
 - With `DS_WORKER_SANDBOX=off` none of the write, network or service limits apply:
   the worker can write the user's folder, the run's `private.git`, `base/` and
   `result.json`, and other runs. Only the run's own `TMPDIR`, `XDG_DATA_HOME` and

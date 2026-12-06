@@ -192,10 +192,12 @@ the full instruction. `--json` gives the session id and tokens.
   The user's folder is untouched; a run cancelled before it started leaves no run
   folder. `session_stop` is always null: every run has its own private server.
 - `Operation not permitted` in a sandboxed `--verify` log (macOS) — the command wrote
-  outside the copy and the run's `tmp`: a cache in the home folder, or the Darwin user
-  temp folder (some Xcode and clang tools, a bare `mktemp` in `bash -lc`). Move the
-  cache into the project (an environment variable or a flag of the tool), or run the
-  check yourself after `apply`. Do not turn the sandbox off for it without asking the
+  outside the copy and the run's `tmp` (a cache in the home folder), or used a macOS
+  service the sandbox refuses (the keychain, the clipboard; the sandbox allows only
+  user-name lookups). `log show --last 10m --predicate 'eventMessage CONTAINS
+  "ds-worker"'` names what was refused. Move the cache into the project (an
+  environment variable or a flag of the tool), or run the check yourself after
+  `apply`. Do not turn the sandbox off for it without asking the
   user (see 3).
 
 Why the worker works this way, and its known limits:

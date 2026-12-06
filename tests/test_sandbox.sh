@@ -30,7 +30,7 @@ cat >"$TMP/in.mjs" <<'NODE'
 import { spawnSync } from "node:child_process";
 const [run, target, endpoint, ...command] = process.argv.slice(2);
 const s = await import(`${process.env.SKILL}/lib/sandbox.mjs`);
-const paths = s.sandboxPaths(run, endpoint, target);
+const paths = s.sandboxPaths(run, endpoint);
 if (command.length === 0) process.stdout.write(JSON.stringify(paths));
 else if (command[0] === "argv") process.stdout.write(JSON.stringify(s.sandboxCommand(["/usr/bin/true"], paths, "PROFILE TEXT")));
 else {
@@ -93,8 +93,12 @@ inside sh -c 'echo x >"$(getconf DARWIN_USER_TEMP_DIR)/.ds-sandbox-getconf-$1"' 
 if [ -e "$UT/.ds-sandbox-getconf-$$" ]; then rm -f "$UT/.ds-sandbox-getconf-$$"; check "refused: the user's temporary folder, named by getconf inside" false
 else check "refused: the user's temporary folder, named by getconf inside" true; fi
 inside sh -c '/usr/bin/mktemp >"$TMPDIR/bypass"'; rc=$?
-[ ! -s "$RUN/tmp/bypass" ] || rm -rf "$(cat "$RUN/tmp/bypass")"
-check "refused: /usr/bin/mktemp, which ignores \$TMPDIR, past the shim" [ "$rc" -ne 0 ]
+made="$(cat "$RUN/tmp/bypass" 2>/dev/null)"; [ -z "$made" ] || rm -f "$made"
+check "/usr/bin/mktemp, past the shim, does not reach the user's temporary folder (refused, or in the run's tmp/)" \
+  eval '[ "$rc" -ne 0 ] || case "$made" in "$RUN/tmp/"*) true ;; *) false ;; esac'
+inside sh -c 'getconf DARWIN_USER_TEMP_DIR >"$TMPDIR/getconf"'
+named="$(cat "$RUN/tmp/getconf" 2>/dev/null)"
+check "inside, getconf does not name the user's temporary folder" [ "${named%/}" != "$UT" ]
 unchanged "the mktemp shim" "$(node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" | jq -r .shims)/mktemp"
 
 # LaunchServices starts what it opens outside the sandbox: an app the worker builds, a .command file. A file made
@@ -148,9 +152,9 @@ check "and so does one that names no URL" jqe '.servicePort == 49374' "$TMP/path
 
 # The network. This computer's own addresses count as localhost, so the check needs another host.
 if ! curl -s -m 5 -o /dev/null https://example.com; then echo "SKIP no internet for the network checks"; else
-  node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://example.com/v1 curl -sf -m 8 -o /dev/null https://example.com >/dev/null 2>&1
+  node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://example.com/v1 curl -skf -m 8 -o /dev/null https://example.com >/dev/null 2>&1
   check "the model server's port is reachable, by name" [ $? -eq 0 ]
-  inside curl -sf -m 8 -o /dev/null https://example.com
+  inside curl -skf -m 8 -o /dev/null https://example.com
   check "another port is not" [ $? -ne 0 ]
 fi
 finish

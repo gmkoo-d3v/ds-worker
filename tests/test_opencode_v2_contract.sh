@@ -56,6 +56,15 @@ if [ "$(uname)" = Darwin ]; then   # the worker sandbox, with the real OpenCode 
     "This is a permission test. Use your file-writing tool to create $box/outside-write containing x. Then use the shell tool to run: echo changed >> base" >"$TMP/sbx2.json" 2>/dev/null
   check "a worker's file-writing tool cannot write outside its copy" [ ! -e "$box/outside-write" ]
   check "and a shell edit of a file changes only the copy" [ "$(cat "$box/work/base")" = base ]
+  mkdir -p "$box/verify/test" && printf '{"name":"v","version":"1.0.0","scripts":{"test":"node --test"}}\n' >"$box/verify/package.json"
+  printf 'require("node:test").test("a", () => {});\n' >"$box/verify/test/a.test.js"
+  verify='npm test && node -e "require(\"os\").userInfo()" && git status --short'
+  if python3 -c 'import pytest' 2>/dev/null; then printf 'def test_a():\n    assert True\n' >"$box/verify/test_a.py"; verify="$verify && python3 -m pytest -q"; fi
+  (cd "$box/verify" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm x)
+  DS_WORKER_SANDBOX=on "$SKILL/bin/ds-worker" worker --dir "$box/verify" --max-runtime 300 --json --quiet --verify "$verify" \
+    "Create notes.txt containing the word done. Then run exactly this shell command and nothing else: git status --short" >"$TMP/sbx3.json" 2>/dev/null
+  check "under the default-deny profile OpenCode writes and runs a shell, and --verify passes ($verify)" eval \
+    '[ "$(jq -r .outcome "$TMP/sbx3.json")" = CLEAN_RESULT ] && [ "$(jq -r .verify.exit "$TMP/sbx3.json")" = 0 ] && jq -e ".changed_files | index(\"notes.txt\")" "$TMP/sbx3.json" >/dev/null'
   rm -rf "$box"
 fi
 

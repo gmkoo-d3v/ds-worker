@@ -451,7 +451,7 @@ async function runWorker(options, stateDir, profile) {
         if (options.config.DS_WORKER_SANDBOX === "on") {
             let problem;
             try {
-                const paths = sandboxPaths(prepared.run, workerEndpoint(options.model, options.dir), prepared.target);
+                const paths = sandboxPaths(prepared.run, workerEndpoint(options.model, options.dir));
                 sandbox = { wrap: (command) => sandboxCommand(command, paths, profile), env: sandboxEnv(paths) };
                 problem = sandboxProblem(paths, profile);
             }

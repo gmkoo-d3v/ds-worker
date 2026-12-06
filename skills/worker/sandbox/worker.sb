@@ -1,46 +1,25 @@
-;; The worker sandbox: what `opencode run`, its agent check and `--verify` of a worker run may write and reach on
-;; macOS. ds-worker reads this file once when it starts and passes its text with -p, every parameter with -D
-;; (src/sandbox.mts). Writes and the network are whitelists: everything is denied first, then a few places are
-;; allowed back. Reading stays open. Where rules overlap, the later one wins.
-;; The user's temporary folder (DARWIN_USER_TEMP_DIR) is not writable: programs started later outside the sandbox
-;; load files from it (Bun's extracted .bun-*.dylib). $TMPDIR is the run's own tmp/, and a mktemp shim in the
-;; run's bin/, first on PATH, sends a bare `mktemp` there too.
 (version 1)
-(allow default)
-
-(deny file-write*)
-(allow file-write*
-  ;; the run's copy: what the worker is there to change
-  (subpath (param "WORK"))
-  ;; the run's own $TMPDIR, and OpenCode's data and state for this run (XDG_DATA_HOME, XDG_STATE_HOME). Its cache
-  ;; (~/.cache/opencode, programs and plugins that run later outside any sandbox) stays the user's, read only.
-  (subpath (param "TMP")) (subpath (param "OPENCODE"))
-  (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/"))
-
-;; The run folders (the pristine copy base/, private.git, the logs and result.json; other runs too) and the user's
-;; folder are not writable, also where they lie inside a folder allowed above.
-(deny file-write* (subpath (param "RUNS")) (subpath (param "TARGET")))
-;; Then the three places of this run that are the worker's own again.
-(allow file-write* (subpath (param "WORK")) (subpath (param "TMP")) (subpath (param "OPENCODE")))
-
-(deny network-outbound)
-(allow network-outbound
-  ;; OpenCode talks to its own server on this computer
-  (remote ip "localhost:*")
-  ;; the model server; Seatbelt accepts only * or localhost as a host, so this is the port alone
-  (remote ip (string-append "*:" (param "PORT")))
-  ;; name resolution, for an endpoint given by name (the resolver answers; the port rule above still decides)
-  (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
-;; OpenCode's background service runs outside any sandbox and runs agents for whoever asks it, without a password
-;; for some calls (measured). Both the port `opencode service status` names at the start of the run and 49374, its
-;; managed port, are closed, whatever that command says.
-(deny network-outbound
-  (remote ip (string-append "localhost:" (param "SERVICEPORT")))
-  (remote ip "localhost:49374"))
-
-;; Services that act for the worker outside this sandbox. LaunchServices starts what it opens (an app or a
-;; .command file the worker made, which carries no quarantine) as an ordinary program; cfprefsd writes
-;; ~/Library/Preferences, which other programs read later; an Apple event makes another program do the work.
-(deny lsopen)
-(deny user-preference-write)
-(deny appleevent-send)
+(deny default (with message "ds-worker"))
+(allow process-fork)
+(allow process-exec)
+(allow file-read*)
+(allow file-map-executable)
+(allow sysctl-read)
+(allow signal (target same-sandbox))
+(allow ipc-posix-sem)
+(allow file-write* (subpath (param "WORK")))
+(allow file-write* (subpath (param "TMP")))
+(allow file-write* (subpath (param "OPENCODE")))
+(allow file-write* (literal "/dev/null"))
+(allow file-write* (literal "/dev/tty"))
+(allow file-write* (regex #"^/dev/fd/"))
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote ip (string-append "*:" (param "PORT"))))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))))
+(deny network-outbound (remote ip "localhost:49374"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(deny mach-lookup (global-name "com.apple.logd") (with no-log))
+(deny mach-lookup (global-name "com.apple.system.notification_center") (with no-log))
+(deny file-write-data (literal "/dev/dtracehelper") (with no-log))

@@ -119,7 +119,7 @@ kill "$s1" "$s2" 2>/dev/null; wait "$s1" "$s2" 2>/dev/null; export STUB_RUN=""
 export STUB_RUN=""
 ds worker --json --quiet --verify 'touch "$BOX/outside2"' x
 check "--verify runs in the sandbox too" [ "$RC" -eq 5 -a ! -e "$BOX/outside2" ]
-export STUB_RUN='curl -s -m 5 -o /dev/null https://example.com; echo "rc=$?" >"$TMPDIR/net"'
+export STUB_RUN='curl -sk -m 5 -o /dev/null https://example.com; echo "rc=$?" >"$TMPDIR/net"'
 ds worker --json --quiet x
 check "the worker reaches only the model server's port" eval '[ -n "$(seen net)" ] && [ "$(seen net)" != rc=0 ]' 
 export STUB_RUN=""
@@ -163,8 +163,9 @@ check "but not the pristine copy, the private repository, the run folder or anot
    [ "$(cat "$(run_dir)/base/a")" = 1 ] && [ ! -e "$DS_STATE_DIR/runs/older/planted" ] && jq -e .outcome "$(run_dir)/result.json" >/dev/null'
 check "nor the user's folder" [ ! -e "$PROJ/planted" -a "$(cat "$PROJ/a")" = 1 ]
 bypass="$(seen bypass)"
-check "nor the user's temporary folder (a Bun library planted there; /usr/bin/mktemp past the shim)" [ ! -e "$PLANT" -a -z "$bypass" ]
-rm -f "$PLANT"; [ -z "$bypass" ] || rm -rf "$bypass"
+check "nor the user's temporary folder (a Bun library planted there; /usr/bin/mktemp past the shim)" \
+  eval '[ ! -e "$PLANT" ] && case "$bypass" in "" | "$(run_dir)/tmp/"*) true ;; *) false ;; esac'
+rm -f "$PLANT"; [ -z "$bypass" ] || rm -f "$bypass"
 export STUB_RUN=""
 
 before="$(worker_runs)"; rm -f "$TMP/opencode.calls"; outer worker --json --quiet x

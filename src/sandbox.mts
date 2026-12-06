@@ -1,12 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { opencode as runOpencode } from "./opencode-cli.mts";
 import { providerBaseUrl } from "./direct-call.mts";
 
-export type SandboxPaths = { work: string; tmp: string; opencode: string; shims: string; run: string; target: string;
-  modelPort: number; servicePort: number };
+export type SandboxPaths = { work: string; tmp: string; opencode: string; shims: string; run: string; modelPort: number;
+  servicePort: number };
 
 const LAUNCHER = "/usr/bin/sandbox-exec";
 const MANAGED_SERVICE_PORT = 49374;
@@ -65,7 +65,7 @@ function servicePort(): number {
   return status.ok && Number.isInteger(port) && port > 0 && port < 65536 ? port : MANAGED_SERVICE_PORT;
 }
 
-export function sandboxPaths(run: string, endpoint: string, target: string): SandboxPaths {
+export function sandboxPaths(run: string, endpoint: string): SandboxPaths {
   const url = new URL(endpoint);
   return {
     work: realpathSync.native(join(run, "work")),
@@ -73,15 +73,14 @@ export function sandboxPaths(run: string, endpoint: string, target: string): San
     opencode: realpathSync.native(join(run, "opencode")),
     shims: shims(run),
     run: realpathSync.native(run),
-    target: realpathSync.native(target),
     modelPort: Number(url.port) || (url.protocol === "https:" ? 443 : 80),
     servicePort: servicePort(),
   };
 }
 
 export function sandboxCommand(command: string[], paths: SandboxPaths, profile: string): string[] {
-  const params = { WORK: paths.work, TMP: paths.tmp, OPENCODE: paths.opencode, RUNS: dirname(paths.run),
-    TARGET: paths.target, PORT: String(paths.modelPort), SERVICEPORT: String(paths.servicePort) };
+  const params = { WORK: paths.work, TMP: paths.tmp, OPENCODE: paths.opencode, PORT: String(paths.modelPort),
+    SERVICEPORT: String(paths.servicePort) };
   return [LAUNCHER, ...Object.entries(params).flatMap(([key, value]) => ["-D", `${key}=${value}`]), "-p", profile, ...command];
 }
 

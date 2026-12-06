@@ -216,7 +216,7 @@ Read this section before you give `worker` real work.
 
 - They can write only the worker's copy, the run's `tmp` and OpenCode folders, and a few devices such as `/dev/null`.
 - They can connect only to this computer and to the model server's port. Any host on that port is reachable. If ds-worker cannot find the model server's address, the port is 443, which opens most of the web.
-- They cannot reach OpenCode's background service, open apps, write preferences or send Apple events.
+- Of the macOS services they can use only the one that looks up user names. They cannot reach OpenCode's background service, open apps, write preferences, send Apple events, use the clipboard, Shortcuts or the keychain, or stop programs outside the sandbox.
 - They can read what you can read, including the `.env` in the copy.
 
 Keep the sandbox on. With it, the worker cannot write your folder or the run's record that `apply` trusts.
@@ -256,7 +256,7 @@ Run `ds-doctor` first. It names what is missing. When a row says to run `./insta
 | `is not listed by opencode debug agents` | Run `./install.sh`. If the message stays, run the same `ds-worker` command from your own terminal. If it works there, your coding agent's own sandbox stops OpenCode. |
 | `has more permissions here than its role allows` | Run `./install.sh`. If the message stays, look for an agent with the same name in the project. |
 | exit 3 with `SANDBOX_NOT_APPLIED` (macOS) | Read the message. Most often your agent's own sandbox is the cause, because macOS cannot start a sandbox inside another one. Run `ds-worker` outside it. If the refusal came at `--verify`, the worker has already run in the copy. Your folder is untouched. |
-| `Operation not permitted` in a `--verify` log | The sandbox refused something the test did, often a write outside the copy, such as a cache in your home folder or the macOS user temp folder. Point the cache into the project, or leave the test out. Then run the worker again. Run that test yourself after `apply`. |
+| `Operation not permitted` in a `--verify` log | The sandbox refused something the test did, often a write outside the copy, such as a cache in your home folder, or a macOS service, such as the keychain. `log show --last 10m --predicate 'eventMessage CONTAINS "ds-worker"'` names what was refused. Point the cache into the project, or leave the test out. Then run the worker again. Run that test yourself after `apply`. |
 | `--verify` cannot fetch a private git dependency | The worker and the test get no `GIT_*` variables, such as `GIT_SSH_COMMAND` or `GIT_ASKPASS`. Run the worker again without that test, and run the test yourself after `apply`. |
 | a sandboxed `worker` with a hosted model cannot log in (macOS) | Each worker run starts OpenCode with empty data, so a login from `opencode auth login` is not there. This is untested. Give the key in `opencode.jsonc` as `"apiKey": "{env:MY_KEY}"`. The worker's commands and the test can read that variable too, so use a key made only for this. |
 | exit 4 | Ask again. For `explorer`, `reviewer` or `critic` you can continue the session with `--session <id>`. |

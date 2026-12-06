@@ -255,6 +255,45 @@ in half.
 
 Only a `CLEAN_RESULT` run is applied (see above).
 
+## The sandbox profile, rule by rule (macOS)
+
+`skills/worker/sandbox/worker.sb` denies everything, then allows one thing per line.
+The allowances are what the agent check, `opencode run` and `--verify` were measured
+to need on 2026-12-07 (macOS 27.2, OpenCode 2.4.5 with the local model, git, `npm
+test`, `python3 -m pytest`, the usual shell tools). The refusals were read from the
+system log; an allowance that a run used but did not need was removed (`file-ioctl`
+on `/dev/null`, free disk space, process facts: runs passed without them). No
+`ioctl` on a file or device is allowed, so a program cannot type into a terminal with
+TIOCSTI. What the sandbox does, and its limits, is in
+`opencode-cli.md` ("The worker sandbox"). `tests/test_sandbox_default_deny.sh` fails
+when a line of the profile has no reason below, or a reason names a line the profile
+lacks.
+
+- `(deny default (with message "ds-worker"))` — everything not allowed below is refused, macOS services nobody has examined included; each refusal is logged with the word ds-worker.
+- `(allow process-fork)` — shells, git and test runners start other programs.
+- `(allow process-exec)` — the same; what they start stays in this sandbox (macOS refuses set-user-ID programs such as `ps` and `sudo` in any sandbox).
+- `(allow file-read*)` — reads stay open: the copy, the tools and their libraries (see the limits in `opencode-cli.md`).
+- `(allow file-map-executable)` — programs load libraries and native modules from wherever they can read them.
+- `(allow sysctl-read)` — runtimes read the system's facts (processor count, memory, OS version) at start.
+- `(allow signal (target same-sandbox))` — a program may stop what it started, never a program outside the sandbox (the supervising agent, ds-worker, the user's apps).
+- `(allow ipc-posix-sem)` — Python's `multiprocessing` (Pool, Lock, Queue) needs named semaphores; a semaphore carries no data.
+- `(allow file-write* (subpath (param "WORK")))` — the copy, which the worker is there to change.
+- `(allow file-write* (subpath (param "TMP")))` — the run's own `$TMPDIR`.
+- `(allow file-write* (subpath (param "OPENCODE")))` — OpenCode's data and state for this run (`XDG_DATA_HOME`, `XDG_STATE_HOME`).
+- `(allow file-write* (literal "/dev/null"))` — programs throw output away there.
+- `(allow file-write* (literal "/dev/tty"))` — programs that print to their terminal; kept from the earlier profile (a limit, see `opencode-cli.md`).
+- `(allow file-write* (regex #"^/dev/fd/"))` — `/dev/fd/N` reopens a descriptor the program already holds (`/dev/stdout`, a shell's `>(...)`); the kernel keeps its mode.
+- `(allow network-bind network-inbound (local ip "localhost:*"))` — OpenCode's own server, and servers that tests start, listen on this computer.
+- `(allow network-outbound (remote ip "localhost:*"))` — OpenCode talks to its own server, on a port that cannot be chosen.
+- `(allow network-outbound (remote ip (string-append "*:" (param "PORT"))))` — the model server; Seatbelt accepts only `*` or `localhost` as a host, so this is the port alone.
+- `(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))` — name resolution, for an endpoint given by name; the port rule above still decides.
+- `(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))))` — OpenCode's background service runs outside any sandbox and runs agents for whoever asks it.
+- `(deny network-outbound (remote ip "localhost:49374"))` — its managed port, whatever `opencode service status` says.
+- `(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))` — user and group names (`id`, `ls -l`, Node's `os.userInfo()`, which throws without it); the only Mach service the worker needs, and it only answers lookups.
+- `(deny mach-lookup (global-name "com.apple.logd") (with no-log))` — every program asks for the system log at start; refused without a log line, so the log shows the refusals that matter.
+- `(deny mach-lookup (global-name "com.apple.system.notification_center") (with no-log))` — the same for darwin notifications.
+- `(deny file-write-data (literal "/dev/dtracehelper") (with no-log))` — the same for the DTrace probes that programs register at start.
+
 ## Known limits
 
 - **Parent folders between check and write.** Node has no `openat`. apply checks each
