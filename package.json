@@ -8,6 +8,7 @@
   },
   "devDependencies": {
     "@types/node": "^18.19.130",
+    "fast-check": "^4.11.0",
     "typescript": "^7.0.2"
   }
 }

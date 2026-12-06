@@ -31,3 +31,5 @@ node_modules/
 
 # scratch files of agents that run a plan
 .superpowers/
+tools/
+tests/unit/.build/

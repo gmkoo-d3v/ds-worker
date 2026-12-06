@@ -152,7 +152,6 @@ fi
 
 # Capture: what the worker changed in work/, read without ever trusting work/.git.
 CAP="${CAPTURE_LIB:-$SKILL/lib/capture.mjs}"
-cap_js() { node --input-type=module -e "import * as c from '$CAP'; $1"; }
 # prep_run NAME: copies $TMP/NAME.src to the run's base/, base/ to work/, and keeps the scan of work/.
 prep_run() {
   R="$TMP/run-$1"; W="$R/work"; mkdir -p "$R"
@@ -261,10 +260,6 @@ check "inherited GIT_CONFIG_COUNT: capture runs no filter, external diff or text
 check "inherited GIT_CONFIG_COUNT: the patch is the same as without it" test "$(jq -r .sha256 <<<"$RES")" = "$(jq -r .sha256 <<<"$PLAIN")"
 check "inherited GIT_CONFIG_COUNT: changed is the same as without it" res_is '.changed == [".gitattributes","f"]'
 
-ENVJ="$(env GIT_DIR=/x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c GIT_CONFIG_PARAMETERS="'a.b'='c'" GIT_EXTERNAL_DIFF=/x DS_KEEP=1 \
-  node --input-type=module -e "import * as c from '$CAP'; const e = c.cleanGitEnv();
-    console.log(JSON.stringify([Object.keys(e).filter(k => k.startsWith('GIT_')).sort().map(k => k + '=' + e[k]), e.DS_KEEP]))")"
-check "cleanGitEnv keeps only its own four GIT_ variables and the rest of the environment" test "$ENVJ" = '[["GIT_ATTR_NOSYSTEM=1","GIT_CONFIG_COUNT=0","GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1"],"1"]'
 mkdir "$TMP/g.git"
 GJ="$(cd "$TMP/hd.src" && env GIT_DIR="$TMP/run-hd/work/.git" node --input-type=module -e "import * as c from '$CAP';
   const g = (a) => c.git('$TMP/g.git', a).stdout.trim(); g(['init', '-q', '--bare']);
@@ -283,15 +278,4 @@ check "a directory replaced by a link to outside: changed is the link and the fi
 check "a directory replaced by a link to outside: nothing is read through the link" bash -c "test -s '$R/change.patch' && ! grep -q secret '$R/change.patch'"
 check "a .GIT directory is left out as repository metadata" excluded_as .GIT/config "repository metadata"
 
-FL="$(cap_js "console.log(JSON.stringify(['.gitattributes', 'sub/.gitmodules', 'a/b/.gitignore', '.GitAttributes', '.git‌attributes',
-  '.github/workflows/ci.yml', '.github/actions/x/action.yml', '.opencode/agent/a.md', 'x/.opencode/y', 'opencode.json', 'sub/opencode.jsonc',
-  '.envrc', 'sub/.envrc', '.vscode/settings.json', '.idea/workspace.xml', 'package.json', 'pkg/package.json', 'Package.JSON',
-  'package.j\u017fon', '.v\u017fcode/tasks.json', 'opencode.j\u017fon', 'opencode.j\u017fonc', '.hu\u017f\u212ay/pre-commit',
-  '.claude/settings.json', 'sub/.claude/settings.local.json', '.CLAUDE/hooks/x.sh', '.mcp.json', 'sub/.mcp.json', '.husky/pre-commit', '.hus\u212ay/pre-push',
-  '.pre-commit-config.yaml', 'sub/.Pre-Commit-Config.yaml', '.npmrc', 'pkg/.npmrc', '.NPMRC',
-  'CLAUDE.md', 'sub/claude.md', 'CLAUDE.local.md', 'AGENTS.md', 'pkg/Agents.MD', '.cursor/rules/a.mdc', 'x/.Cursor/mcp.json',
-  '.yarnrc.yml', 'pkg/.yarnrc.yml', '.pnpmfile.cjs', 'mise.toml', 'sub/.mise.toml', '.devcontainer/devcontainer.json', 'x/.devcontainer/Dockerfile'].filter(p => !c.isFlagged(p))))")"
-check "isFlagged: every D7 path (with .claude, .mcp.json, .husky, .pre-commit-config.yaml, .npmrc, CLAUDE.md, CLAUDE.local.md, AGENTS.md, .cursor, .yarnrc.yml, .pnpmfile.cjs, mise.toml, .mise.toml, .devcontainer), at any depth and in any case, long s and Kelvin sign included, is flagged (missed: $FL)" test "$FL" = '[]'
-NF="$(cap_js "console.log(JSON.stringify(['src/a.ts', 'README.md', 'docs/github.md', 'package-lock.json', 'opencode.md', 'gitx', 'a/.vscodex/b', 'x.envrc', 'my.git', 'claude/x', 'mcp.json', '.husky.md', 'npmrc', 'pre-commit-config.yaml', 'claude.mdx', 'agents/x.md', 'cursor/x', 'yarnrc.yml', 'mise.json', 'devcontainer/x'].filter(p => c.isFlagged(p))))")"
-check "isFlagged: ordinary paths are not flagged (wrongly flagged: $NF)" test "$NF" = '[]'
 finish
