@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import fc from "fast-check";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -89,3 +90,19 @@ test("config.example and KEYS name the same keys", () =>
     const example = [...readFileSync(EXAMPLE, "utf8").matchAll(/^#(DS_[A-Z_]+)=/gm)].map((m) => m[1]).sort();
     assert.deepEqual(example, [...c.KEYS].sort());
   }));
+
+test("property: a quoted value comes back exactly, whatever it holds besides its quote and a newline", async () => {
+  const value = fc.string({ maxLength: 20 }).filter((s) => !/["\n\r]/.test(s));
+  const cases = fc.sample(value, 300);
+  for (const v of cases) {
+    await withConfig(`DS_MODEL="${v}" # note\n`, {}, (c) => assert.equal(c.loadConfig().DS_MODEL, v, JSON.stringify(v)));
+  }
+});
+
+test("property: an unquoted value is trimmed and loses a trailing ' # comment', and nothing else", async () => {
+  const word = fc.string({ minLength: 1, maxLength: 12 }).filter((s) => !/[\s#"'\n]/.test(s));
+  const cases = fc.sample(fc.tuple(word, fc.constantFrom("", " # c", "\t# c", "   ")), 300);
+  for (const [v, tail] of cases) {
+    await withConfig(`DS_MODEL=  ${v}${tail}\n`, {}, (c) => assert.equal(c.loadConfig().DS_MODEL, v, JSON.stringify([v, tail])));
+  }
+});
