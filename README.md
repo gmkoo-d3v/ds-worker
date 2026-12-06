@@ -45,7 +45,7 @@ Tell your agent what to hand off, in your own words:
 
 You need:
 
-- macOS or Linux. Windows is not supported.
+- macOS or Linux only. Windows is not supported.
 - [OpenCode](https://opencode.ai) v2. ds-worker is tested with v2.4.5.
 - [Node.js](https://nodejs.org) 18 or newer. Check with `node --version`. Ubuntu 22.04 ships Node.js 12, which is too old.
 - `git` and `curl`.

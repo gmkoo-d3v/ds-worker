@@ -45,7 +45,7 @@ worker의 명령은 내 권한으로 실행됩니다. macOS에서는 샌드박�
 
 필요한 것:
 
-- macOS 또는 Linux. Windows는 지원하지 않습니다.
+- macOS 또는 Linux만 지원. Windows는 지원하지 않습니다.
 - [OpenCode](https://opencode.ai) v2. ds-worker는 v2.4.5로 시험했습니다.
 - [Node.js](https://nodejs.org) 18 이상. `node --version`으로 확인하세요. Ubuntu 22.04에 들어 있는 Node.js 12는 너무 오래되었습니다.
 - `git`과 `curl`.
