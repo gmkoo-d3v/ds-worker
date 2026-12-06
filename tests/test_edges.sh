@@ -100,6 +100,16 @@ mkfifo "$TMP/config-fifo"; DS_CONFIG="$TMP/config-fifo" "$SKILL/bin/ds-doctor" -
 for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
 if kill -0 "$pid" 2>/dev/null; then kill "$pid"; check "a settings file that is a pipe is not waited on" false
 else check "a settings file that is a pipe is not waited on" grep -q 'DS_MODEL ' "$TMP/out"; fi
+mkdir -p "$TMP/locked"; echo DS_MODEL=x/y >"$TMP/locked/config"; chmod 000 "$TMP/locked"
+DS_CONFIG="$TMP/locked/config" "$SKILL/bin/ds-doctor" --config >"$TMP/out" 2>"$TMP/err"; rc=$?
+check "ds-doctor --config with a settings file in a folder it cannot enter: no stack trace" \
+  eval '[ "$rc" -eq 0 ] && ! grep -qE "at file://|Node.js v" "$TMP/err"'
+chmod 755 "$TMP/locked"
+mkfifo "$TMP/inst-fifo"; HOME="$TMP/fifohome" DS_CONFIG="$TMP/inst-fifo" "$ROOT/install.sh" --model local/m >"$TMP/out" 2>"$TMP/err" & pid=$!
+for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+if kill -0 "$pid" 2>/dev/null; then kill "$pid"; check "install.sh on a settings file that is a pipe refuses, it does not wait" false
+else wait "$pid"; rc=$?; check "install.sh on a settings file that is a pipe refuses, it does not wait" \
+  eval '[ "$rc" -ne 0 ] && [ "$(wc -l <"$TMP/err")" -eq 1 ] && grep -q "is not a regular file" "$TMP/err"'; fi
 INST="$TMP/inst"; mkdir -p "$INST/home"; cp -R "$ROOT/install.sh" "$ROOT/skills" "$INST/"
 ln -s "$INST" "$TMP/current"
 HOME="$INST/home" XDG_CONFIG_HOME="$INST/home/.config" DS_CONFIG="$INST/home/.config/ds-worker/config" "$TMP/current/install.sh" >/dev/null 2>&1

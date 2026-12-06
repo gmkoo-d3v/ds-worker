@@ -17,6 +17,10 @@ check "the last non-empty line wins, quotes and a comment are removed" [ "$(valu
 check "provider/model#high keeps its #high"           [ "$(value DS_MODEL)" = 'provider/model#high' ]
 check "DS_MODEL is not confused with DS_MODEL_CRITIC" [ "$(value DS_MODEL_CRITIC)" = other/model ]
 
+printf 'DS_STATE_DIR="/x/project #2/state" # note\n' >"$TMP/config"
+check "a quoted value keeps its # and spaces, and a note after the quote is dropped" \
+  eval 'DS_CONFIG="$TMP/config" "$SKILL/bin/ds-doctor" --config | grep -q "DS_STATE_DIR  */x/project #2/state  *config file"'
+
 printf 'DS_STATE_DIR=~/state\n' >"$TMP/config"
 check "~ in DS_STATE_DIR becomes \$HOME"              [ "$(value DS_STATE_DIR)" = "$HOME/state" ]
 

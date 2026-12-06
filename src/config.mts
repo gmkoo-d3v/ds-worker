@@ -6,12 +6,22 @@ export type Key = (typeof KEYS)[number];
 const HOME = process.env.HOME ?? "";
 export const configPath = process.env.DS_CONFIG || `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/ds-worker/config`;
 
+function parseValue(raw: string): string {
+  const value = raw.trim();
+  const quote = value[0];
+  if (quote === '"' || quote === "'") {
+    const end = value.indexOf(quote, 1);
+    if (end > 0) return value.slice(1, end);
+  }
+  return value.replace(/\s#.*/, "").trim();
+}
+
 export function fileValue(key: Key): string {
   const text = readIfFile(configPath);
   if (text === null) return "";
   const line = new RegExp(`^\\s*${key}\\s*=(.*)`);
   return text.toString("utf8").split("\n")
-    .map((text) => (line.exec(text)?.[1] ?? "").replace(/\s#.*/, "").trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1"))
+    .map((text) => parseValue(line.exec(text)?.[1] ?? ""))
     .filter(Boolean).at(-1) ?? "";
 }
 

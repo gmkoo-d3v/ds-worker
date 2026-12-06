@@ -117,7 +117,7 @@ Run `ds-doctor` first. It names what is missing.
 
 ## Settings
 
-Settings are in `~/.config/ds-worker/config`. An environment variable with the same name wins for one call. `ds-doctor --config` shows the values in effect. The file is read, never run: a line is `KEY=value`, taken literally.
+Settings are in `~/.config/ds-worker/config`. An environment variable with the same name wins for one call. `ds-doctor --config` shows the values in effect. The file is read, never run: a line is `KEY=value`; spaces around the value and a trailing ` # comment` are dropped; quotes keep `#` and spaces.
 
 | Setting | Default | Meaning |
 |---|---|---|

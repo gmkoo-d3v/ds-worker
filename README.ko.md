@@ -117,7 +117,7 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 
 ## 설정
 
-설정은 `~/.config/ds-worker/config`에 있습니다. 한 번만 바꾸려면 같은 이름의 환경변수를 쓰세요. 지금 적용된 값은 `ds-doctor --config`로 봅니다. 이 파일은 읽기만 하고 실행하지 않습니다. 한 줄이 `KEY=value` 하나이고, 값은 적힌 그대로 씁니다.
+설정은 `~/.config/ds-worker/config`에 있습니다. 한 번만 바꾸려면 같은 이름의 환경변수를 쓰세요. 지금 적용된 값은 `ds-doctor --config`로 봅니다. 이 파일은 읽기만 하고 실행하지 않습니다. 한 줄이 `KEY=value` 하나이고, 값 앞뒤의 공백과 뒤에 붙은 ` # 주석`은 버립니다. 따옴표로 감싸면 `#`과 공백이 그대로 남습니다.
 
 | 설정 | 기본값 | 뜻 |
 |---|---|---|

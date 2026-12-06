@@ -2,13 +2,23 @@ import { readIfFile } from "./io.mjs";
 export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR", "DS_WORKER_SANDBOX"];
 const HOME = process.env.HOME ?? "";
 export const configPath = process.env.DS_CONFIG || `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/ds-worker/config`;
+function parseValue(raw) {
+    const value = raw.trim();
+    const quote = value[0];
+    if (quote === '"' || quote === "'") {
+        const end = value.indexOf(quote, 1);
+        if (end > 0)
+            return value.slice(1, end);
+    }
+    return value.replace(/\s#.*/, "").trim();
+}
 export function fileValue(key) {
     const text = readIfFile(configPath);
     if (text === null)
         return "";
     const line = new RegExp(`^\\s*${key}\\s*=(.*)`);
     return text.toString("utf8").split("\n")
-        .map((text) => (line.exec(text)?.[1] ?? "").replace(/\s#.*/, "").trim().replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1"))
+        .map((text) => parseValue(line.exec(text)?.[1] ?? ""))
         .filter(Boolean).at(-1) ?? "";
 }
 function defaultValue(key) {

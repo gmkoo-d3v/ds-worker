@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, fileValue } from "./config.mjs";
-import { onPath } from "./io.mjs";
+import { onPath, readIfFile } from "./io.mjs";
 const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills/worker");
 const HOME = process.env.HOME ?? "";
@@ -168,6 +168,8 @@ try {
         else
             console.log(`KEPT ${old}: retired, but edited since it was installed`);
     }
+    if (existsSync(configPath) && readIfFile(configPath) === null)
+        die(`${configPath} is not a regular file`);
     if (!existsSync(configPath)) {
         mkdirSync(dirname(configPath), { recursive: true });
         copyFileSync(join(SKILL, "config.example"), configPath);
@@ -178,8 +180,8 @@ try {
         if (value === "")
             continue;
         const drop = new RegExp(`^\\s*${key}\\s*=`);
-        const rest = readFileSync(configPath, "latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
-        put(realpathSync(configPath), Buffer.from(`${rest}\n${key}=${value}\n`, "latin1"));
+        const rest = (readIfFile(configPath) ?? Buffer.alloc(0)).toString("latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
+        put(realpathSync(configPath), Buffer.concat([Buffer.from(`${rest}\n`, "latin1"), Buffer.from(`${key}=${value}\n`, "utf8")]));
     }
     if (fileValue("DS_MODEL") === "")
         console.log("next: ./install.sh --model <provider/model>   (`opencode models` lists them)");

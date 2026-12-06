@@ -19,6 +19,13 @@ install --model local/new; check "a second install changes only what it was aske
   [ "$(grep -cE '^DS_MODEL=local/new$|^DS_MODEL_CRITIC=other/two$|^DS_IDLE_TIMEOUT=77$' "$CONF")" = 3 ]
 check "an unchanged agent is not backed up" [ -z "$(find "$HOME" -name '*.bak.*')" ]
 
+printf '# caf\351\nDS_MODEL=local/old\nDS_IDLE_TIMEOUT=77\n' >"$CONF"
+install --model 'local/모델'
+check "a model name that is not ASCII is written as UTF-8" \
+  eval '"$SKILL/bin/ds-doctor" --config | grep -q "DS_MODEL  *local/모델"'
+check "and the other lines of the file keep their bytes" \
+  cmp -s "$CONF" <(printf '# caf\351\nDS_IDLE_TIMEOUT=77\nDS_MODEL=local/모델\n')
+
 chmod 600 "$CONF"; install --model local/new; check "a private config file stays private" [ "$(ls -l "$CONF" | cut -c1-10)" = -rw------- ]
 rm "$HOME/.local/bin/ds-worker"; echo mine >"$HOME/.local/bin/ds-worker"
 install; check "a real file in place of a command is backed up" grep -q mine "$HOME"/.local/bin/ds-worker.bak.*

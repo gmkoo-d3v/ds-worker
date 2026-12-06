@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,8 +19,9 @@ else {
         const { value, source } = setting(key);
         console.log(`  ${key.padEnd(20)} ${value.padEnd(32)} ${source}`);
     }
-    if (statSync(configPath, { throwIfNoEntry: false })?.isFile()) {
-        const found = readFileSync(configPath, "utf8").split("\n")
+    const configText = readIfFile(configPath);
+    if (configText !== null) {
+        const found = configText.toString("utf8").split("\n")
             .map((line) => /^\s*(DS_[A-Z_]*)\s*=.*/.exec(line)?.[1])
             .filter((key) => key !== undefined);
         for (const key of [...new Set(found)].sort()) {
