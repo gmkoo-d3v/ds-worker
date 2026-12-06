@@ -11,7 +11,7 @@ type Side = { mode: string; oid: string } | null;
 type Change = { path: string; before: Side; after: Side };
 type Current = { kind: "none" } | { kind: "blocked" } | { kind: "other" } | { kind: "blob"; mode: string; oid: string };
 type Plan = { writes: Change[]; deletes: Change[]; blobs: Map<string, Buffer> };
-type Record = { outcome: unknown; patch_sha256: unknown; changed_files: unknown; base_tree: unknown; work_tree: unknown; target: unknown };
+type Record = { outcome: unknown; ignored: unknown; patch_sha256: unknown; changed_files: unknown; base_tree: unknown; work_tree: unknown; target: unknown };
 
 const MODES = new Set(["100644", "100755", "120000"]);
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -316,6 +316,17 @@ export function applyRun(run: string, target: string, allowFlagged: boolean, sta
   }
 }
 
+function skipped(run: string): string {
+  let ignored: unknown;
+  try {
+    ignored = readRecord(run).ignored;
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(ignored) || ignored.length === 0) return "";
+  return `\nnot applied, because the user's ignore rules match them (the run's ignored):${listing(ignored.map(String))}`;
+}
+
 function applyLocked(run: string, target: string, allowFlagged: boolean): Applied {
   let plan: Plan;
   try {
@@ -323,6 +334,7 @@ function applyLocked(run: string, target: string, allowFlagged: boolean): Applie
   } catch (error) {
     return { code: 2, written: [], message: `${text(error)}; nothing was written` };
   }
+  const ignored = skipped(run);
   const written: string[] = [];
   try {
     for (const change of plan.writes) {
@@ -338,7 +350,7 @@ function applyLocked(run: string, target: string, allowFlagged: boolean): Applie
   }
   const left = ["base", "work"].flatMap((name) => removeRun(join(run, name)));
   const warning = left.length === 0 ? "" : `\nwarning: the change is applied, but these could not be removed from the run folder (remove them by hand; chflags nouchg first if one is locked):${listing(left)}`;
-  return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${warning}` };
+  return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${ignored}${warning}` };
 }
 
 export function applyNamed(stateDir: string, arg: string, cwd: string, allowFlagged: boolean): Applied {

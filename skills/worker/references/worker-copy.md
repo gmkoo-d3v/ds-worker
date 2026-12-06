@@ -124,7 +124,13 @@ when the run starts. ds-worker runs `git check-ignore --no-index --stdin -z` wit
 `--git-dir=private.git --work-tree=base` and `core.excludesFile=/dev/null`, so the
 result depends neither on `work/` (a worker that adds `*.py` to its `.gitignore` does
 not hide its `.py` change; that `.gitignore` change is flagged) nor on the user's global
-ignore file. A source outside git has no ignore rules: everything is in the patch. Folders are not
+ignore file. A source outside git has no ignore rules: everything is in the patch.
+Each path is sent as `./<path>`: check-ignore reads its input as pathspecs, so a file
+named `:!y.js` failed the capture ("pathspec magic not supported") and `:build/x.js`
+was matched as `build/x.js` (found in review). A path whose folder in `base/` is a link
+or a file is not sent at all (git refuses a path "beyond a symbolic link"); it is not
+ignored, and is captured like any other change. `apply`'s success message lists the
+`ignored` paths it did not write. Folders are not
 listed: an empty folder the worker made is not captured. A path git refuses to store
 (a name it treats as its own metadata) is moved to `excluded`.
 

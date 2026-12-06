@@ -167,6 +167,8 @@ check "and listed in ignored, from .gitignore and from info/exclude, written by 
   [ "$(field '.ignored | tojson')" = '["__pycache__/x.pyc","node_modules/m/index.js"]' -a "$(jq -c .ignored "$(folder)/result.json")" = '["__pycache__/x.pyc","node_modules/m/index.js"]' ]
 ds apply "$(field .run)"
 check "apply writes the change but not the ignored files" eval '[ "$RC" -eq 0 ] && [ -e kept ] && [ ! -e node_modules ] && [ ! -e __pycache__ ]'
+check "and its message lists the ignored files it did not write" \
+  eval 'grep -q "^not applied, because the user.s ignore rules match them" <<<"$OUT" && grep -qxF "  node_modules/m/index.js" <<<"$OUT" && grep -qxF "  __pycache__/x.pyc" <<<"$OUT"'
 rm -f kept
 STUB_RUN='mkdir -p node_modules/m; echo x >node_modules/m/index.js' ds worker --json x
 check "the summary names the ignored files" grep -qF "ignored (not in the patch, not applied)=node_modules/m/index.js" "$TMP/stderr"
@@ -174,6 +176,20 @@ echo 'print(1)' >a.py; git add a.py; git commit -qm py
 work 'printf "*.py\n" >>.gitignore; echo "print(2)" >a.py'
 check "a worker that adds *.py to .gitignore in its copy does not get its .py change skipped" \
   [ "$(field '[.changed_files, .ignored, .flagged] | tojson')" = '[[".gitignore","a.py"],[],[".gitignore"]]' ]
+# Each changed path goes to git check-ignore as ./<path>, so a name is never read as a pathspec, and a path past a
+# link or a file in base/ is not sent at all: it is captured like any other change.
+mkdir realdir; echo r >realdir/r; ln -s realdir lnk; echo f >pf
+work 'rm lnk; mkdir lnk; echo h >lnk/h; rm pf; mkdir pf; echo x >pf/x'
+check "a folder made where base/ has a link or a file: captured, not FAILED" \
+  [ "$RC" -eq 0 -a "$(field '[.changed_files, .ignored] | tojson')" = '[["lnk","lnk/h","pf","pf/x"],[]]' ]
+rm -rf realdir lnk pf
+work 'for n in ":!y.js" ":(icase)A.js" ":(attr:x)A.js"; do echo 1 >"$n"; done'
+check "names that look like pathspec magic are taken literally: captured, not FAILED" \
+  [ "$RC" -eq 0 -a "$(field '[.changed_files, .ignored] | tojson')" = '[[":!y.js",":(attr:x)A.js",":(icase)A.js"],[]]' ]
+printf '/build/\n' >>.git/info/exclude
+work 'mkdir -p :build build; echo 1 >:build/x.js; echo 1 >build/x.js'
+check "a :build folder is not mistaken for build/ under /build/, which is ignored" \
+  [ "$RC" -eq 0 -a "$(field '[.changed_files, .ignored] | tojson')" = '[[":build/x.js"],["build/x.js"]]' ]
 mkdir -p "$TMP/plainig"; printf 'skip/\n' >"$TMP/plainig/.gitignore"
 work 'mkdir skip; echo 1 >skip/f' --dir "$TMP/plainig"
 check "outside a repository there are no ignore rules: everything is in the patch" [ "$(field '[.changed_files, .ignored] | tojson')" = '[["skip/f"],[]]' ]

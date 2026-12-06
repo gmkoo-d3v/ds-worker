@@ -128,7 +128,8 @@ reason; run it yourself after `apply`.
 
    Exit 0: applied; `base/` and `work/` are removed, the patch and logs stay. A
    `warning:` lists what could not be removed (a file the worker locked); the change
-   is applied all the same. Then run the verification command yourself in the user's
+   is applied all the same. The message also lists the run's `ignored` files, which
+   it did not write. Then run the verification command yourself in the user's
    folder. Exit 2: nothing was written; the message names the reason and the paths:
    - `the run ended <OUTCOME>; it is not applied`: only a `CLEAN_RESULT` run is
      applied. There is no override; re-run the worker.

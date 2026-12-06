@@ -153,17 +153,36 @@ export function unreadable(gitDir, baseTree, workTree, written) {
     const binary = new Set(fields.filter((field) => field.startsWith("-\t-\t")).map((field) => field.slice(4)));
     return [...written].filter(([path, bytes]) => bytes.includes(0) || binary.has(path)).map(([path]) => path);
 }
+function pastLinkOrFile(base, path) {
+    let dir = base;
+    for (const part of path.split("/").slice(0, -1)) {
+        dir = join(dir, part);
+        let stat;
+        try {
+            stat = lstatSync(dir);
+        }
+        catch (error) {
+            if (absent(error))
+                return false;
+            throw error;
+        }
+        if (!stat.isDirectory())
+            return true;
+    }
+    return false;
+}
 function ignoredBy(gitDir, base, paths) {
-    if (paths.length === 0)
+    const asked = paths.filter((path) => !pastLinkOrFile(base, path));
+    if (asked.length === 0)
         return [];
     const r = gitRaw(gitDir, [`--work-tree=${base}`, "-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "--stdin", "-z"], {
-        input: Buffer.concat(paths.map((path) => Buffer.from(`${path}\0`, "utf8"))),
+        input: Buffer.concat(asked.map((path) => Buffer.from(`./${path}\0`, "utf8"))),
         cwd: base,
     });
     if (r.status !== 0 && r.status !== 1)
         throw new Error(`git check-ignore failed: ${r.stderr.trim()}`);
-    const matched = new Set(r.stdout.toString("utf8").split("\0").filter((path) => path !== ""));
-    return paths.filter((path) => matched.has(path));
+    const matched = new Set(r.stdout.toString("utf8").split("\0").filter((path) => path.startsWith("./")).map((path) => path.slice(2)));
+    return asked.filter((path) => matched.has(path));
 }
 function within(path, excluded) {
     return excluded.some((e) => path === e.path || path.startsWith(`${e.path}/`));

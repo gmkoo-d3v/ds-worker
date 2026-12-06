@@ -105,7 +105,7 @@ ds-worker apply 20261206-141502-4242-worker
 - two names differ only in case or Unicode form, or a file and a folder swap places. Apply these by hand.
 - the run is incomplete or was applied already, or another `apply` is running for the same folder or run.
 
-Files that your own ignore rules match (`.gitignore` as it was when the run started, and `.git/info/exclude`), such as `node_modules/` or `__pycache__/`, are left out of the patch and are never applied, even when the worker or `--verify` wrote them. The result lists them in `ignored`. Everything else the run changed is applied, including files `--verify` wrote.
+Files that your own ignore rules match (`.gitignore` as it was when the run started, and `.git/info/exclude`), such as `node_modules/` or `__pycache__/`, are left out of the patch and are never applied, even when the worker or `--verify` wrote them. The result lists them in `ignored`, and so does `apply`'s message. Everything else the run changed is applied, including files `--verify` wrote.
 
 The copy (`work_dir`) holds what the worker wrote. Never run OpenCode, `ds-worker` or the project's own commands in it: read the patch instead. ds-worker refuses a `--dir` inside its state folder, and a `--dir` inside a `.git` folder.
 

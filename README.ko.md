@@ -105,7 +105,7 @@ ds-worker apply 20261206-141502-4242-worker
 - 대소문자나 유니코드 표기만 다른 두 이름이 있거나, 파일과 폴더가 서로 자리를 바꿨습니다. 이런 변경은 직접 반영하세요.
 - 실행이 끝나지 않았거나 이미 반영된 실행이거나, 같은 폴더나 같은 실행에 다른 `apply`가 진행 중입니다.
 
-내 무시 규칙(실행을 시작할 때의 `.gitignore`와 `.git/info/exclude`)에 걸리는 파일, 예를 들어 `node_modules/`나 `__pycache__/`는 worker나 `--verify`가 썼더라도 패치에서 빠지고 반영되지 않습니다. 결과의 `ignored`에 목록이 나옵니다. 그 밖에 실행이 바꾼 것은 `--verify`가 쓴 파일까지 모두 반영됩니다.
+내 무시 규칙(실행을 시작할 때의 `.gitignore`와 `.git/info/exclude`)에 걸리는 파일, 예를 들어 `node_modules/`나 `__pycache__/`는 worker나 `--verify`가 썼더라도 패치에서 빠지고 반영되지 않습니다. 결과의 `ignored`에 목록이 나오고, `apply`의 메시지에도 나옵니다. 그 밖에 실행이 바꾼 것은 `--verify`가 쓴 파일까지 모두 반영됩니다.
 
 사본(`work_dir`)에는 worker가 쓴 내용이 들어 있습니다. 거기서 OpenCode나 `ds-worker`, 프로젝트 자체 명령을 실행하지 마세요. 대신 패치를 읽으세요. ds-worker는 상태 폴더 안의 `--dir`과 `.git` 폴더 안의 `--dir`을 거부합니다.
 

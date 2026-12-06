@@ -339,6 +339,18 @@ export function applyRun(run, target, allowFlagged, stateDir) {
             release();
     }
 }
+function skipped(run) {
+    let ignored;
+    try {
+        ignored = readRecord(run).ignored;
+    }
+    catch {
+        return "";
+    }
+    if (!Array.isArray(ignored) || ignored.length === 0)
+        return "";
+    return `\nnot applied, because the user's ignore rules match them (the run's ignored):${listing(ignored.map(String))}`;
+}
 function applyLocked(run, target, allowFlagged) {
     let plan;
     try {
@@ -347,6 +359,7 @@ function applyLocked(run, target, allowFlagged) {
     catch (error) {
         return { code: 2, written: [], message: `${text(error)}; nothing was written` };
     }
+    const ignored = skipped(run);
     const written = [];
     try {
         for (const change of plan.writes) {
@@ -363,7 +376,7 @@ function applyLocked(run, target, allowFlagged) {
     }
     const left = ["base", "work"].flatMap((name) => removeRun(join(run, name)));
     const warning = left.length === 0 ? "" : `\nwarning: the change is applied, but these could not be removed from the run folder (remove them by hand; chflags nouchg first if one is locked):${listing(left)}`;
-    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${warning}` };
+    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${ignored}${warning}` };
 }
 export function applyNamed(stateDir, arg, cwd, allowFlagged) {
     let run;
