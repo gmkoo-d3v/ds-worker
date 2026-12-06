@@ -11,7 +11,8 @@ flowchart LR
   A["코딩 에이전트<br>결정하고 확인"] -- 작은 일 하나 --> B[ds-worker]
   B --> C["내 모델<br>읽기, 검색, 수정"]
   C -- 보고서 --> B
-  B -- "보고서, 바뀐 파일, 테스트 결과" --> A
+  B -- "보고서, 바뀐 파일, 패치, 테스트 결과" --> A
+  A -- "검토 후 ds-worker apply" --> D[내 폴더]
 ```
 
 ## 이렇게 말하면 됩니다
@@ -22,7 +23,7 @@ flowchart LR
 |---|---|---|
 | "로컬 모델한테 `checkToken`을 호출하는 곳을 다 찾게 해 줘." | `explorer` | 불가 |
 | "`test.log`가 왜 실패했는지 로컬 모델한테 알아보게 해 줘." | `reviewer` | 불가 |
-| "이건 로컬 모델한테 맡겨. 만료된 토큰이면 `checkToken`이 401을 반환하게 하고 `npm test`로 확인해." | `worker` | **가능** |
+| "이건 로컬 모델한테 맡겨. 만료된 토큰이면 `checkToken`이 401을 반환하게 하고 `npm test`로 확인해." | `worker` | **가능**. 사본에서 고치고, 에이전트가 검토한 뒤 반영 |
 | "`docs/plan.md`를 ds-worker critic한테 검토받아 줘." | `critic` | 불가 |
 
 ## 설치
@@ -72,7 +73,9 @@ ds-worker direct --file test.log "Which assertion failed?"
 
 ### 확인할 수 있는 수정
 
-모델은 끝나지 않은 일을 끝났다고 말할 때가 있습니다. `worker`에 테스트를 함께 주면 ds-worker가 직접 실행합니다.
+`worker`는 내 폴더에 직접 쓰지 않습니다. `~/.local/state/ds-worker/runs/<run>/` 아래의 사본에서 작업합니다. `--dir`이 git 저장소 안에 있으면 저장소 전체를, 아니면 `--dir`을 복사합니다.
+
+모델은 끝나지 않은 일을 끝났다고 말할 때가 있습니다. `worker`에 테스트를 함께 주면 ds-worker가 사본에서 직접 실행합니다.
 
 ```console
 $ ds-worker worker --verify "python3 test_auth.py" \
@@ -81,25 +84,37 @@ $ ds-worker worker --verify "python3 test_auth.py" \
 `DONE` — added the expiry check ...
 --
 role=worker outcome=CLEAN_RESULT exit=0 ...
-changed_files=src/auth.py ...
+changed_files=src/auth.py run=20261206-141502-4242-worker work_dir=... sandbox=seatbelt
+patch=/Users/you/.local/state/ds-worker/runs/20261206-141502-4242-worker/change.patch
 verify exit=0 ...
 ```
 
-`--` 아래 줄은 모델이 아니라 ds-worker가 쓴 것입니다.
-
-변경을 내 파일에 넣기 전에 먼저 보려면 `--worktree`를 붙이세요. 모델은 마지막 커밋의 별도 사본에서 작업합니다. 결과가 마음에 들면 저장소 최상위 폴더에서, ds-worker가 출력한 `dir=` 경로를 넣어 실행하세요.
+`--` 아래 줄은 모델이 아니라 ds-worker가 쓴 것입니다. 패치를 읽어 보고, 괜찮으면 내 폴더에 반영하세요.
 
 ```bash
-dir=<dir= 경로>
-git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git rev-parse HEAD)" | git apply && git worktree remove --force "$(git -C "$dir" rev-parse --show-toplevel)"
+less ~/.local/state/ds-worker/runs/20261206-141502-4242-worker/change.patch
+ds-worker apply 20261206-141502-4242-worker
 ```
+
+다음 중 하나에 해당하면 `apply`는 아무것도 쓰지 않고 종료 코드 2로 끝납니다.
+
+- 실행 뒤에 패치에 든 파일이 내 폴더에서 바뀌었습니다. 지금 파일을 기준으로 worker를 다시 실행하세요.
+- 패치에 주의 대상 파일(flagged)이 있습니다. 나중에 어떤 도구가 코드를 실행하게 만드는 파일로, `package.json`, `.github/`, `.vscode/`, `.claude/`, `.envrc` 같은 것입니다. 패치에서 그 부분을 읽어 본 뒤 `--allow-flagged`를 붙이세요.
+- 대소문자나 유니코드 표기만 다른 두 이름이 있거나, 파일과 폴더가 서로 자리를 바꿨습니다. 이런 변경은 직접 반영하세요.
+- 실행이 끝나지 않았거나 이미 반영된 실행입니다.
+
+`apply`가 성공하면 사본은 지워지고, 패치와 로그는 남습니다. `apply`는 git에 아무것도 스테이징하지 않습니다. 결과는 `git status`와 `git diff`로 확인하세요.
+
+사본에는 `node_modules`나 `.env`처럼 git이 무시하는 파일도 들어가므로, 사본에서도 `--verify`가 그대로 돕니다. macOS(APFS)에서는 복사 비용이 거의 없지만, Linux(ext4)에서는 전체를 실제로 복사하므로 저장소가 크면 시간과 디스크가 듭니다. `.git`, 따로 저장소인 폴더(서브모듈), 소켓 같은 특수 파일은 복사하지 않습니다. 결과의 `excluded`에 하나하나 이유와 함께 나옵니다.
 
 ## 안전
 
 - `explorer`, `reviewer`, `critic`은 파일을 고치거나 명령을 실행할 수 없습니다. ds-worker가 실행할 때마다 확인하고, 프로젝트가 이 제한을 풀어 두었으면 시작하지 않습니다.
-- `worker`는 내 계정 권한으로 **명령을 실행할 수 있습니다.** macOS에서는 샌드박스(`sandbox-exec`) 안에서 돕니다. 작업 폴더, 임시 폴더, `ds-worker` 전용 OpenCode 폴더에만 쓸 수 있고, 이 컴퓨터와 모델 서버의 포트에만 접속할 수 있습니다. 저장소의 `.git` 설정과 훅은 고칠 수 없고, OpenCode 배경 서비스에도 접속할 수 없습니다. 읽기는 내 계정이 읽을 수 있는 것을 모두 읽을 수 있고, 이 컴퓨터의 다른 서비스에는 접속할 수 있으며, 443 포트를 쓰는 외부 모델이면 사실상 웹 전체에 접속할 수 있습니다. Linux에서는 `ds-worker`가 자체 샌드박스를 두지 않습니다. 다른 AI 도구처럼 bubblewrap과, `chmod`로 권한을 정한 별도 계정으로 격리하세요. 그 계정이 프로젝트의 `.git/config`와 `.git/hooks`에는 쓸 수 없게 하세요. 거기 적힌 내용은 나중에 내가 `git`을 쓸 때 실행됩니다.
+- `worker`는 내 계정 권한으로 **명령을 실행할 수 있습니다.** 다만 실행 중에 ds-worker가 내 폴더에 쓰는 일은 없습니다. worker는 사본에서 일하고, 내 폴더에 쓰는 것은 검토 뒤에 실행하는 `ds-worker apply`뿐입니다.
+- macOS에서는 worker가 샌드박스(`sandbox-exec`) 안에서 돕니다. 쓸 수 있는 곳은 자기 사본, 그 실행 전용 `tmp` 폴더, 그 실행 전용 OpenCode 데이터뿐이고, 접속할 수 있는 곳은 이 컴퓨터와 모델 서버의 포트뿐입니다. OpenCode 배경 서비스 접속, 앱 열기, 환경설정 쓰기, Apple 이벤트 보내기도 막혀 있습니다. 읽기는 막지 않습니다. 사본에 든 `.env`를 포함해 내 계정이 읽을 수 있는 것은 모두 읽을 수 있습니다. 이 컴퓨터의 다른 서비스에는 접속할 수 있고, 443 포트를 쓰는 외부 모델이면 사실상 웹 전체에 접속할 수 있습니다.
+- Linux에서는 ds-worker가 자체 샌드박스를 두지 않습니다. 사본 덕분에 ds-worker가 내 폴더에 쓰지는 않지만, worker가 실행하는 명령은 내 계정이 쓸 수 있는 곳 어디에나 쓸 수 있습니다. 격리는 실행 환경이 맡아야 합니다. bubblewrap과, `chmod`로 권한을 정한 별도 계정을 쓰세요. 그 계정이 프로젝트의 `.git/config`와 `.git/hooks`에는 쓸 수 없게 하세요. 거기 적힌 내용은 나중에 내가 `git`을 쓸 때 실행됩니다.
 - 실행을 취소하거나 시간 제한에 걸리면 그 실행이 시작한 프로세스도 함께 종료합니다. 종료됐는지 확인할 수 없으면 그렇다고 알려 줍니다.
-- 모델이 쓰고, 읽고, 실행한 내용은 `~/.local/state/ds-worker/runs`에 기록되며, 나만 읽을 수 있습니다.
+- 모델이 쓰고, 읽고, 실행한 내용은 `~/.local/state/ds-worker/runs`에 기록되며, 나만 읽을 수 있습니다. worker 실행의 사본도 반영할 때까지 여기 남습니다. 필요 없는 실행은 `rm -rf ~/.local/state/ds-worker/runs/<run>`으로 지우세요.
 
 ## 문제가 생기면
 
@@ -109,11 +124,15 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 |---|---|
 | `is not listed by opencode debug agents` | `./install.sh`를 실행하세요. 에이전트가 샌드박스 안에서 명령을 실행한다면 `ds-worker`는 밖에서 실행하게 하세요. |
 | `has more permissions here than its role allows` | `./install.sh`를 실행하세요. 그래도 나오면 프로젝트에 같은 이름의 에이전트가 있는지 보세요. |
-| 종료 코드 3과 `the worker sandbox could not be applied` | 에이전트의 샌드박스 밖에서 `ds-worker`를 실행하게 하거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. |
-| `--verify` 로그에 `Operation not permitted` | 테스트가 폴더 밖, 예를 들어 홈 폴더의 캐시에 쓰려 한 것입니다. 캐시를 프로젝트 안으로 돌리거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. |
-| 종료 코드 4 | 최종 보고서가 없거나 덜 쓰였습니다. 다시 시키거나 `--session <id>`로 이어서 하세요. |
+| 종료 코드 3과 `the worker sandbox could not be applied` | 에이전트의 샌드박스 밖에서 `ds-worker`를 실행하게 하거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. 막힌 것이 `--verify`라면 worker는 이미 사본에서 실행을 마쳤고, 내 폴더는 그대로입니다. |
+| `--verify` 로그에 `Operation not permitted` | 테스트가 사본과 그 실행의 `tmp` 밖에 쓰려 한 것입니다. 예를 들어 홈 폴더의 캐시나 macOS 사용자 임시 폴더입니다(일부 Xcode·clang 도구, `bash -lc` 안에서 인자 없이 부른 `mktemp`). 캐시를 프로젝트 안으로 돌리거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. |
+| `--verify`가 비공개 git 의존성을 받아 오지 못함 | worker와 `--verify`에는 `GIT_SSH_COMMAND`, `GIT_ASKPASS` 같은 `GIT_*` 환경변수가 넘어가지 않습니다. 그 테스트는 `apply` 뒤에 직접 실행하세요. |
+| 샌드박스 안의 `worker`가 외부 모델에 로그인하지 못함 (macOS) | worker는 실행마다 빈 OpenCode 데이터로 시작하므로, `opencode auth login`으로 저장한 로그인이 보이지 않습니다. 아직 시험해 보지 않은 경우입니다. `opencode.jsonc`에 `"apiKey": "{env:MY_KEY}"`처럼 키를 넣거나, 그 호출만 `DS_WORKER_SANDBOX=off`로 하세요. |
+| 종료 코드 4 | 최종 보고서가 없거나 덜 쓰였습니다. 다시 시키세요. 읽기 전용 역할이면 `--session <id>`로 이어서 할 수 있습니다. |
 | 종료 코드 5 | `--verify` 테스트가 실패했습니다. 수정이 끝나지 않은 것입니다. |
-| 종료 코드 124 | 시간 제한에 걸렸습니다. 다시 시키기 전에 바뀐 파일을 먼저 보세요. |
+| 종료 코드 124 | 시간 제한에 걸렸습니다. 다시 시키기 전에 그 실행의 패치를 먼저 보세요. 내 폴더는 바뀌지 않았습니다. |
+| `ds-worker apply`가 종료 코드 2 | 아무것도 쓰지 않았습니다. 메시지에 이유와 경로가 나옵니다. [확인할 수 있는 수정](#확인할-수-있는-수정)을 보세요. |
+| `ds-worker apply`가 종료 코드 1 | 반영하다가 중간에 실패했습니다. 그때까지 쓴 것을 보여 주고, 실행은 남겨 둡니다. |
 
 ## 설정
 
@@ -127,7 +146,7 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 | `DS_MAX_RUNTIME` | 3600 | 출력이 있어도 이 시간(초)이 지나면 중단(0보다 커야 함). `--verify`도 같은 시간을 한 번 더 받음 |
 | `DS_MODEL_ENDPOINT` | `opencode.jsonc`의 값 | `direct` 전용: 서버 주소 |
 | `DS_MODEL_API_KEY_ENV` | – | `direct` 전용: API 키가 든 환경변수의 *이름* |
-| `DS_STATE_DIR` | `~/.local/state/ds-worker` | 로그와 worktree 위치 |
+| `DS_STATE_DIR` | `~/.local/state/ds-worker` | 로그와 worker 실행(`runs/`) 위치 |
 | `DS_WORKER_SANDBOX` | macOS는 `on`, 그 밖은 `off` | `worker`의 샌드박스 (macOS 전용) |
 
 ## 업데이트, 제거, 개발
@@ -146,7 +165,11 @@ rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/
 rm -rf ~/.config/opencode/skills/worker ~/.config/ds-worker
 ```
 
-두 번째 명령은 `install.sh`가 그 폴더들에 만든 백업(`*.bak.*`)도 지웁니다. 로그와 worktree는 `~/.local/state/ds-worker`에 남습니다. 이 폴더를 지웠다면 `--worktree`를 썼던 저장소에서 `git worktree prune`을 실행하세요.
+두 번째 명령은 `install.sh`가 그 폴더들에 만든 백업(`*.bak.*`)도 지웁니다. 로그와 worker 실행은 `~/.local/state/ds-worker`에 남습니다. worker 실행에는 내 폴더의 사본이 들어 있으니, 다음 명령으로 지우세요.
+
+```bash
+rm -rf ~/.local/state/ds-worker/runs
+```
 
 에이전트가 읽는 스킬은 [SKILL.md](skills/worker/SKILL.md)이고, 코드가 의존하는 OpenCode 동작은 [opencode-cli.md](skills/worker/references/opencode-cli.md)에 있습니다.
 

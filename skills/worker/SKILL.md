@@ -47,8 +47,9 @@ has no tools, so hand it everything it needs.
 Options: `--file` attach (repeatable) · `--model` override · `--max-runtime <sec>`
 (alias `--timeout`) · `--json` one result object · `--quiet` errors only. Not for
 `direct`: `--dir`, `--variant`, `--session`, `--idle-timeout`. `worker` only:
-`--verify <command>` · `--worktree`. `-` reads stdin; `--` ends options; full list:
-`ds-worker --help`. Every call is one attempt: one model, one run.
+`--verify <command>`. Not for `worker`: `--session`, `--continue`. `-` reads stdin;
+`--` ends options; full list: `ds-worker --help`. Every call is one attempt: one
+model, one run.
 
 ## Writing the instruction
 
@@ -65,44 +66,116 @@ Options: `--file` attach (repeatable) · `--model` override · `--max-runtime <s
 Worker output is a claim, not a fact. Open every `file:line` from `explorer` before
 quoting it. A `worker`'s `VERIFICATION` without command output is unverified; run
 the command yourself. A `reviewer`'s diagnosis is a hypothesis — run its test.
-Check the extent of a `worker`'s edit with `changed_files` and `git diff`.
+Check the extent of a `worker`'s edit with `changed_files`, `flagged`, `excluded`
+and the patch, before `ds-worker apply`.
 Procedure: [references/verification.md](references/verification.md).
 
-## --verify and --worktree
+## The worker flow: run, review, apply
 
-`--verify <command>` runs the command in `--dir` after a run that ended normally and reports
-its real exit and log; a failing verify makes the call exit 5. Use it for `worker`
-whenever a command decides completion.
+A `worker` never writes `--dir`. It works in a copy in
+`$DS_STATE_DIR/runs/<run>/work/`: the whole repository when `--dir` is inside one,
+otherwise `--dir`. Ignored files (`node_modules`, `.env`) are copied too.
+`--verify <command>` runs in the copy after a run that ended normally; a failing
+verify makes the call exit 5. Use `--verify` whenever a command decides completion.
+The worker and `--verify` get no `GIT_*` variables (`GIT_SSH_COMMAND`, `GIT_ASKPASS`,
+`GIT_AUTHOR_*`): a `--verify` that fetches private git dependencies can fail for that
+reason; run it yourself after `apply`.
 
-`--worktree` runs the `worker` in a new git worktree of `--dir`'s last commit;
-uncommitted changes are not included. The worktree path is the result's `dir`.
-After reviewing it, at the root of your checkout, bring the change over (new files
-too); the worktree is deleted only if that worked:
+1. Run it with `--json`, so you see every field. Note `run` and `patch`:
 
-```bash
-dir=<dir>
-git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git rev-parse HEAD)" | git apply && git worktree remove --force "$(git -C "$dir" rev-parse --show-toplevel)"
-```
+   ```bash
+   ds-worker worker --json --dir . --verify "npm test -- auth" "Make checkToken return 401 for an expired token. This function only."
+   ```
+
+   The same result, plus `base_tree` and `work_tree`, is kept in `result.json` next
+   to the patch.
+
+2. Review before anything reaches the user's folder:
+   - `changed_files`: every file the run changed in the copy, ignored files included.
+     Anything outside the scope you set means the run is not usable as it is.
+   - `flagged`: changed files that make a tool run code later (`package.json`,
+     `.git*` such as `.github/` and `.gitattributes`, `.opencode/`, `opencode.json`,
+     `.envrc`, `.vscode/`, `.idea/`, `.claude/`, `.mcp.json`, `.husky/`,
+     `.pre-commit-config.yaml`, `.npmrc`, at any depth). Read each one in the patch.
+   - `excluded`: what was not copied or not captured, with the reason (`.git`,
+     nested repositories, special files). A change there is lost.
+   - the patch, at the path in `patch`:
+
+     ```bash
+     cat <patch>
+     jq '.changed_files, .flagged, .excluded' "$(dirname <patch>)/result.json"
+     ```
+
+3. Apply it, from any folder:
+
+   ```bash
+   ds-worker apply <run>
+   ds-worker apply <run> --allow-flagged
+   ```
+
+   Use `--allow-flagged` only after you have read every flagged file in the patch.
+
+   Exit 0: applied; `base/` and `work/` are removed, the patch and logs stay. Then run
+   the verification command yourself in the user's folder. Exit 2: nothing was
+   written; the message names the reason and the paths:
+   - `changed since the run`: the user's file differs from the one the worker started
+     from. Re-run the worker on the current files; never copy over it.
+   - `flagged paths, applied only with --allow-flagged`: read them, then decide.
+   - `apply these by hand`: two names fold to the same name, or a file and a folder
+     swap places. Make that change yourself.
+   - `not complete`, `applied already`, `does not match the sha256`: the run's capture
+     failed, it was applied, or its files changed. Do not force it; re-run.
+   - `unsafe paths`, `paths in .git`, `a folder on the way is now a link`,
+     `no longer a folder at that path`: something is wrong with the run or the target.
+     Stop and tell the user.
+
+   Exit 1: it failed part-way. It prints what it wrote; the run is kept. Show the
+   user that list.
+
+`apply` writes into the folder the run copied: the repository's top folder, not only
+`--dir`. It stages nothing in git. A run whose outcome is not `CLEAN_RESULT` (5, 124,
+130) can still be applied, but only on purpose, after you read its patch.
 
 ## Parallelism and sessions
 
-Independent read-only pieces go at once. Never run two writing `worker`s on the
-same files — they overwrite each other's edits. `--session <id>` continues an
-earlier run, cheaper and sharper than a fresh call; past three or four round
-trips, start a new session. `--json` gives the session id and tokens.
+Independent read-only pieces go at once. Two `worker`s can run at once, each in its
+own copy, but give them disjoint files: after the first `apply`, the second refuses
+if its patch touches a path the first one changed. `--session <id>` continues an earlier read-only
+run, cheaper and sharper than a fresh call; past three or four round trips, start a
+new session. A `worker` cannot continue a session: give a follow-up a fresh run with
+the full instruction. `--json` gives the session id and tokens.
 
 ## When it fails
 
 - 0 — verify before using the result. A `worker` may have answered `BLOCKED` under STATUS: then nothing was done.
-- 1 — failed; read `raw_log` and `stderr_log`. Do not retry blindly.
+- 1 — failed; read `raw_log`, `stderr_log` and `errors`. A `worker` whose capture
+  failed (for example a file it left unreadable) is 1 too: its run cannot be applied.
+  Do not retry blindly.
 - 2 — not started (bad arguments, no model, missing tool, agent not installed or
-  with more permissions than its role allows, `--dir` missing). Fix the cause.
-- 3 — OpenCode ran the unrestricted default agent: discard the result and re-run `install.sh`; or (worker, macOS) its sandbox could not be applied: nothing ran. Run `ds-worker` outside your own sandbox, or set `DS_WORKER_SANDBOX=off` for the call.
-- 4 — no required final report. For an OpenCode role, continue the same `--session`
-  and ask for it; otherwise treat the run as incomplete.
+  with more permissions than its role allows, `--dir` missing, `--dir` with `..`
+  through a link). For `worker` also: `--session` or `--continue`; `--dir` is `/`,
+  the home folder or above it, or its repository is the home folder; `--dir` is
+  inside `DS_STATE_DIR`. Fix the cause.
+- 3 — OpenCode ran the unrestricted default agent: discard the run, never apply it,
+  and re-run `install.sh`. Or (worker, macOS) the sandbox could not be applied: when
+  that happens before the run, nothing ran; when it hits `--verify`, the worker
+  already ran, in the copy, and the user's folder is untouched. Run `ds-worker`
+  outside your own sandbox, or set `DS_WORKER_SANDBOX=off` for the call.
+- 4 — no required final report, or OpenCode reported an error. For a read-only role,
+  continue the same `--session` and ask for it; otherwise treat the run as incomplete.
 - 5 — `--verify` failed: the work is not done. Read the verify log.
 - 124 — a time limit ended it; the work is uncertain. Inspect `raw_log`, `stderr_log`,
-  `changed_files` and the session; never automatically re-run a writing task.
-- 130 — cancelled; check `session_stop`, and do not reuse `--dir` before looking.
+  `changed_files` and the patch; never automatically re-run a writing task.
+- 130 — cancelled; check `session_stop`. The user's folder is untouched; a run
+  cancelled before it started leaves no run folder.
+- `Operation not permitted` in a sandboxed `--verify` log (macOS) — the command wrote
+  outside the copy and the run's `tmp`: a cache in the home folder, or the Darwin user
+  temp folder (some Xcode and clang tools, a bare `mktemp` in `bash -lc`). Set
+  `DS_WORKER_SANDBOX=off` for that call, or run the check yourself after `apply`.
+
+Why the worker works this way, and its known limits:
+[references/worker-copy.md](references/worker-copy.md) (the copy, capture and
+`apply`) and [references/opencode-cli.md](references/opencode-cli.md) (OpenCode and
+the macOS sandbox).
 
 If a worker fails the same task twice, stop delegating and do it yourself.

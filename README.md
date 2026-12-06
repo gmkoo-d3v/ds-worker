@@ -11,7 +11,8 @@ flowchart LR
   A["Your agent<br>decides and checks"] -- one small task --> B[ds-worker]
   B --> C["Your model<br>reads, searches, edits"]
   C -- report --> B
-  B -- "report, changed files, test result" --> A
+  B -- "report, changed files, patch, test result" --> A
+  A -- "ds-worker apply, after review" --> D[Your folder]
 ```
 
 ## What you can ask for
@@ -22,7 +23,7 @@ Say it to your agent in your own words:
 |---|---|---|
 | "Have the local model find every caller of `checkToken`." | `explorer` | no |
 | "Let the local model work out why `test.log` fails." | `reviewer` | no |
-| "Delegate this: `checkToken` must return 401 for an expired token. Test with `npm test`." | `worker` | **yes** |
+| "Delegate this: `checkToken` must return 401 for an expired token. Test with `npm test`." | `worker` | **yes**, in a copy; your agent applies it after review |
 | "Have the ds-worker critic review `docs/plan.md`." | `critic` | no |
 
 ## Install
@@ -72,7 +73,9 @@ ds-worker direct --file test.log "Which assertion failed?"
 
 ### Changes you can check
 
-Models sometimes say "done" when it is not. Give `worker` a test, and ds-worker runs it itself:
+`worker` never writes your folder. It works in a copy under `~/.local/state/ds-worker/runs/<run>/`. When `--dir` is inside a git repository, the copy holds the whole repository; otherwise it holds `--dir`.
+
+Models sometimes say "done" when it is not. Give `worker` a test, and ds-worker runs it itself, in the copy:
 
 ```console
 $ ds-worker worker --verify "python3 test_auth.py" \
@@ -81,25 +84,37 @@ $ ds-worker worker --verify "python3 test_auth.py" \
 `DONE` — added the expiry check ...
 --
 role=worker outcome=CLEAN_RESULT exit=0 ...
-changed_files=src/auth.py ...
+changed_files=src/auth.py run=20261206-141502-4242-worker work_dir=... sandbox=seatbelt
+patch=/Users/you/.local/state/ds-worker/runs/20261206-141502-4242-worker/change.patch
 verify exit=0 ...
 ```
 
-The lines after `--` come from ds-worker, not from the model.
-
-To review a change before it reaches your files, add `--worktree`. The model then works in a separate copy of your last commit. If you like the result, run this in the top folder of your repository, with the `dir=` path that ds-worker printed:
+The lines after `--` come from ds-worker, not from the model. Read the patch, then write it into your folder:
 
 ```bash
-dir=<the dir= path>
-git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git rev-parse HEAD)" | git apply && git worktree remove --force "$(git -C "$dir" rev-parse --show-toplevel)"
+less ~/.local/state/ds-worker/runs/20261206-141502-4242-worker/change.patch
+ds-worker apply 20261206-141502-4242-worker
 ```
+
+`apply` writes nothing, and exits 2, when one of these holds:
+
+- a file in the patch changed in your folder since the run. Run the worker again on the current files.
+- the patch has flagged files: files that make a tool run code later, such as `package.json`, `.github/`, `.vscode/`, `.claude/` or `.envrc`. Read them in the patch, then add `--allow-flagged`.
+- two names differ only in case or Unicode form, or a file and a folder swap places. Apply these by hand.
+- the run is incomplete or was applied already.
+
+After a successful `apply` the copy is deleted; the patch and the logs stay. `apply` does not stage anything in git: check the result with `git status` and `git diff`.
+
+The copy includes ignored files such as `node_modules` and `.env`, so `--verify` works in it. On macOS (APFS) the copy costs almost nothing; on Linux (ext4) it is a full copy, so a large repository takes time and disk space. Not copied: `.git`, folders that are repositories of their own (submodules), and special files such as sockets. The result lists each one in `excluded`, with the reason.
 
 ## Safety
 
 - `explorer`, `reviewer` and `critic` cannot edit files or run commands. ds-worker checks this before every run. It refuses to start if a project has loosened the limits.
-- `worker` **can run commands** with your user's rights. On macOS it runs inside a sandbox (`sandbox-exec`): it can write only in its folder, the temporary folders and ds-worker's own OpenCode folder, and reach only this computer and the model server's port. Its repository's `.git` config and hooks stay closed, and so does OpenCode's background service. It can still read what you can read and reach other services on this computer, and a hosted model on port 443 opens most of the web. On Linux ds-worker has no sandbox of its own: isolate it as you would any agent, with bubblewrap and a separate account whose rights you set with `chmod`. Leave the project's `.git/config` and `.git/hooks` unwritable for that account: what is written there runs when you use `git` later.
+- `worker` **can run commands** with your user's rights. ds-worker itself never writes your folder during a run: the worker works in a copy, and only `ds-worker apply` writes your folder, after review.
+- On macOS the worker runs inside a sandbox (`sandbox-exec`). It can write only its copy, the run's own `tmp` folder and the run's OpenCode data. It can reach only this computer and the model server's port. OpenCode's background service is closed to it, and so are opening apps, writing preferences and sending Apple events. Reads stay open: it can read what you can read, including the `.env` in its copy. It can reach other services on this computer, and a hosted model on port 443 opens most of the web.
+- On Linux ds-worker has no sandbox of its own. The copy keeps ds-worker from writing your folder, but the worker's commands can write anywhere your account can. Isolating it is the environment's job: use bubblewrap and a separate account whose rights you set with `chmod`. Leave the project's `.git/config` and `.git/hooks` unwritable for that account: what is written there runs when you use `git` later.
 - When you cancel a run or it reaches a time limit, ds-worker also stops what the run started. If it cannot confirm that, it says so.
-- Logs of what the model wrote, read and ran are in `~/.local/state/ds-worker/runs`. Only you can read them.
+- Logs of what the model wrote, read and ran are in `~/.local/state/ds-worker/runs`. Only you can read them. A worker run keeps its copy there until you apply it. Delete a run you do not want with `rm -rf ~/.local/state/ds-worker/runs/<run>`.
 
 ## When something goes wrong
 
@@ -109,11 +124,15 @@ Run `ds-doctor` first. It names what is missing.
 |---|---|
 | `is not listed by opencode debug agents` | Run `./install.sh`. If your agent runs commands in a sandbox, let it run `ds-worker` outside. |
 | `has more permissions here than its role allows` | Run `./install.sh`. If it stays, look for an agent with that name in the project. |
-| exit 3 and `the worker sandbox could not be applied` | Run `ds-worker` outside your agent's own sandbox, or set `DS_WORKER_SANDBOX=off` for that call. |
-| `Operation not permitted` in a `--verify` log | The test wrote outside the folder, for example a cache under your home folder. Point the cache into the project, or set `DS_WORKER_SANDBOX=off` for that call. |
-| exit 4 | The final report is missing or incomplete. Ask again, or continue with `--session <id>`. |
+| exit 3 and `the worker sandbox could not be applied` | Run `ds-worker` outside your agent's own sandbox, or set `DS_WORKER_SANDBOX=off` for that call. If `--verify` was refused, the worker already ran, in the copy; your folder is untouched. |
+| `Operation not permitted` in a `--verify` log | The test wrote outside the copy and the run's `tmp`: a cache under your home folder, or the macOS user temp folder (some Xcode and clang tools; a bare `mktemp` inside `bash -lc`). Point the cache into the project, or set `DS_WORKER_SANDBOX=off` for that call. |
+| `--verify` cannot fetch a private git dependency | The worker and `--verify` get no `GIT_*` variables, such as `GIT_SSH_COMMAND` or `GIT_ASKPASS`. Run that test yourself after `apply`. |
+| a sandboxed `worker` with a hosted model cannot log in (macOS) | Each worker run starts OpenCode with empty data, so a login stored by `opencode auth login` is not there. This is untested. Give the key in `opencode.jsonc` as `"apiKey": "{env:MY_KEY}"`, or set `DS_WORKER_SANDBOX=off` for that call. |
+| exit 4 | The final report is missing or incomplete. Ask again. For a read-only role you can continue with `--session <id>`. |
 | exit 5 | Your `--verify` test failed. The change is not done. |
-| exit 124 | A time limit ended the run. Look at the changed files before you try again. |
+| exit 124 | A time limit ended the run. Read the run's patch before you try again; your folder is unchanged. |
+| `ds-worker apply` exits 2 | Nothing was written. The message names the cause and the paths. See [Changes you can check](#changes-you-can-check). |
+| `ds-worker apply` exits 1 | It failed part-way. It lists what it wrote; the run is kept. |
 
 ## Settings
 
@@ -127,7 +146,7 @@ Settings are in `~/.config/ds-worker/config`. An environment variable with the s
 | `DS_MAX_RUNTIME` | 3600 | stop after this many seconds in any case (more than 0); `--verify` gets the same time again |
 | `DS_MODEL_ENDPOINT` | from `opencode.jsonc` | `direct` only: the server's address |
 | `DS_MODEL_API_KEY_ENV` | – | `direct` only: the *name* of the variable with the API key |
-| `DS_STATE_DIR` | `~/.local/state/ds-worker` | logs and worktrees |
+| `DS_STATE_DIR` | `~/.local/state/ds-worker` | logs and worker runs (`runs/`) |
 | `DS_WORKER_SANDBOX` | `on` on macOS, `off` elsewhere | the worker's sandbox (macOS only) |
 
 ## Update, remove, develop
@@ -146,7 +165,11 @@ rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/
 rm -rf ~/.config/opencode/skills/worker ~/.config/ds-worker
 ```
 
-The second command also deletes backups (`*.bak.*`) that `install.sh` made in those folders. Logs and worktrees stay in `~/.local/state/ds-worker`. If you delete that folder, run `git worktree prune` in the repositories where you used `--worktree`.
+The second command also deletes backups (`*.bak.*`) that `install.sh` made in those folders. Logs and worker runs stay in `~/.local/state/ds-worker`. Worker runs hold copies of your folders; delete them with:
+
+```bash
+rm -rf ~/.local/state/ds-worker/runs
+```
 
 Your agent reads [SKILL.md](skills/worker/SKILL.md). The OpenCode behavior that the code relies on is in [opencode-cli.md](skills/worker/references/opencode-cli.md).
 

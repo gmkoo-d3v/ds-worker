@@ -10,7 +10,7 @@ Local-model output is a **claim**. It becomes fact only once you confirm it.
 | `Searched for Y, not found` | Run the same pattern once yourself |
 | `Tests pass` (no output) | **Unverified.** Run the command |
 | `Tests pass` (with output) | For anything that matters, run it again yourself |
-| `Fixed A` | Check the real extent with `git diff` |
+| `Fixed A` | Check the real extent with `changed_files` and the patch |
 | `Root cause is Z` | Run the discriminating test yourself |
 
 ## Verifying explorer output
@@ -34,22 +34,36 @@ Honest exploration usually leaves loose ends.
 
 1. **Check the extent of the change** — scope before correctness
 
-   The result's `changed_files` lists what the run touched. In a git working tree:
+   The worker changed a copy, not the user's folder. `changed_files` covers every file
+   in the copy that differs from the copy's start, ignored files included, except the
+   paths in `excluded`. It is computed after `--verify`, so files the test wrote (build
+   output, caches such as `__pycache__/`) are in it too, and `apply` would write them
+   into the user's folder. Folders are not listed. Then read `flagged`, `excluded` and
+   the patch:
 
    ```bash
-   git diff --stat
-   git diff
+   git apply --stat <patch>
+   cat <patch>
    ```
 
-   If the run used `--worktree`, the changes are in the worktree the result names
-   as `dir`; run the same commands with `git -C <dir>` first. Revert anything
-   outside the scope you specified and keep the rest.
+   - A source file outside the scope you specified: do not apply the run. `apply` has no
+     partial mode. Delegate again with a tighter boundary, or make the change yourself.
+   - A `flagged` file (`package.json`, `.github/`, `.vscode/`, `.claude/`, `.envrc`
+     and the like): read every line of it in the patch. It can make a tool run code
+     later. Apply with `--allow-flagged` only when you would have written it yourself.
+   - An `excluded` path the task needed (a submodule, a nested repository): the change
+     there is lost. Make it yourself.
 
-2. **Re-run the verification command** — do not trust the pasted output
+2. **Apply, then re-run the verification command** — do not trust the pasted output
 
    ```bash
+   ds-worker apply <run>
    npm test -- auth
    ```
+
+   `apply` writes nothing when a file in the patch changed in the user's folder since
+   the run; delegate again on the current files. Details:
+   [worker-copy.md](worker-copy.md).
 
 3. **Read `NOT DONE` and `RISKS`** — that is the real remaining work
 

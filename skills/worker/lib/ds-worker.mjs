@@ -41,13 +41,16 @@ not for direct:
 worker only:
   --verify <command>    run this in the copy afterwards and report its real result
 
-apply: <run> is the result's run, or its folder under DS_STATE_DIR/runs. It refuses
-  (exit 2, nothing written) a run that is not complete, a patch that changed since
-  the run, a path the user changed since the run, and flagged paths without
-  --allow-flagged. Exit 1: it failed part-way; it prints what it wrote and keeps the run.
+apply: <run> is the result's run, or its folder under DS_STATE_DIR/runs. It writes the
+  run's patch into the folder the run copied. It refuses (exit 2, nothing written) a
+  run that is not complete or was applied already, a patch that changed since the run,
+  a path the user changed since the run, flagged paths without --allow-flagged, names
+  that differ only in case or Unicode form, and unsafe or .git paths. Exit 0: applied.
+  Exit 1: it failed part-way; it prints what it wrote and keeps the run.
 
-exit: 0 done, 1 failed, 2 not started, 3 sandbox not applied, 4 no final
-  report, 5 --verify failed, 124 a time limit ended it, 130 it was cancelled
+exit: 0 done, 1 failed, 2 not started, 3 the unrestricted agent ran or the sandbox
+  was not applied, 4 no final report, 5 --verify failed, 124 a time limit ended it,
+  130 it was cancelled
 `;
 class Refusal extends Error {
     code;
