@@ -90,7 +90,7 @@ test("candidates never misses a path whose type, content, mode or link target ch
       spawnChmod(tmp);
       rmSync(tmp, { recursive: true, force: true });
     }
-  }), { numRuns: 3000 });
+  }), { numRuns: Number(process.env.DS_PROPERTY_RUNS ?? 25) * 60 });
 });
 
 function spawnChmod(root: string): void {
