@@ -10,8 +10,9 @@ import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct
 import { callerDir, headLines, insideFolder, onPath, readIfFile, tailLines } from "./io.mts";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mts";
 import type { Excluded, PreparedRun } from "./isolated-copy.mts";
+import { heading, outcomeOf, reportComplete } from "./outcome.mts";
+import type { Reason } from "./outcome.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
-import type { GivenUp } from "./process-watchdog.mts";
 import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
@@ -65,7 +66,6 @@ class Refusal extends Error {
 }
 
 type Role = "explorer" | "reviewer" | "worker" | "critic" | "direct";
-type Reason = GivenUp | "unrestricted" | "sandbox";
 
 type Options = {
   role: Role;
@@ -128,10 +128,6 @@ type Result = {
   verify: { command: string; exit: number; log: string } | null;
   sandbox: string;
 };
-
-function heading(text: string): string {
-  return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
-}
 
 function usage(): never {
   process.stderr.write(USAGE);
@@ -391,17 +387,14 @@ function sandboxRefused(code: number, stderrLog: string): boolean {
 
 function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy: Copy | null): Result {
   const { parsed } = run;
-  let outcome: string;
-  let exit: number;
-  if (run.givenUp === "unrestricted") { outcome = "UNRESTRICTED_AGENT"; exit = 3; }
-  else if (run.givenUp === "sandbox") { outcome = "SANDBOX_NOT_APPLIED"; exit = 3; }
-  else if (run.givenUp === "idle") { outcome = "IDLE_TIMEOUT"; exit = 124; }
-  else if (run.givenUp === "max-runtime") { outcome = "MAX_RUNTIME"; exit = 124; }
-  else if (run.givenUp === "interrupted") { outcome = "INTERRUPTED"; exit = 130; }
-  else if (run.code !== 0 || copy?.captured === null) { outcome = "FAILED"; exit = 1; }
-  else if (run.verifyRc !== null && run.verifyRc !== 0) { outcome = "VERIFY_FAILED"; exit = 5; }
-  else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || parsed.errors.length !== 0) { outcome = "FINAL_ARTIFACT_MISSING"; exit = 4; }
-  else { outcome = "CLEAN_RESULT"; exit = 0; }
+  const { outcome, exit } = outcomeOf({
+    givenUp: run.givenUp,
+    code: run.code,
+    captureFailed: copy?.captured === null,
+    verifyRc: run.verifyRc,
+    reportComplete: reportComplete(options.report, parsed.text),
+    errors: parsed.errors.length,
+  });
   const captured = copy?.captured ?? null;
   const status = ({ "0": "completed", "4": "completed_missing_final_artifact", "124": "timed_out_unknown" } as Record<string, string>)[String(exit)] ?? "failed";
   return {
