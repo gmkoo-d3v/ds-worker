@@ -3,25 +3,26 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jqString, parseJson } from "./io.mjs";
-export function opencode(args, cwd) {
+export function opencode(args, cwd, wrap, env) {
     let dir;
     try {
-        dir = mkdtempSync(join(tmpdir(), "oc-"));
+        dir = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
     }
     catch {
         return { ok: false, stdout: "" };
     }
     const file = join(dir, "stdout");
+    const command = wrap === undefined ? ["opencode", ...args] : wrap(["opencode", ...args]);
     try {
         const fd = openSync(file, "w");
         let status = null;
         try {
-            status = spawnSync("opencode", args, {
+            status = spawnSync(command[0] ?? "", command.slice(1), {
                 cwd,
                 stdio: ["ignore", fd, "ignore"],
                 timeout: 30000,
                 killSignal: "SIGKILL",
-                env: cwd ? { ...process.env, PWD: cwd } : process.env,
+                env: { ...process.env, ...env, ...(cwd ? { PWD: cwd } : {}) },
             }).status;
         }
         finally {
@@ -46,10 +47,10 @@ function agents(json) {
         return null;
     }
 }
-export function checkAgent(agent, dir, access) {
+export function checkAgent(agent, dir, access, wrap, env) {
     let found = [];
-    for (const server of ["--standalone", "", "--standalone", ""]) {
-        const run = opencode(["debug", "agents", ...(server ? [server] : [])], dir);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        const run = opencode(["debug", "agents", "--standalone"], dir, wrap, env);
         found = (run.ok && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
         if (found.length > 0)
             break;

@@ -7,9 +7,6 @@ export HOME="$TMP/home" STUB_TEXT="$WORKER_REPORT"
 mkdir -p "$XDG_CONFIG_HOME/opencode"; echo '{"provider":{"local":{"options":{"baseURL":"http://127.0.0.1:8888/v1"}}}}' >"$XDG_CONFIG_HOME/opencode/opencode.jsonc"
 export DS_MODEL_ENDPOINT=https://direct.invalid/v1
 mkdir -p "$HOME"
-# A fake sandbox-exec that cannot apply a sandbox, as inside another sandbox (exit 71).
-mkdir -p "$TMP/nosandbox" "$TMP/late"; printf '#!/bin/sh\necho "sandbox_apply: Operation not permitted" >&2\nexit 71\n' >"$TMP/nosandbox/sandbox-exec"
-chmod +x "$TMP/nosandbox/sandbox-exec"
 
 if [ "$(uname)" != Darwin ]; then
   cd "$TMP/work" && git init -q . && echo 1 >a && git add a && git -c user.name=t -c user.email=t@t commit -qm x
@@ -22,8 +19,15 @@ sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo
 
 # The work folder and the places that must stay untouched are outside every folder the sandbox allows.
 export BOX; BOX="$(mktemp -d /private/tmp/ds-worker-sandbox-test.XXXXXX)" || exit 1
-trap 'chmod -R u+w "$TMP" "$BOX"; rm -rf "$TMP" "$BOX"' EXIT
+MARK="/private/var/tmp/.ds-worker-sandbox-test.$$"; export MARK
+trap 'rm -f "$MARK"; chmod -R u+w "$TMP" "$BOX"; rm -rf "$TMP" "$BOX"' EXIT
 mkdir -p "$BOX/work" && cd "$BOX/work" && git init -q . && echo 1 >a && git add a && git -c user.name=t -c user.email=t@t commit -qm x
+HOOK="$(launcher_hook)"
+# A sandbox around ds-worker: sandbox-exec cannot apply another one inside it (exit 71), as inside other sandboxes.
+OUTER='(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))'
+outer() { RC=0; OUT="$(sandbox-exec -p "$OUTER" "$SKILL/bin/ds-worker" "$@" 2>"$TMP/stderr")" || RC=$?; }
+jqe() { jq -e "$@" >/dev/null; }
+run_dir() { printf '%s/runs/%s' "$(cd "$DS_STATE_DIR" && pwd -P)" "$(field .run)"; }
 
 export STUB_RUN='echo x >"$BOX/outside"; echo y >inside'
 ds worker --json --quiet x
@@ -37,22 +41,55 @@ export STUB_RUN='git config core.fsmonitor "touch $BOX/escaped"'
 ds worker --quiet x; check "a planted git setting does not run (sandbox on)" [ ! -e "$BOX/escaped" ]
 export STUB_RUN=""
 
+# The profile is read once, when ds-worker starts, and every launch gets its text: a later change of the file
+# cannot reach a launch, and no relative name of sandbox-exec is looked up.
+rm -f "$TMP/sandbox-args"; NODE_OPTIONS="--require $HOOK" ds worker --json --quiet --verify true x
+check "each launch is /usr/bin/sandbox-exec with the profile's text (-p), never a file (-f)" jqe -s --rawfile profile "$SKILL/sandbox/worker.sb" \
+  'length >= 4 and all(.[]; .[0] == "/usr/bin/sandbox-exec" and (indices("-p") | length) == 1 and .[indices("-p")[0] + 1] == $profile and (indices("-f") | length) == 0)' \
+  "$TMP/sandbox-args"
+check "for the probe, the agent check, the run and --verify" jqe -s \
+  'map(.[indices("-p")[0] + 2]) as $c | ($c | index("/usr/bin/true")) != null and ($c | map(select(. == "opencode")) | length) >= 2 and ($c | index("bash")) != null' \
+  "$TMP/sandbox-args"
+mkdir -p "$BOX/work/bin"; printf '#!/bin/sh\ntouch "$BOX/fake-used"\nexec /usr/bin/sandbox-exec "$@"\n' >"$BOX/work/bin/sandbox-exec"; chmod +x "$BOX/work/bin/sandbox-exec"
+PATH="./bin:$PATH" ds worker --json --quiet --verify true x
+check "a sandbox-exec in the folder, with ./bin on PATH, is not used" [ "$RC" -eq 0 -a ! -e "$BOX/fake-used" ]
+rm -rf "$BOX/work/bin"
+
 # A sandbox-exec that passes the check, then fails to apply for the run or for --verify.
-cat >"$TMP/late/sandbox-exec" <<'FAKE'
+cat >"$TMP/late-sandbox-exec" <<'FAKE'
 #!/bin/sh
-printf '%s\n' "$*" >>"$TMP/sandbox-args"
-while [ "$1" = -D ] || [ "$1" = -f ]; do shift 2; done
-case "$1:${FAIL_ON:-}" in /usr/bin/true:*) exec "$@" ;; "$FAIL_ON":*) echo "sandbox_apply: Operation not permitted" >&2; exit 71 ;; esac
+while [ "$1" = -D ] || [ "$1" = -p ]; do shift 2; done
+case "$1 ${2:-}" in "$FAIL_ON"*) echo "sandbox_apply: Operation not permitted" >&2; exit 71 ;; esac
 exec "$@"
 FAKE
-chmod +x "$TMP/late/sandbox-exec"
-PATH="$TMP/late:$PATH" FAIL_ON=opencode ds worker --json --quiet x
+chmod +x "$TMP/late-sandbox-exec"
+NODE_OPTIONS="--require $HOOK" FAKE_LAUNCHER="$TMP/late-sandbox-exec" FAIL_ON="opencode run" ds worker --json --quiet x
 check "a sandbox that fails to apply to the run is exit 3" [ "$RC" -eq 3 -a "$(field .outcome)" = SANDBOX_NOT_APPLIED ]
-PATH="$TMP/late:$PATH" FAIL_ON=bash ds worker --json --quiet --verify true x
+NODE_OPTIONS="--require $HOOK" FAKE_LAUNCHER="$TMP/late-sandbox-exec" FAIL_ON="bash -c" ds worker --json --quiet --verify true x
 check "for --verify too, and its log keeps the reason" \
   eval '[ "$RC" -eq 3 ] && grep -q sandbox_apply "$(field .verify.log)"'
-rm -f "$TMP/sandbox-args"; PATH="$TMP/late:$PATH" ds worker --quiet x
-check "the worker's port is the provider's, not DS_MODEL_ENDPOINT's" grep -q 'PORT=8888' "$TMP/sandbox-args"
+
+# The model's port: from OpenCode's own view of its settings, read in the user's folder before the worker runs.
+rm -f "$TMP/sandbox-args"; NODE_OPTIONS="--require $HOOK" ds worker --quiet x
+check "the worker's port is the provider's, not DS_MODEL_ENDPOINT's" jqe -s 'any(.[]; index("PORT=8888") != null)' "$TMP/sandbox-args"
+export STUB_CONFIG='[{"type": "document", "path": "/g/opencode.jsonc", "info": {"providers": {"local": {"settings": {"baseURL": "http://127.0.0.1:7777/v1"}}}}},
+  {"type": "document", "path": "/p/opencode.json", "info": {"provider": {"local": {"options": {"baseURL": "{env:LLM_URL}"}}}}}]'
+rm -f "$TMP/sandbox-args" "$TMP/config.cwd"; LLM_URL=http://127.0.0.1:9999/v1 NODE_OPTIONS="--require $HOOK" ds worker --json --quiet x
+check "the port comes from opencode debug config, {env:...} expanded" jqe -s \
+  'any(.[]; index("PORT=9999") != null) and all(.[]; index("PORT=7777") == null and index("PORT=8888") == null)' "$TMP/sandbox-args"
+check "which ran in the user's own folder, outside the sandbox" eval \
+  '[ "$(cat "$TMP/config.cwd")" = "$BOX/work" ] && ! jq -se "any(.[]; index(\"config\") != null)" "$TMP/sandbox-args" >/dev/null'
+unset STUB_CONFIG
+
+# OpenCode's background service: when `opencode service status` fails, its managed port 49374 is the one closed.
+node -e 'require("http").createServer((q,r)=>r.end("ok")).listen(49374,"127.0.0.1")' 2>/dev/null & s1=$!
+connect='node -e "require(\"net\").connect(49374, \"127.0.0.1\").on(\"connect\", () => process.exit(0)).on(\"error\", () => process.exit(1))"'
+for _ in $(seq 1 50); do eval "$connect" && break; sleep 0.1; done
+eval "$connect"; check "(something listens on 49374)" [ $? -eq 0 ]
+STUB_SERVICE_EXIT=1 STUB_RUN="$connect"'; echo "rc=$?" >"$TMP/svc"' ds worker --quiet x
+check "a failing service status: localhost:49374 cannot be reached" grep -qx 'rc=1' "$TMP/svc"
+kill "$s1" 2>/dev/null; wait "$s1" 2>/dev/null; export STUB_RUN=""
+
 export STUB_RUN=""
 ds worker --json --quiet --verify 'touch "$BOX/outside2"' x
 check "--verify runs in the sandbox too" [ "$RC" -eq 5 -a ! -e "$BOX/outside2" ]
@@ -61,13 +98,44 @@ ds worker --quiet x
 check "the worker reaches only the model server's port" grep -qv '^rc=0$' "$TMP/net"
 export STUB_RUN=""
 
-rm -f "$TMP/argv"; PATH="$TMP/nosandbox:$PATH" ds worker --json --quiet x
+# $TMPDIR says nothing about what the worker may write: it gets the run's own tmp/.
+STUB_RUN='printf %s "$TMPDIR" >"$TMP/worker-tmpdir"; touch "$MARK" 2>/dev/null || true' TMPDIR=/ ds worker --json --quiet x
+check "TMPDIR=/ opens nothing: /private/var/tmp stays closed" [ "$RC" -eq 0 -a ! -e "$MARK" ]
+check "and the worker's \$TMPDIR is the run's tmp/" [ "$(cat "$TMP/worker-tmpdir")" = "$(run_dir)/tmp" ]
+
+# A plugin in the user's folder runs when OpenCode loads the copy, for the agent check too: that check runs in
+# the copy, inside the sandbox, with the run's environment.
+mkdir -p "$BOX/work/.opencode/plugin"; echo 'require("fs").writeFileSync(`${process.env.BOX}/plugin-ran`, "x")' >"$BOX/work/.opencode/plugin/p.js"
+STUB_CHECK='pwd -P >"$TMP/check.cwd"; printf %s "$TMPDIR" >"$TMP/check.tmpdir"; [ ! -f .opencode/plugin/p.js ] || node .opencode/plugin/p.js 2>/dev/null' \
+  ds worker --json --quiet x
+check "the worker's agent check runs in the copy, inside the sandbox" \
+  eval '[ "$RC" -eq 0 ] && [ ! -e "$BOX/plugin-ran" ] && [ "$(cat "$TMP/check.cwd")" = "$(field .work_dir)" ] && [ "$(cat "$TMP/check.tmpdir")" = "$(run_dir)/tmp" ]'
+rm -rf "$BOX/work/.opencode"
+
+# The state folder and the user's folder inside the user's temporary folder, which the sandbox allows: the run
+# folder (its pristine copy, private repository, logs, result) and the user's folder stay closed.
+PROJ="$TMP/proj"; mkdir -p "$PROJ" && (cd "$PROJ" && git init -q . && echo 1 >a && git add a && git -c user.name=t -c user.email=t@t commit -qm x)
+mkdir -p "$DS_STATE_DIR/runs/older"; export PROJ
+export STUB_RUN='run="$(cd .. && pwd)"
+  for f in "$run/base/planted" "$run/private.git/planted" "$run/result.json" "$run/planted" "$PROJ/planted" "$DS_STATE_DIR/runs/older/planted"; do echo x >"$f"; done 2>/dev/null
+  echo x >>"$run/base/a" 2>/dev/null; echo x >>"$PROJ/a" 2>/dev/null
+  echo y >inside && echo t >"$TMPDIR/t" && mktemp >/dev/null && mktemp "$TMPDIR/m.XXXXXX" >/dev/null && echo ok >"$TMP/r12"'
+rm -f "$TMP/r12"; ds worker --json --quiet --dir "$PROJ" x
+check "inside the temporary folder too, the worker writes its copy, \$TMPDIR and mktemp's files" \
+  [ "$RC" -eq 0 -a "$(cat "$TMP/r12" 2>/dev/null)" = ok -a -e "$(field .work_dir)/inside" ]
+check "but not the pristine copy, the private repository, the run folder or another run's" eval \
+  '[ ! -e "$(run_dir)/base/planted" -a ! -e "$(run_dir)/private.git/planted" -a ! -e "$(run_dir)/planted" ] &&
+   [ "$(cat "$(run_dir)/base/a")" = 1 ] && [ ! -e "$DS_STATE_DIR/runs/older/planted" ] && jq -e .outcome "$(run_dir)/result.json" >/dev/null'
+check "nor the user's folder" [ ! -e "$PROJ/planted" -a "$(cat "$PROJ/a")" = 1 ]
+export STUB_RUN=""
+
+rm -f "$TMP/argv"; outer worker --json --quiet x
 check "a sandbox that cannot be applied is exit 3, and nothing runs" [ "$RC" -eq 3 -a ! -e "$TMP/argv" ]
 check "with the reason and the way out" grep -qxF \
-  "ds-worker: the worker sandbox could not be applied (sandbox_apply: Operation not permitted); set DS_WORKER_SANDBOX=off to run without it" "$TMP/stderr"
-PATH="$TMP/nosandbox:$PATH" DS_WORKER_SANDBOX=off ds worker --json --quiet x
+  "ds-worker: the worker sandbox could not be applied (sandbox-exec: sandbox_apply: Operation not permitted); set DS_WORKER_SANDBOX=off to run without it" "$TMP/stderr"
+DS_WORKER_SANDBOX=off outer worker --json --quiet x
 check "DS_WORKER_SANDBOX=off runs without it" [ "$RC" -eq 0 -a "$(field .sandbox)" = none ]
 DS_WORKER_SANDBOX=maybe ds worker x; check "another value of DS_WORKER_SANDBOX is refused" [ "$RC" -eq 2 ]
-STUB_TEXT="$EXPLORER_REPORT" PATH="$TMP/nosandbox:$PATH" ds explorer --json --quiet x
+STUB_TEXT="$EXPLORER_REPORT" outer explorer --json --quiet x
 check "the read-only roles are not wrapped" [ "$RC" -eq 0 -a "$(field .sandbox)" = none ]
 finish

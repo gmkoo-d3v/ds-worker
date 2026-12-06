@@ -6,24 +6,27 @@ import { jqString, parseJson } from "./io.mts";
 
 export type Parsed = { session: unknown; tools: unknown[]; tokens: unknown; text: string; errors: string[] };
 
-export function opencode(args: string[], cwd?: string): { ok: boolean; stdout: string } {
+export type Wrap = (command: string[]) => string[];
+
+export function opencode(args: string[], cwd?: string, wrap?: Wrap, env?: Record<string, string>): { ok: boolean; stdout: string } {
   let dir: string;
   try {
-    dir = mkdtempSync(join(tmpdir(), "oc-"));
+    dir = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
   } catch {
     return { ok: false, stdout: "" };
   }
   const file = join(dir, "stdout");
+  const command = wrap === undefined ? ["opencode", ...args] : wrap(["opencode", ...args]);
   try {
     const fd = openSync(file, "w");
     let status: number | null = null;
     try {
-      status = spawnSync("opencode", args, {
+      status = spawnSync(command[0] ?? "", command.slice(1), {
         cwd,
         stdio: ["ignore", fd, "ignore"],
         timeout: 30000,
         killSignal: "SIGKILL",
-        env: cwd ? { ...process.env, PWD: cwd } : process.env,
+        env: { ...process.env, ...env, ...(cwd ? { PWD: cwd } : {}) },
       }).status;
     } finally {
       closeSync(fd);
@@ -49,10 +52,10 @@ function agents(json: string): Agent[] | null {
   }
 }
 
-export function checkAgent(agent: string, dir: string, access: "read-only" | "write"): string {
+export function checkAgent(agent: string, dir: string, access: "read-only" | "write", wrap?: Wrap, env?: Record<string, string>): string {
   let found: Agent[] = [];
-  for (const server of ["--standalone", "", "--standalone", ""]) {
-    const run = opencode(["debug", "agents", ...(server ? [server] : [])], dir);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const run = opencode(["debug", "agents", "--standalone"], dir, wrap, env);
     found = (run.ok && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
     if (found.length > 0) break;
   }

@@ -1,4 +1,5 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,7 +7,7 @@ import { KEYS, configPath, loadConfig, setting } from "./config.mts";
 import { authConfig, providerBaseUrl } from "./direct-call.mts";
 import { callerDir, onPath, readIfFile } from "./io.mts";
 import { checkAgent, opencode } from "./opencode-cli.mts";
-import { sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
+import { loadProfile, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
 
@@ -62,7 +63,7 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
     const skillCurrent = readIfFile(join(SKILL, "SKILL.md"));
     report("OpenCode skill worker is the current version (install.sh updates it)", skillInstalled !== null && skillCurrent !== null && skillInstalled.equals(skillCurrent));
 
-    const endpoint = config.DS_MODEL_ENDPOINT || providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "");
+    const endpoint = config.DS_MODEL_ENDPOINT || providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "", callerDir());
     if (endpoint === "") console.log("--    direct: no endpoint configured");
     else {
       const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
@@ -75,12 +76,17 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
     if (config.DS_WORKER_SANDBOX === "off") {
       console.log("--    worker sandbox: off");
     } else if (config.DS_WORKER_SANDBOX === "on") {
+      let run = "";
       try {
-        const paths = sandboxPaths(resolve(callerDir()), resolve(callerDir(), config.DS_STATE_DIR), workerEndpoint(config.DS_MODEL));
-        const problem = sandboxProblem(paths);
+        run = mkdtempSync(join(tmpdir(), "ds-doctor-"));
+        for (const name of ["work", "tmp", "opencode"]) mkdirSync(join(run, name));
+        const paths = sandboxPaths(run, workerEndpoint(config.DS_MODEL, callerDir()), resolve(callerDir()));
+        const problem = sandboxProblem(paths, loadProfile());
         report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (DS_WORKER_SANDBOX=off turns it off)`}`, problem === null);
       } catch (error) {
         report(`the worker sandbox can be applied: ${error instanceof Error ? error.message : String(error)} (DS_WORKER_SANDBOX=off turns it off)`, false);
+      } finally {
+        if (run !== "") rmSync(run, { recursive: true, force: true });
       }
     } else {
       report("DS_WORKER_SANDBOX must be on or off", false);

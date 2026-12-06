@@ -70,8 +70,8 @@ run; check "with the sandbox off it says so" grep -qx -- '--    worker sandbox: 
 if [ "$(uname)" = Darwin ] && sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
   healthy; DS_WORKER_SANDBOX=on run
   check "the worker sandbox can be applied" eval '[ "$RC" -eq 0 ] && grep -qx "ok    the worker sandbox can be applied" "$TMP/out"'
-  mkdir -p "$TMP/nosandbox"; printf '#!/bin/sh\necho "sandbox_apply: Operation not permitted" >&2\nexit 71\n' >"$TMP/nosandbox/sandbox-exec"; chmod +x "$TMP/nosandbox/sandbox-exec"
-  PATH="$TMP/nosandbox:$PATH" DS_WORKER_SANDBOX=on run
-  check "a sandbox that cannot be applied fails, with the reason" eval '[ "$RC" -eq 1 ] && grep -qxF "FAIL  the worker sandbox can be applied: sandbox_apply: Operation not permitted (DS_WORKER_SANDBOX=off turns it off)" "$TMP/out"'
+  # Inside another sandbox, sandbox-exec cannot apply its own (exit 71).
+  RC=0; DS_WORKER_SANDBOX=on sandbox-exec -p '(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))' "$DOC" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  check "a sandbox that cannot be applied fails, with the reason" eval '[ "$RC" -eq 1 ] && grep -qxF "FAIL  the worker sandbox can be applied: sandbox-exec: sandbox_apply: Operation not permitted (DS_WORKER_SANDBOX=off turns it off)" "$TMP/out"'
 fi
 finish

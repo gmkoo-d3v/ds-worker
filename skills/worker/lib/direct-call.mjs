@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { jqString, parseJson, readIfFile } from "./io.mjs";
+import { opencode } from "./opencode-cli.mjs";
 function at(value, key) {
     return typeof value === "object" && value !== null && !Array.isArray(value)
         ? value[key]
@@ -8,7 +9,27 @@ function at(value, key) {
 function asObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
 }
-export function providerBaseUrl(provider) {
+function baseUrlIn(doc, provider) {
+    const settings = at(at(at(at(doc, "providers"), provider), "settings"), "baseURL");
+    const options = at(at(at(at(doc, "provider"), provider), "options"), "baseURL");
+    return typeof settings === "string" ? settings : typeof options === "string" ? options : null;
+}
+function fromSources(json, provider) {
+    let sources;
+    try {
+        sources = parseJson(json);
+    }
+    catch {
+        return null;
+    }
+    if (!Array.isArray(sources))
+        return null;
+    let chosen = "";
+    for (const source of sources)
+        chosen = baseUrlIn(at(source, "info"), provider) ?? chosen;
+    return chosen;
+}
+function fromGlobalFile(provider) {
     const home = process.env.HOME ?? "";
     const cfg = `${process.env.XDG_CONFIG_HOME || `${home}/.config`}/opencode/opencode.jsonc`;
     const buffer = readIfFile(cfg);
@@ -24,10 +45,12 @@ export function providerBaseUrl(provider) {
     catch {
         return "";
     }
-    const first = at(at(at(at(doc, "providers"), provider), "settings"), "baseURL");
-    const second = at(at(at(at(doc, "provider"), provider), "options"), "baseURL");
-    const chosen = first === null || first === undefined || first === false ? second : first;
-    return typeof chosen === "string" ? chosen : "";
+    return baseUrlIn(doc, provider) ?? "";
+}
+export function providerBaseUrl(provider, cwd) {
+    const config = opencode(["debug", "config", "--standalone"], cwd);
+    const chosen = (config.ok ? fromSources(config.stdout, provider) : null) ?? fromGlobalFile(provider);
+    return chosen.replace(/\{env:([^}]*)\}/g, (_, name) => process.env[name] ?? "");
 }
 export function authConfig(keyEnv) {
     if (keyEnv === "")

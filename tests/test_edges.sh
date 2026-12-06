@@ -55,8 +55,9 @@ TMPDIR="$TMP/none" DS_WORKER_SANDBOX=off ds worker --quiet x
 check "a run that cannot start leaves no run folder and no stack trace" \
   eval '[ "$RC" -eq 2 ] && [ "$(worker_runs)" = "$before" ] && no_trace "$TMP/stderr"'
 if [ "$(uname)" = Darwin ]; then
-  TMPDIR="$TMP/none" DS_WORKER_SANDBOX=on ds worker --quiet x
-  check "a sandbox that cannot be prepared: exit 3, no run folder, no stack trace" \
+  STUB_CONFIG='[{"type": "document", "path": "/p", "info": {"providers": {"local": {"settings": {"baseURL": "no URL"}}}}}]' \
+    DS_WORKER_SANDBOX=on ds worker --quiet x
+  check "a sandbox that cannot be prepared (no port for the model): exit 3, no run folder, no stack trace" \
     eval '[ "$RC" -eq 3 ] && [ "$(worker_runs)" = "$before" ] && no_trace "$TMP/stderr"'
 fi
 cd "$TMP" || exit 1

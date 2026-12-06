@@ -1,84 +1,112 @@
 #!/usr/bin/env bash
-# The worker sandbox (macOS sandbox-exec): writes only in the run's folder, OpenCode's own
-# folder of ds-worker and $TMPDIR; the network only to this computer and the model's port.
+# The worker sandbox (macOS sandbox-exec) on a real run folder: writes only in the run's copy, its tmp/, its
+# OpenCode folder and the user's temporary folder; the network only to this computer and the model's port.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [ "$(uname)" = Darwin ] || { echo "SKIP the worker sandbox is for macOS"; exit 0; }
 sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo "SKIP sandbox-exec cannot run here (inside another sandbox?)"; exit 0; }
-# $TMPDIR and the user's temporary folder are writable inside, so the test folders live elsewhere.
+# The state folder and the user's folder both lie in the user's temporary folder, which is writable inside:
+# the run folder and the user's folder must stay closed all the same. OUT is outside every writable place.
+UT="$(getconf DARWIN_USER_TEMP_DIR)"; UT="${UT%/}"
+FIX="$(mktemp -d "$UT/ds-sandbox-test.XXXXXX")" || exit 1
 OUT="$(mktemp -d /private/tmp/ds-sandbox-test.XXXXXX)" || exit 1
-trap 'chmod -R u+w "$TMP" "$OUT"; rm -rf "$TMP" "$OUT"' EXIT
-export TMPDIR="$OUT/tmp"; mkdir -p "$TMPDIR"; TMP="$OUT"; mkdir -p "$TMP/work" "$TMP/state"
-export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+trap 'chmod -R u+w "$TMP" "$FIX" "$OUT"; rm -rf "$TMP" "$FIX" "$OUT"' EXIT
+FIX="$(cd "$FIX" && pwd -P)"
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t SKILL
 ENDPOINT=http://127.0.0.1:8888/v1
+mkdir -p "$FIX/proj" && (cd "$FIX/proj" && git init -q && echo a >a && git add -A && git commit -qm x) || exit 1
 
-# in <dir> <endpoint> <command...>: runs the command in <dir> inside the worker sandbox.
+# A stub opencode: `service status` prints $SVC_URL, and fails when SVC_EXIT says so.
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\n[ "$1 $2" = "service status" ] || exit 1\nprintf "%%s\\n" "${SVC_URL:-}"; exit "${SVC_EXIT:-0}"\n' >"$TMP/bin/opencode"
+chmod +x "$TMP/bin/opencode"; export PATH="$TMP/bin:$PATH"
+
+RUN="$(node --input-type=module -e 'const c = await import(process.argv[1]); process.stdout.write(c.prepareRun(process.argv[2], process.argv[3]).run)' \
+  "$SKILL/lib/isolated-copy.mjs" "$FIX/state" "$FIX/proj")" || exit 1
+echo '{}' >"$RUN/result.json"; echo log >"$RUN/worker.stderr"; mkdir -p "$FIX/state/runs/other"
+
+# in.mjs <run> <target> <endpoint> [command...]: runs the command in the run's copy inside the worker sandbox;
+# without a command it prints the sandbox paths, and with "argv" the launch it would make.
 cat >"$TMP/in.mjs" <<'NODE'
 import { spawnSync } from "node:child_process";
-const [dir, state, endpoint, ...command] = process.argv.slice(2);
-const s = await import(process.env.SANDBOX_MODULE);
-const paths = s.sandboxPaths(dir, state, endpoint);
-const full = s.sandboxCommand(command, paths);
-const run = spawnSync(full[0], full.slice(1), { cwd: dir, stdio: "inherit", env: { ...process.env, ...s.sandboxEnv(paths) } });
-process.exitCode = run.status ?? 1;
+const [run, target, endpoint, ...command] = process.argv.slice(2);
+const s = await import(`${process.env.SKILL}/lib/sandbox.mjs`);
+const paths = s.sandboxPaths(run, endpoint, target);
+if (command.length === 0) process.stdout.write(JSON.stringify(paths));
+else if (command[0] === "argv") process.stdout.write(JSON.stringify(s.sandboxCommand(["/usr/bin/true"], paths, "PROFILE TEXT")));
+else {
+  const full = s.sandboxCommand(command, paths, s.loadProfile());
+  const done = spawnSync(full[0], full.slice(1), { cwd: paths.work, stdio: "inherit", env: { ...process.env, ...s.sandboxEnv(paths) } });
+  process.exitCode = done.status ?? 1;
+}
 NODE
-export SANDBOX_MODULE="$SKILL/lib/sandbox.mjs"
-inside() { local dir="$1" endpoint="$2"; shift 2; node "$TMP/in.mjs" "$dir" "$TMP/state" "$endpoint" "$@" >/dev/null 2>&1; }
-# refused <what> <file>: a write there fails and leaves nothing (a file that got through is removed again).
+jqe() { jq -e "$@" >/dev/null; }
+inside() { node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" "$@" >/dev/null 2>&1; }
+# refused <what> <file>: a new file there cannot be made (one that got through is removed again).
 refused() {
-  if inside "$TMP/work" "$ENDPOINT" touch "$2" || [ -e "$2" ]; then rm -f "$2"; check "refused: $1" false
+  if inside touch "$2" || [ -e "$2" ]; then rm -f "$2"; check "refused: $1" false
   else check "refused: $1" true; fi
 }
+# unchanged <what> <file>: a file there cannot be appended to.
+unchanged() {
+  local before; before="$(cksum <"$2")"
+  inside sh -c 'echo x >>"$1"' _ "$2"
+  check "refused: $1" [ "$(cksum <"$2")" = "$before" ]
+}
 
-inside "$TMP/work" "$ENDPOINT" touch inside; check "a write inside the folder works" [ -e "$TMP/work/inside" ]
-inside "$TMP/work" "$ENDPOINT" sh -c 'mktemp "$TMPDIR/x.XXXXXX" >/dev/null'; check "\$TMPDIR is writable" [ $? -eq 0 ]
-inside "$TMP/work" "$ENDPOINT" mktemp; check "the user's temporary folder is writable (mktemp ignores \$TMPDIR)" [ $? -eq 0 ]
-refused "next to the folder" "$TMP/next"
+node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" argv >"$TMP/argv.json"
+check "the launcher is /usr/bin/sandbox-exec, with the profile's text (-p), never a file (-f)" jqe \
+  '.[0] == "/usr/bin/sandbox-exec" and (indices("-p") | length) == 1 and .[indices("-p")[0] + 1] == "PROFILE TEXT" and (indices("-f") | length) == 0' "$TMP/argv.json"
+
+inside touch inside; check "a write in the run's copy works" [ -e "$RUN/work/inside" ]
+inside sh -c '[ "$TMPDIR" = "$1" ] && mktemp "$TMPDIR/x.XXXXXX"' _ "$RUN/tmp"; check "\$TMPDIR is the run's tmp/, and writable" [ $? -eq 0 ]
+inside mktemp; check "mktemp works" [ $? -eq 0 ]
+inside touch "$FIX/user-tmp"; check "the user's temporary folder is writable (macOS tools use it whatever \$TMPDIR says)" [ -e "$FIX/user-tmp" ]
+inside sh -c 'echo w >w && git add w && git commit -qm w'
+check "a commit in the copy works" [ "$(git -C "$RUN/work" log -1 --format=%s)" = w ]
+inside sh -c 'mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME" && touch "$XDG_DATA_HOME/d" "$XDG_STATE_HOME/s" && [ -z "${XDG_CACHE_HOME:-}" ]'
+check "OpenCode's data and state go to the run's own folder; its cache stays the user's, read only" \
+  [ -e "$RUN/opencode/data/d" -a -e "$RUN/opencode/state/s" ]
+
+refused "the pristine copy" "$RUN/base/new"
+unchanged "a file of the pristine copy" "$RUN/base/a"
+refused "the private repository" "$RUN/private.git/new"
+unchanged "the private repository's config" "$RUN/private.git/config"
+unchanged "the result" "$RUN/result.json"
+unchanged "the run's logs" "$RUN/worker.stderr"
+refused "a new file in the run folder (a result planted early)" "$RUN/planted"
+refused "another run's folder" "$FIX/state/runs/other/x"
+refused "the user's folder" "$FIX/proj/new"
+unchanged "a file in the user's folder" "$FIX/proj/a"
+unchanged "the user's git config" "$FIX/proj/.git/config"
+refused "next to the folders, outside the temporary folder" "$OUT/next"
+refused "/private/var/tmp" "/private/var/tmp/.ds-sandbox-test-$$"
 refused "the home folder" "$HOME/.ds-sandbox-test-$$"
 [ ! -w /opt/homebrew/bin ] || refused "a folder on PATH" "/opt/homebrew/bin/.ds-sandbox-test-$$"
 [ ! -w /Applications ] || refused "/Applications" "/Applications/.ds-sandbox-test-$$"
 mkdir -p "$HOME/.cache/opencode" "$HOME/.local/share/opencode"
 refused "the user's OpenCode cache" "$HOME/.cache/opencode/.ds-sandbox-test-$$"
 refused "the user's OpenCode data" "$HOME/.local/share/opencode/.ds-sandbox-test-$$"
-mkdir -p "$TMP/state/runs"; refused "ds-worker's own logs" "$TMP/state/runs/x"
-inside "$TMP/work" "$ENDPOINT" sh -c 'mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME" && touch "$XDG_DATA_HOME/d" "$XDG_STATE_HOME/s" && [ -z "${XDG_CACHE_HOME:-}" ]'
-check "OpenCode's data and state go to ds-worker's own folder; its cache stays the user's, read only" \
-  [ -e "$TMP/state/opencode/data/d" -a -e "$TMP/state/opencode/state/s" ]
-
-ln -s work "$TMP/link"; inside "$TMP/link" "$ENDPOINT" touch through-link
-check "a linked folder works through its real path" [ -e "$TMP/work/through-link" ]
-(cd "$TMP/work" && git init -q && echo base >base && git add -A && git commit -qm x && git worktree add -q "$TMP/wt")
-inside "$TMP/wt" "$ENDPOINT" sh -c 'echo w >w && git add w && git commit -qm w'
-check "a commit in a linked worktree works" [ "$(git -C "$TMP/wt" log -1 --format=%s)" = w ]
-
-# What git runs comes from its config and hooks, and ds-worker runs git outside the sandbox afterwards.
-inside "$TMP/work" "$ENDPOINT" git config core.fsmonitor "touch $TMP/escaped"
-check "the folder's git config cannot be changed" [ -z "$(git -C "$TMP/work" config core.fsmonitor)" ]
-inside "$TMP/work" "$ENDPOINT" sh -c 'echo x >.git/hooks/post-commit'
-check "no git hook can be added" [ ! -e "$TMP/work/.git/hooks/post-commit" ]
-inside "$TMP/work" "$ENDPOINT" mv .git .git.old
-check ".git cannot be moved aside (and replaced)" [ -d "$TMP/work/.git" -a ! -e "$TMP/work/.git.old" ]
-inside "$TMP/wt" "$ENDPOINT" sh -c 'echo "gitdir: /tmp" >.git'
-check "a linked worktree's .git file cannot be replaced" grep -q "^gitdir: $TMP/work/.git/worktrees/" "$TMP/wt/.git"
-inside "$TMP/wt" "$ENDPOINT" git config core.fsmonitor "touch $TMP/escaped"
-check "nor the main repository's config, from the worktree" [ -z "$(git -C "$TMP/work" config core.fsmonitor)" ]
 
 # OpenCode's background service runs outside any sandbox and runs agents for whoever asks it on localhost: its
 # port is closed, other local ports stay open (OpenCode's own private server needs one).
 node -e 'const s=require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$TMP/svc" & s1=$!
 node -e 'const s=require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",()=>console.log(s.address().port))' >"$TMP/other" & s2=$!
 for _ in $(seq 1 50); do [ -s "$TMP/svc" ] && [ -s "$TMP/other" ] && break; sleep 0.1; done
-mkdir -p "$TMP/svcbin"; printf '#!/bin/sh\n[ "$1 $2" = "service status" ] && echo "http://127.0.0.1:%s"\n' "$(cat "$TMP/svc")" >"$TMP/svcbin/opencode"; chmod +x "$TMP/svcbin/opencode"
-PATH="$TMP/svcbin:$PATH" inside "$TMP/work" "$ENDPOINT" curl -sf -m 3 "http://127.0.0.1:$(cat "$TMP/svc")/"
+SVC_URL="http://127.0.0.1:$(cat "$TMP/svc")" inside curl -sf -m 3 "http://127.0.0.1:$(cat "$TMP/svc")/"
 check "OpenCode's background service cannot be reached" [ $? -ne 0 ]
-PATH="$TMP/svcbin:$PATH" inside "$TMP/work" "$ENDPOINT" curl -sf -m 3 "http://127.0.0.1:$(cat "$TMP/other")/"
+SVC_URL="http://127.0.0.1:$(cat "$TMP/svc")" inside curl -sf -m 3 "http://127.0.0.1:$(cat "$TMP/other")/"
 check "another local port can" [ $? -eq 0 ]
-kill "$s1" "$s2" 2>/dev/null
+kill "$s1" "$s2" 2>/dev/null; wait "$s1" "$s2" 2>/dev/null
+SVC_EXIT=1 SVC_URL="http://127.0.0.1:1234" node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" >"$TMP/paths.json"
+check "a failing service status closes OpenCode's managed port, 49374" jqe '.servicePort == 49374' "$TMP/paths.json"
+SVC_URL="no service" node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" >"$TMP/paths.json"
+check "and so does one that names no URL" jqe '.servicePort == 49374' "$TMP/paths.json"
 
 # The network. This computer's own addresses count as localhost, so the check needs another host.
 if ! curl -s -m 5 -o /dev/null https://example.com; then echo "SKIP no internet for the network checks"; else
-  inside "$TMP/work" https://example.com/v1 curl -sf -m 8 -o /dev/null https://example.com
+  node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://example.com/v1 curl -sf -m 8 -o /dev/null https://example.com >/dev/null 2>&1
   check "the model server's port is reachable, by name" [ $? -eq 0 ]
-  inside "$TMP/work" http://127.0.0.1:8888/v1 curl -sf -m 8 -o /dev/null https://example.com
+  inside curl -sf -m 8 -o /dev/null https://example.com
   check "another port is not" [ $? -ne 0 ]
 fi
 finish

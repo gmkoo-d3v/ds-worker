@@ -34,6 +34,7 @@ WORKER_REPORT=$'### STATUS\n### CHANGES\n### VERIFICATION\n### NOT DONE\n### RIS
 # A stub `opencode` first on PATH, and settings that touch nothing real.
 # `opencode run` leaves its arguments in $TMP/argv and its directory in $TMP/cwd,
 # runs the shell code in $STUB_RUN, then answers with $STUB_TEXT. `debug agents` runs $STUB_CHECK first.
+# `debug config` leaves its directory in $TMP/config.cwd and prints $STUB_CONFIG, or fails when that is unset.
 stub_opencode() {
   mkdir -p "$TMP/bin" "$TMP/work"
   cat >"$TMP/bin/opencode" <<'STUB'
@@ -42,13 +43,17 @@ printf '%s\n' "$*" >>"$TMP/opencode.calls"   # every call, for the tests that ex
 case "${1:-} ${2:-}" in
   "debug agents")
     eval "${STUB_CHECK:-}"
-    # A server that is still loading lists only the built-in agents.
-    if [ "${3:-service}" = "${STUB_LOADING:-}" ]; then echo '[{"name": "build"}]'; exit 0; fi
+    # A server that is still loading lists only the built-in agents, once.
+    if [ -n "${STUB_LOADING:-}" ] && [ ! -e "$STUB_LOADING" ]; then touch "$STUB_LOADING"; echo '[{"name": "build"}]'; exit 0; fi
     if [ -n "${STUB_COLD:-}" ] && [ ! -e "$STUB_COLD" ]; then touch "$STUB_COLD"; echo "[]"; exit 0; fi
     if [ -n "${STUB_AGENTS+x}" ]; then printf '%s' "$STUB_AGENTS"; else cat "$TMP/agents.json"; fi
     exit "${STUB_AGENTS_EXIT:-0}" ;;
+  "debug config")
+    pwd >"$TMP/config.cwd"
+    [ -n "${STUB_CONFIG+x}" ] || exit 1
+    printf '%s' "$STUB_CONFIG" ;;
   "models "*) printf '%s\n' local/model other/model ;;
-  "service status") printf '%s\n' "${STUB_SERVICE:-}" ;;
+  "service status") printf '%s\n' "${STUB_SERVICE:-}"; exit "${STUB_SERVICE_EXIT:-0}" ;;
   "api session.interrupt") printf '{"interrupted":true}\n' ;;
   "api session.active") printf '%s\n' "${STUB_ACTIVE:-[]}" ;;
   "run "*)
@@ -64,6 +69,26 @@ STUB
     [agent("ds-explorer"; ["read", "grep"]), agent("ds-reviewer"; ["read"]), agent("doc-critic"; ["read"]),
      agent("ds-worker"; ["read", "edit", "shell"])]' >"$TMP/agents.json"
   export TMP PATH="$TMP/bin:$PATH" DS_CONFIG="$TMP/config" DS_STATE_DIR="$TMP/state" XDG_CONFIG_HOME="$TMP/xdg" DS_MODEL=local/model
-  unset DS_MODEL_CRITIC DS_MODEL_ENDPOINT DS_MODEL_API_KEY_ENV DS_IDLE_TIMEOUT DS_MAX_RUNTIME STUB_AGENTS
+  unset DS_MODEL_CRITIC DS_MODEL_ENDPOINT DS_MODEL_API_KEY_ENV DS_IDLE_TIMEOUT DS_MAX_RUNTIME STUB_AGENTS STUB_CONFIG
   export STUB_RUN="" STUB_TEXT=""
+}
+
+# A file for NODE_OPTIONS=--require that watches ds-worker start /usr/bin/sandbox-exec: each launch is one JSON
+# line in $TMP/sandbox-args, and $FAKE_LAUNCHER, when set, runs in its place.
+launcher_hook() {
+  cat >"$TMP/launcher.cjs" <<'HOOK'
+const cp = require("child_process");
+const fs = require("fs");
+const watch = (original) => function (file, args, ...rest) {
+  if (file === "/usr/bin/sandbox-exec") {
+    fs.appendFileSync(`${process.env.TMP}/sandbox-args`, `${JSON.stringify([file, ...args])}\n`);
+    if (process.env.FAKE_LAUNCHER) file = process.env.FAKE_LAUNCHER;
+  }
+  return original.call(this, file, args, ...rest);
+};
+cp.spawn = watch(cp.spawn);
+cp.spawnSync = watch(cp.spawnSync);
+require("module").syncBuiltinESMExports();
+HOOK
+  echo "$TMP/launcher.cjs"
 }

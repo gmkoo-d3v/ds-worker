@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { jqString, parseJson, readIfFile } from "./io.mts";
+import { opencode } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
 
 function at(value: unknown, key: string): unknown {
@@ -16,7 +17,22 @@ type Reply = { choices?: unknown; usage?: unknown; error?: unknown; detail?: unk
 type Choice = { message?: unknown; finish_reason?: unknown };
 type Message = { content?: unknown };
 
-export function providerBaseUrl(provider: string): string {
+function baseUrlIn(doc: unknown, provider: string): string | null {
+  const settings = at(at(at(at(doc, "providers"), provider), "settings"), "baseURL");
+  const options = at(at(at(at(doc, "provider"), provider), "options"), "baseURL");
+  return typeof settings === "string" ? settings : typeof options === "string" ? options : null;
+}
+
+function fromSources(json: string, provider: string): string | null {
+  let sources: unknown;
+  try { sources = parseJson(json); } catch { return null; }
+  if (!Array.isArray(sources)) return null;
+  let chosen = "";
+  for (const source of sources) chosen = baseUrlIn(at(source, "info"), provider) ?? chosen;
+  return chosen;
+}
+
+function fromGlobalFile(provider: string): string {
   const home = process.env.HOME ?? "";
   const cfg = `${process.env.XDG_CONFIG_HOME || `${home}/.config`}/opencode/opencode.jsonc`;
   const buffer = readIfFile(cfg);
@@ -26,10 +42,13 @@ export function providerBaseUrl(provider: string): string {
     .replace(/("(?:\\.|[^"\\])*")|,(\s*[\]}])/g, (_, quoted: string | undefined, close: string | undefined) => quoted ?? close ?? "");
   let doc: unknown;
   try { doc = parseJson(text); } catch { return ""; }
-  const first = at(at(at(at(doc, "providers"), provider), "settings"), "baseURL");
-  const second = at(at(at(at(doc, "provider"), provider), "options"), "baseURL");
-  const chosen = first === null || first === undefined || first === false ? second : first;
-  return typeof chosen === "string" ? chosen : "";
+  return baseUrlIn(doc, provider) ?? "";
+}
+
+export function providerBaseUrl(provider: string, cwd: string): string {
+  const config = opencode(["debug", "config", "--standalone"], cwd);
+  const chosen = (config.ok ? fromSources(config.stdout, provider) : null) ?? fromGlobalFile(provider);
+  return chosen.replace(/\{env:([^}]*)\}/g, (_, name: string) => process.env[name] ?? "");
 }
 
 export function authConfig(keyEnv: string): string | null {

@@ -72,10 +72,11 @@ refused "an idle limit that is no number" explorer --idle-timeout soon x
 refused "a time limit of zero" explorer --max-runtime 0 x
 refused "a missing folder" explorer --dir "$TMP/none" x
 STUB_AGENTS_EXIT=9 refused "an agent list from a failing command" explorer x
-for server in service --standalone; do   # seen 2026-12-05 on a busy computer
-  STUB_LOADING="$server" STUB_TEXT="$EXPLORER_REPORT" ds explorer x
-  check "a run starts although the $server agent list is not complete yet" [ "$RC" -eq 0 ]
-done
+rm -f "$TMP/loading"; STUB_LOADING="$TMP/loading" STUB_TEXT="$EXPLORER_REPORT" ds explorer x   # seen 2026-12-05 on a busy computer
+check "a run starts although the first agent list is not complete yet" [ "$RC" -eq 0 -a -e "$TMP/loading" ]
+rm -f "$TMP/opencode.calls"; STUB_AGENTS_EXIT=9 ds explorer x
+check "the agent check asks a private server only, four times" eval \
+  '[ "$(grep -c "^debug agents" "$TMP/opencode.calls")" -eq 4 ] && [ "$(grep -c "^debug agents --standalone$" "$TMP/opencode.calls")" -eq 4 ]'
 refused "a missing file" explorer --file "$TMP/none" x
 refused "--verify for a reader" explorer --verify true x
 refused "a writer in the home folder" worker --dir "$HOME" x

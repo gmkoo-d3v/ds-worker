@@ -39,6 +39,17 @@ check "the baseURL comes from opencode.jsonc" [ "$(tail -n1 "$TMP/curl.args")" =
 printf '{"providers": {"local": {"settings": {"baseURL": "http://127.0.0.1:8/v1"}}}}' >"$XDG_CONFIG_HOME/opencode/opencode.jsonc"
 ds direct "hi"
 check "also from the v2 form of that file" [ "$(tail -n1 "$TMP/curl.args")" = http://127.0.0.1:8/v1/chat/completions ]
+# What OpenCode itself reads: every source in order, the last one that sets the provider's baseURL wins.
+export STUB_CONFIG='[{"type": "document", "path": "/g/opencode.jsonc", "info": {"providers": {"local": {"settings": {"baseURL": "http://127.0.0.1:7/v1"}}}}},
+  {"type": "directory", "path": "/g"},
+  {"type": "document", "path": "/p/opencode.json", "info": {"provider": {"local": {"options": {"baseURL": "{env:LLM_URL}"}}}}},
+  {"type": "document", "path": "/p/.opencode/opencode.json", "info": {"providers": {"other": {"settings": {"baseURL": "http://127.0.0.1:6/v1"}}}}}]'
+rm -f "$TMP/opencode.calls" "$TMP/config.cwd"; LLM_URL=http://127.0.0.1:8888/v1 ds direct "hi"
+check "the baseURL comes from opencode debug config: its last source, {env:...} expanded" \
+  [ "$RC" -eq 0 -a "$(tail -n1 "$TMP/curl.args")" = http://127.0.0.1:8888/v1/chat/completions ]
+check "asked in the folder of the call, of a private server" \
+  eval '[ "$(cat "$TMP/config.cwd")" = "$TMP" ] && grep -qx "debug config --standalone" "$TMP/opencode.calls"'
+unset STUB_CONFIG
 export DS_MODEL_ENDPOINT=http://stub/v1 DS_MODEL_API_KEY_ENV=MY_KEY MY_KEY=sekret
 ds direct "hi"
 check "the key is in curl.stdin" grep -q sekret "$TMP/curl.stdin"
