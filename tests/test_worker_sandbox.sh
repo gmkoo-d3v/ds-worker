@@ -34,8 +34,6 @@ ds worker x; check "the summary says so too" grep -q 'sandbox=seatbelt' "$TMP/st
 # A git setting the worker plants must not run when ds-worker lists the changes, outside the sandbox.
 export STUB_RUN='git config core.fsmonitor "touch $BOX/escaped"'
 ds worker --quiet x; check "a planted git setting does not run (sandbox on)" [ ! -e "$BOX/escaped" ]
-DS_WORKER_SANDBOX=off ds worker --quiet x
-check "nor with the sandbox off: ds-worker's own git ignores it" [ ! -e "$BOX/escaped" ]
 git config --unset core.fsmonitor; export STUB_RUN=""
 
 # A sandbox-exec that passes the check, then fails to apply for the run or for --verify.

@@ -1,28 +1,8 @@
-# ds-worker settings. KEY=value, one per line; `ds-doctor --config` shows what is
-# in effect. An environment variable of the same name wins for a single call.
-# This file is read, never executed.
-
-# The model for explorer, reviewer, worker and direct, as `opencode models` prints it.
 #DS_MODEL=provider/model
-
-# The critic's model. Pick another one than DS_MODEL: the point is a second
-# opinion. Empty = OpenCode's default model.
 #DS_MODEL_CRITIC=provider/model
-
-# `ds-worker direct` only: the OpenAI-compatible URL ending in /v1 (empty = the
-# provider's baseURL in opencode.jsonc), and the NAME of the environment
-# variable that holds its API key.
 #DS_MODEL_ENDPOINT=http://localhost:8000/v1
 #DS_MODEL_API_KEY_ENV=MY_API_KEY
-
-# Seconds without a new event from the run (0 = no limit), and seconds in total;
-# --verify gets the same total again.
 #DS_IDLE_TIMEOUT=1200
 #DS_MAX_RUNTIME=3600
-
-# Where logs and worktrees go.
 #DS_STATE_DIR=~/.local/state/ds-worker
-
-# macOS only: run the worker role and its --verify inside a sandbox that lets them write only in their folder and
-# reach only the model server's port (on | off). Elsewhere there is none.
 #DS_WORKER_SANDBOX=on

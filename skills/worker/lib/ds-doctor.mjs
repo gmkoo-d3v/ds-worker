@@ -1,6 +1,3 @@
-// ds-doctor — show the settings in effect and check that delegation can work.
-//
-//   ds-doctor [--config]        (--config: only the settings)
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";

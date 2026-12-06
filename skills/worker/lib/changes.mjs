@@ -1,12 +1,7 @@
-// What a writing run changed.
 import { spawnSync } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-// git outside the sandbox, after a run that could write the repository: nothing that the repository's config can
-// name runs (fsmonitor, hooks, external diff, textconv). The sandbox keeps config and hooks closed too; this is the
-// second wall, and the only one with DS_WORKER_SANDBOX=off.
 const SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
-// HEAD, or the empty tree when there is no commit yet.
 export function baseCommit(top) {
     const head = spawnSync("git", [...SAFE, "-C", top, "rev-parse", "-q", "--verify", "HEAD"], { encoding: "utf8", maxBuffer: Infinity });
     if (head.status === 0)
@@ -14,9 +9,6 @@ export function baseCommit(top) {
     const empty = spawnSync("git", [...SAFE, "-C", top, "hash-object", "-t", "tree", "--stdin"], { encoding: "utf8", input: "", maxBuffer: Infinity });
     return empty.stdout.replace(/\n$/, "");
 }
-// One "size ctime" per file that differs from base or is untracked, and the
-// head. Compared before and after, it also shows a second edit to a file that
-// was already modified, which `git status` cannot.
 export function snapshot(top, base) {
     const diff = spawnSync("git", [...SAFE, "-C", top, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base], { maxBuffer: Infinity });
     const untracked = spawnSync("git", [...SAFE, "-C", top, "ls-files", "-z", "-o", "--exclude-standard"], { maxBuffer: Infinity });
@@ -34,7 +26,6 @@ export function snapshot(top, base) {
                 entry = `${stat.size} ${stat.ctimeNs}`;
             }
             catch {
-                // lstat fails for any reason: ENOENT, ENOTDIR, EACCES, ...
             }
             files.set(path, entry);
         }
@@ -43,8 +34,6 @@ export function snapshot(top, base) {
     const head = spawnSync("git", [...SAFE, "-C", top, "rev-parse", "-q", "--verify", "HEAD"], { encoding: "utf8", maxBuffer: Infinity });
     return { head: head.status === 0 ? head.stdout.replace(/\n$/, "") : "", files };
 }
-// Every path whose entry differs or exists on one side only, and the commit
-// note when the heads differ.
 export function changedFiles(before, after) {
     const changed = new Set();
     for (const [path, entry] of before.files) {

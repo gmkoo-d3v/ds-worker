@@ -1,12 +1,8 @@
-// OpenCode v2 CLI adapter: what ds-worker, ds-doctor and install.sh need to know
-// about its command line. tests/test_opencode_v2_contract.sh checks it against
-// the real binary.
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jqString, parseJson } from "./io.mjs";
-// OpenCode commands that answer at once, or have hung.
 export function opencode(args, cwd) {
     let dir;
     try {
@@ -40,7 +36,6 @@ export function opencode(args, cwd) {
         rmSync(dir, { recursive: true, force: true });
     }
 }
-// The agents in `opencode debug agents` output, or null when it is not such a list.
 function agents(json) {
     try {
         const list = parseJson(json);
@@ -51,15 +46,7 @@ function agents(json) {
         return null;
     }
 }
-// Prints `ok` when an agent may be used in a directory, else what is wrong.
-// OpenCode can replace an unusable agent with the unrestricted default one, and a
-// project can redefine an agent, so this reads the permissions in effect there:
-// after the last deny-everything rule, only the role's own tools may be allowed.
 export function checkAgent(agent, dir, access) {
-    // Ask a private server first, like the one that will do the run. It starts cold,
-    // and one that is still loading answers with a part of the list: on a busy
-    // computer our agents were missing every time (2026-12-05). Then the background
-    // service, which is warm but may be down, and which can be a second behind.
     let found = [];
     for (const server of ["--standalone", "", "--standalone", ""]) {
         const run = opencode(["debug", "agents", ...(server ? [server] : [])], dir);
@@ -86,14 +73,11 @@ export function checkAgent(agent, dir, access) {
 function asObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
 }
-// A field of an object, or null where jq's `.field?` would be empty.
 function at(value, key) {
     return typeof value === "object" && value !== null && !Array.isArray(value)
         ? value[key]
         : null;
 }
-// The events of a run, read as jq reads them: one line, one JSON value; lines
-// that are not objects are skipped; a field of the wrong type is skipped.
 export function parseEvents(ndjson) {
     const events = [];
     for (const line of ndjson.split("\n")) {
@@ -142,7 +126,6 @@ export function parseEvents(ndjson) {
     }
     return { session, tools, tokens, text: texts.join("\n"), errors };
 }
-// Ask the service to interrupt a session a run was given up on, and say what it did.
 export function stopSession(id) {
     if (id === null || id === "")
         return "no_session";

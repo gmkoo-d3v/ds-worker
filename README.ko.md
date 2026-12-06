@@ -117,14 +117,14 @@ git -C "$dir" add -A && git -C "$dir" diff --cached --binary --merge-base "$(git
 
 ## 설정
 
-설정은 `~/.config/ds-worker/config`에 있습니다. 한 번만 바꾸려면 같은 이름의 환경변수를 쓰세요. 지금 적용된 값은 `ds-doctor --config`로 봅니다.
+설정은 `~/.config/ds-worker/config`에 있습니다. 한 번만 바꾸려면 같은 이름의 환경변수를 쓰세요. 지금 적용된 값은 `ds-doctor --config`로 봅니다. 이 파일은 읽기만 하고 실행하지 않습니다. 한 줄이 `KEY=value` 하나이고, 값은 적힌 그대로 씁니다.
 
 | 설정 | 기본값 | 뜻 |
 |---|---|---|
 | `DS_MODEL` | – | `critic`을 뺀 모든 역할의 모델 |
 | `DS_MODEL_CRITIC` | OpenCode 기본 모델 | `critic`의 모델 |
 | `DS_IDLE_TIMEOUT` | 1200 | 이 시간(초) 동안 출력이 없으면 중단(0이면 중단 안 함) |
-| `DS_MAX_RUNTIME` | 3600 | 출력이 있어도 이 시간(초)이 지나면 중단 |
+| `DS_MAX_RUNTIME` | 3600 | 출력이 있어도 이 시간(초)이 지나면 중단(0보다 커야 함). `--verify`도 같은 시간을 한 번 더 받음 |
 | `DS_MODEL_ENDPOINT` | `opencode.jsonc`의 값 | `direct` 전용: 서버 주소 |
 | `DS_MODEL_API_KEY_ENV` | – | `direct` 전용: API 키가 든 환경변수의 *이름* |
 | `DS_STATE_DIR` | `~/.local/state/ds-worker` | 로그와 worktree 위치 |

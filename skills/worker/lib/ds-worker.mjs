@@ -1,4 +1,3 @@
-// ds-worker: hand one unit of work to the model you configured. USAGE below says what it takes.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -197,8 +196,6 @@ async function parseArgs(argv) {
                 continue;
             }
             case "-":
-                // A second - reads nothing more, so the prompt becomes empty, as `cat` at
-                // end of input gives "".
                 if (stdinUsed) {
                     prompt = "";
                     break;
@@ -229,9 +226,6 @@ async function parseArgs(argv) {
     const max = BigInt(maxRuntime);
     if (max <= 0n || max > 9223372036854775807n)
         throw new Refusal("--max-runtime must be greater than zero");
-    // The caller's folder: check the path as given against the operating system
-    // before normalizing "..", so "missing/.." is refused; the result keeps the
-    // names the caller used (no realpath).
     const given = dir === "" ? "." : dir;
     const target = given.startsWith("/") ? given : `${process.cwd()}/${given}`;
     let enterable = false;
@@ -296,8 +290,6 @@ async function runOpenCode(options, logs, sandbox) {
     const check = checkAgent(options.agent, options.dir, options.access);
     if (check !== "ok")
         throw new Refusal(`agent '${options.agent}' ${check}`);
-    // --standalone: a private server per call. The shared background service may
-    // not reach a model server on the LAN.
     const args = ["run", "--agent", options.agent, "--format", "json", "--standalone", "--auto"];
     if (options.model !== "")
         args.push("--model", options.variant === "" ? options.model : `${options.model}#${options.variant}`);
@@ -328,7 +320,6 @@ async function runOpenCode(options, logs, sandbox) {
     const stopped = givenUp === "" ? "" : stopSession(parsed.session);
     return { code, givenUp, stopped, changed: null, verifyRc: null, parsed };
 }
-// sandbox-exec exits 71 with "sandbox_apply: ..." when it cannot apply the profile, before the command starts.
 function sandboxRefused(code, stderrLog) {
     return code === 71 && /^sandbox(_apply|-exec):/m.test(headLines(stderrLog, 5));
 }
@@ -491,7 +482,6 @@ async function main() {
                     process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
                 const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
                 const verify = await runWithWatchdog(sandbox === null ? command : sandboxCommand(command, sandbox), { cwd: options.dir, stdout: `${log}.verify`, stderr: `${log}.verify.stderr`, ...(sandbox === null ? {} : { env: sandboxEnv(sandbox) }) }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
-                // The command's own output is in the log (2>&1); what is left here came from sandbox-exec: keep it there.
                 const launcher = readIfFile(`${log}.verify.stderr`);
                 if (launcher !== null && launcher.length > 0)
                     appendFileSync(`${log}.verify`, launcher);
@@ -503,7 +493,6 @@ async function main() {
         }
     }
     catch (error) {
-        // Before the run starts, any error leaves nothing behind.
         if (!started && worktreeDir !== "") {
             spawnSync("git", ["-C", checkout, "worktree", "remove", "--force", worktreeDir], { stdio: "ignore" });
         }
@@ -517,7 +506,6 @@ async function main() {
         process.stdout.write(readFileSync(raw));
     }
     else {
-        // Bash's $(...): all trailing newlines go, then one is printed.
         const text = result.text.replace(/\n+$/, "");
         if (text !== "")
             process.stdout.write(`${text}\n`);

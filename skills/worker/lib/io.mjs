@@ -1,9 +1,6 @@
-// Small file and process helpers shared by the modules.
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 const CHUNK = 64 * 1024;
-// What `head -n count` prints, read in chunks and stopping once count lines are
-// seen; a missing file gives "".
 export function headLines(file, count) {
     if (count <= 0)
         return "";
@@ -49,8 +46,6 @@ export function headLines(file, count) {
         closeSync(fd);
     }
 }
-// What `tail -n count` prints, read backwards in chunks until count+1 newlines
-// are in hand; a missing file gives "".
 export function tailLines(file, count) {
     if (count <= 0)
         return "";
@@ -106,8 +101,6 @@ export function tailLines(file, count) {
         closeSync(fd);
     }
 }
-// A regular file (links followed) that can be read; any error or any other kind
-// of file gives null. Never throws, never blocks.
 export function readIfFile(path) {
     try {
         if (!statSync(path, { throwIfNoEntry: false })?.isFile())
@@ -118,11 +111,9 @@ export function readIfFile(path) {
         return null;
     }
 }
-// JSON.parse after removing one leading U+FEFF; throws as JSON.parse.
 export function parseJson(text) {
     return JSON.parse(text.replace(/^\uFEFF/, ""));
 }
-// jq's tostring: a string as it is, anything else its JSON.
 export function jqString(value) {
     if (typeof value === "string")
         return value;
@@ -142,8 +133,6 @@ export function onPath(tool) {
         }
     });
 }
-// The caller's directory: PWD when it is absolute and names the same folder as
-// process.cwd() (same dev and ino), else process.cwd().
 export function callerDir() {
     const pwd = process.env.PWD;
     if (pwd !== undefined && pwd.startsWith("/")) {
@@ -154,7 +143,6 @@ export function callerDir() {
                 return pwd;
         }
         catch {
-            // not the same folder we can see: use the real one below
         }
     }
     return process.cwd();

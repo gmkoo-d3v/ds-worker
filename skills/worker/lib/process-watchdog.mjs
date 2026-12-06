@@ -1,9 +1,6 @@
-// Runs one command under two limits and never leaves it running behind us.
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
-// The given pids and everything they started. OpenCode puts its server and each
-// shell in their own process groups, so killing a group would miss them.
 function processTree(roots) {
     const run = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8", maxBuffer: Infinity });
     if (run.status !== 0 || typeof run.stdout !== "string")
@@ -72,15 +69,12 @@ export async function runWithWatchdog(command, at, limits) {
             exited = true;
             notify();
         });
-        // An object, so that the type check sees the change the signal handler makes.
         const state = { givenUp: "" };
         const interrupt = () => { state.givenUp = "interrupted"; };
         process.on("SIGINT", interrupt);
         process.on("SIGTERM", interrupt);
         process.on("SIGHUP", interrupt);
         try {
-            // TERM lets OpenCode close its own server and shells; KILL takes what is
-            // left, including anything the survivors started meanwhile.
             const stopTree = async () => {
                 const pid = child.pid;
                 if (pid === undefined)
@@ -145,7 +139,6 @@ export async function runWithWatchdog(command, at, limits) {
                 }
             }
             catch (error) {
-                // A throw inside the loop leaves no process running behind us.
                 await stopTree();
                 throw error;
             }

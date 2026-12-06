@@ -1,5 +1,3 @@
-// The direct role: one chat request to an OpenAI-compatible endpoint. Nothing
-// here calls OpenCode, so it keeps working when that CLI changes.
 import { readFileSync } from "node:fs";
 import { jqString, parseJson, readIfFile } from "./io.mts";
 import type { Parsed } from "./opencode-cli.mts";
@@ -18,8 +16,6 @@ type Reply = { choices?: unknown; usage?: unknown; error?: unknown; detail?: unk
 type Choice = { message?: unknown; finish_reason?: unknown };
 type Message = { content?: unknown };
 
-// The provider's baseURL in opencode.jsonc, which allows comments and trailing
-// commas; both are stripped outside string literals so "http://host" survives.
 export function providerBaseUrl(provider: string): string {
   const home = process.env.HOME ?? "";
   const cfg = `${process.env.XDG_CONFIG_HOME || `${home}/.config`}/opencode/opencode.jsonc`;
@@ -36,9 +32,6 @@ export function providerBaseUrl(provider: string): string {
   return typeof chosen === "string" ? chosen : "";
 }
 
-// The endpoint's API key as a curl config line. It comes from the environment
-// variable that DS_MODEL_API_KEY_ENV names and is fed to curl on stdin, so it
-// reaches neither the config file nor the process list.
 export function authConfig(keyEnv: string): string | null {
   if (keyEnv === "") return "";
   if (/[^A-Za-z0-9_]/.test(keyEnv) || /^[0-9]/.test(keyEnv)) return null;
@@ -65,7 +58,6 @@ export function directRequest(model: string, prompt: string, files: string[]): s
   });
 }
 
-// jq's //: the first value that is neither null nor false.
 function firstTruthy(...values: unknown[]): unknown {
   for (const value of values) {
     if (value !== null && value !== undefined && value !== false) return value;
@@ -73,8 +65,6 @@ function firstTruthy(...values: unknown[]): unknown {
   return values[values.length - 1];
 }
 
-// The reply in the shape ds-worker builds from an OpenCode run; tolerates a body
-// that is empty or not JSON.
 export function parseReply(body: string, http: string, curlError: string): Parsed {
   let parsed: unknown;
   try { parsed = parseJson(body); } catch { parsed = null; }

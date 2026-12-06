@@ -96,6 +96,10 @@ mkdir -p "$XDG_CONFIG_HOME/opencode/agent"; mkfifo "$TMP/fifo"; ln -s "$TMP/fifo
 for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
 if kill -0 "$pid" 2>/dev/null; then kill "$pid"; check "ds-doctor does not wait on an agent that is a link to a pipe" false
 else check "ds-doctor does not wait on an agent that is a link to a pipe" grep -q '^FAIL  agent ds-explorer is the current version' "$TMP/out"; fi
+mkfifo "$TMP/config-fifo"; DS_CONFIG="$TMP/config-fifo" "$SKILL/bin/ds-doctor" --config >"$TMP/out" 2>&1 & pid=$!
+for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+if kill -0 "$pid" 2>/dev/null; then kill "$pid"; check "a settings file that is a pipe is not waited on" false
+else check "a settings file that is a pipe is not waited on" grep -q 'DS_MODEL ' "$TMP/out"; fi
 INST="$TMP/inst"; mkdir -p "$INST/home"; cp -R "$ROOT/install.sh" "$ROOT/skills" "$INST/"
 ln -s "$INST" "$TMP/current"
 HOME="$INST/home" XDG_CONFIG_HOME="$INST/home/.config" DS_CONFIG="$INST/home/.config/ds-worker/config" "$TMP/current/install.sh" >/dev/null 2>&1

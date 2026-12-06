@@ -1,6 +1,3 @@
-// ds-worker settings: the one place that knows the keys, their defaults and how
-// the config file is read. Precedence: environment > config file > default.
-// The file is parsed, never sourced: a settings file must not run commands.
 import { readIfFile } from "./io.mts";
 
 export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR", "DS_WORKER_SANDBOX"] as const;
@@ -9,7 +6,6 @@ export type Key = (typeof KEYS)[number];
 const HOME = process.env.HOME ?? "";
 export const configPath = process.env.DS_CONFIG || `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/ds-worker/config`;
 
-// The last non-empty `KEY = value` line, without quotes or a trailing ` # comment`.
 export function fileValue(key: Key): string {
   const text = readIfFile(configPath);
   if (text === null) return "";

@@ -1,11 +1,8 @@
-// Small file and process helpers shared by the modules.
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
 const CHUNK = 64 * 1024;
 
-// What `head -n count` prints, read in chunks and stopping once count lines are
-// seen; a missing file gives "".
 export function headLines(file: string, count: number): string {
   if (count <= 0) return "";
   let fd: number;
@@ -35,8 +32,6 @@ export function headLines(file: string, count: number): string {
   }
 }
 
-// What `tail -n count` prints, read backwards in chunks until count+1 newlines
-// are in hand; a missing file gives "".
 export function tailLines(file: string, count: number): string {
   if (count <= 0) return "";
   let fd: number;
@@ -72,8 +67,6 @@ export function tailLines(file: string, count: number): string {
   }
 }
 
-// A regular file (links followed) that can be read; any error or any other kind
-// of file gives null. Never throws, never blocks.
 export function readIfFile(path: string): Buffer | null {
   try {
     if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return null;
@@ -83,12 +76,10 @@ export function readIfFile(path: string): Buffer | null {
   }
 }
 
-// JSON.parse after removing one leading U+FEFF; throws as JSON.parse.
 export function parseJson(text: string): unknown {
   return JSON.parse(text.replace(/^\uFEFF/, ""));
 }
 
-// jq's tostring: a string as it is, anything else its JSON.
 export function jqString(value: unknown): string {
   if (typeof value === "string") return value;
   return JSON.stringify(value) ?? "null";
@@ -102,8 +93,6 @@ export function onPath(tool: string): boolean {
   });
 }
 
-// The caller's directory: PWD when it is absolute and names the same folder as
-// process.cwd() (same dev and ino), else process.cwd().
 export function callerDir(): string {
   const pwd = process.env.PWD;
   if (pwd !== undefined && pwd.startsWith("/")) {
@@ -112,7 +101,6 @@ export function callerDir(): string {
       const current = statSync(process.cwd());
       if (named.dev === current.dev && named.ino === current.ino) return pwd;
     } catch {
-      // not the same folder we can see: use the real one below
     }
   }
   return process.cwd();

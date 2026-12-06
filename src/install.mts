@@ -1,4 +1,3 @@
-// install.sh — install or update ds-worker for Claude Code, Codex and OpenCode.
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -7,8 +6,6 @@ import { fileURLToPath } from "node:url";
 import { configPath, fileValue } from "./config.mts";
 import { onPath } from "./io.mts";
 
-// The checkout under the name install.sh was started by, which may be a link: the links
-// it makes point there, so that moving the link moves the installation.
 const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills/worker");
 const HOME = process.env.HOME ?? "";
@@ -38,14 +35,12 @@ function die(message: string): never {
   throw new Stop(2);
 }
 
-// Is this a version of ours, from any commit? Then nothing is lost with it.
 function shipped(file: string): boolean {
   const hash = spawnSync("git", ["hash-object", "--no-filters", file], { encoding: "utf8", maxBuffer: Infinity });
   const found = spawnSync("git", ["-C", ROOT, "log", "--all", "-n", "1", "--format=%h", `--find-object=${hash.stdout.trim()}`, "--", "skills/worker"], { encoding: "utf8", maxBuffer: Infinity });
   return found.stdout.trim() !== "";
 }
 
-// A new, empty file `<base>.<6 random characters>` with mode 600, as mktemp makes it.
 function mktemp(base: string): string {
   for (;;) {
     const name = `${base}.${randomBytes(6).toString("base64url").slice(0, 6)}`;
@@ -54,7 +49,7 @@ function mktemp(base: string): string {
   }
 }
 
-function backup(file: string): void {   // stops the install rather than lose a file
+function backup(file: string): void {
   let copy = "";
   try {
     const stat = statSync(file);
@@ -80,7 +75,6 @@ function link(source: string, dest: string): void {
   symlinkSync(source, dest);
 }
 
-// Complete or not at all, readable only by you; a link is replaced, not followed.
 function put(dest: string, content: string | Buffer): void {
   const temp = mktemp(`${dest}.new`);
   writeFileSync(temp, content);
@@ -137,7 +131,6 @@ try {
     copy(source, join(OPENCODE, "skill", "worker", relative(SKILL, source)));
   }
 
-  // What earlier versions installed and this one no longer has.
   for (const name of ["ds-serve", "ds-worker-rr", "sync-agents"]) {
     const old = join(HOME, ".local/bin", name);
     let target = "";
@@ -161,9 +154,7 @@ try {
   for (const key of ["DS_MODEL", "DS_MODEL_CRITIC"] as const) {
     const value = key === "DS_MODEL" ? MODEL : CRITIC;
     if (value === "") continue;
-    // Drop the key's old lines, then append: the rest of the file stays as it is.
     const drop = new RegExp(`^\\s*${key}\\s*=`);
-    // latin1 maps each byte to one character and back, so the other lines keep their bytes.
     const rest = readFileSync(configPath, "latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
     put(realpathSync(configPath), Buffer.from(`${rest}\n${key}=${value}\n`, "latin1"));
   }
@@ -173,7 +164,6 @@ try {
 } catch (error) {
   if (error instanceof Stop) process.exitCode = error.code;
   else {
-    // An error of the file system, say: one line, as a shell command would print it.
     console.error(`install.sh: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
   }

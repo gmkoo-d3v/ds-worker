@@ -20,6 +20,10 @@ git clean -fdq
 work 'echo 1 >"(the worker made a commit)"'; changed "a file named like the note about a commit" '["(the worker made a commit)"]'
 git clean -fdq
 mkdir "$TMP/plain"; work 'echo 1 >f' --dir "$TMP/plain"; changed "unknown outside git" null
+export DS_WORKER_SANDBOX=off
+work 'git config core.fsmonitor "touch $TMP/escaped"; git config core.hooksPath "$TMP/hooks"; mkdir -p "$TMP/hooks"; printf "#!/bin/sh\ntouch $TMP/hooked\n" >"$TMP/hooks/post-index-change"; chmod +x "$TMP/hooks/post-index-change"; echo 1 >planted'
+check "git settings a worker plants do not run when its changes are listed" [ ! -e "$TMP/escaped" -a ! -e "$TMP/hooked" -a "$(field '.changed_files | tojson')" = '["planted"]' ]
+git config --unset core.fsmonitor; git config --unset core.hooksPath; rm -f planted; unset DS_WORKER_SANDBOX
 
 cd "$TMP" || exit 1; work '' --dir work --verify 'pwd; echo fine'; cd work || exit 1
 check "--verify runs in --dir and reports its real result" \

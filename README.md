@@ -117,14 +117,14 @@ Run `ds-doctor` first. It names what is missing.
 
 ## Settings
 
-Settings are in `~/.config/ds-worker/config`. An environment variable with the same name wins for one call. `ds-doctor --config` shows the values in effect.
+Settings are in `~/.config/ds-worker/config`. An environment variable with the same name wins for one call. `ds-doctor --config` shows the values in effect. The file is read, never run: a line is `KEY=value`, taken literally.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `DS_MODEL` | – | the model for every role except `critic` |
 | `DS_MODEL_CRITIC` | OpenCode's default | the model for `critic` |
 | `DS_IDLE_TIMEOUT` | 1200 | stop after this many seconds without output (0 = never) |
-| `DS_MAX_RUNTIME` | 3600 | stop after this many seconds in any case |
+| `DS_MAX_RUNTIME` | 3600 | stop after this many seconds in any case (more than 0); `--verify` gets the same time again |
 | `DS_MODEL_ENDPOINT` | from `opencode.jsonc` | `direct` only: the server's address |
 | `DS_MODEL_API_KEY_ENV` | – | `direct` only: the *name* of the variable with the API key |
 | `DS_STATE_DIR` | `~/.local/state/ds-worker` | logs and worktrees |

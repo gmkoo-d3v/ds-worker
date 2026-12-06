@@ -1,5 +1,3 @@
-// The direct role: one chat request to an OpenAI-compatible endpoint. Nothing
-// here calls OpenCode, so it keeps working when that CLI changes.
 import { readFileSync } from "node:fs";
 import { jqString, parseJson, readIfFile } from "./io.mjs";
 function at(value, key) {
@@ -10,8 +8,6 @@ function at(value, key) {
 function asObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
 }
-// The provider's baseURL in opencode.jsonc, which allows comments and trailing
-// commas; both are stripped outside string literals so "http://host" survives.
 export function providerBaseUrl(provider) {
     const home = process.env.HOME ?? "";
     const cfg = `${process.env.XDG_CONFIG_HOME || `${home}/.config`}/opencode/opencode.jsonc`;
@@ -33,9 +29,6 @@ export function providerBaseUrl(provider) {
     const chosen = first === null || first === undefined || first === false ? second : first;
     return typeof chosen === "string" ? chosen : "";
 }
-// The endpoint's API key as a curl config line. It comes from the environment
-// variable that DS_MODEL_API_KEY_ENV names and is fed to curl on stdin, so it
-// reaches neither the config file nor the process list.
 export function authConfig(keyEnv) {
     if (keyEnv === "")
         return "";
@@ -62,7 +55,6 @@ export function directRequest(model, prompt, files) {
         ],
     });
 }
-// jq's //: the first value that is neither null nor false.
 function firstTruthy(...values) {
     for (const value of values) {
         if (value !== null && value !== undefined && value !== false)
@@ -70,8 +62,6 @@ function firstTruthy(...values) {
     }
     return values[values.length - 1];
 }
-// The reply in the shape ds-worker builds from an OpenCode run; tolerates a body
-// that is empty or not JSON.
 export function parseReply(body, http, curlError) {
     let parsed;
     try {
