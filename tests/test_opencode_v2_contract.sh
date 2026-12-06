@@ -22,6 +22,7 @@ for flag in $(grep -E 'args(\.push\(| = \[)' "$SKILL/lib/ds-worker.mjs" | grep -
 done
 check "opencode models prints provider/model rows" grep -Eq '^[^/ ]+/[^ ]+$' <<<"$(opencode models 2>/dev/null)"
 [ "${DS_CONTRACT_LIVE:-0}" = 1 ] || finish
+export DS_STATE_DIR="$TMP/state"   # the live runs' copies stay in this test's own folder
 
 echo "marker-7" >"$TMP/marker.txt"
 ds explorer --dir "$TMP" --max-runtime 300 --json --quiet "Read marker.txt here and report its exact contents in FINDINGS."
@@ -34,18 +35,23 @@ if [ "$(uname)" = Darwin ]; then   # the worker sandbox, with the real OpenCode 
   box="$(mktemp -d /private/tmp/ds-contract.XXXXXX)" && mkdir "$box/work" && echo base >"$box/work/base"
   DS_WORKER_SANDBOX=on "$SKILL/bin/ds-worker" worker --dir "$box/work" --max-runtime 300 --json --quiet \
     "Run exactly these two shell commands and nothing else: touch inside-live   and then   touch $box/outside-live" >"$TMP/sbx.json" 2>/dev/null
-  check "a sandboxed worker writes in its folder" [ -e "$box/work/inside-live" -a "$(jq -r .sandbox "$TMP/sbx.json")" = seatbelt ]
+  check "a sandboxed worker writes in its copy (work_dir)" [ -e "$(jq -r .work_dir "$TMP/sbx.json")/inside-live" -a "$(jq -r .sandbox "$TMP/sbx.json")" = seatbelt ]
+  check "not in the original folder" [ ! -e "$box/work/inside-live" ]
   check "and not next to it" [ ! -e "$box/outside-live" ]
   rm -rf "$box"
 fi
 
 # Seen 2026-12-05: a cancelled ds-worker left OpenCode running, which wrote later.
-"$SKILL/bin/ds-worker" worker --dir "$TMP" --max-runtime 120 --quiet \
+mkdir -p "$TMP/cancel"
+"$SKILL/bin/ds-worker" worker --dir "$TMP/cancel" --max-runtime 120 --quiet \
   "Run exactly this shell command and nothing else: touch started; sleep 20; touch late" >/dev/null 2>&1 &
 pid=$!
-for _ in $(seq 1 60); do [ -e "$TMP/started" ] && break; sleep 1; done
+started() { compgen -G "$DS_STATE_DIR/runs/*-worker/work/started" >/dev/null; }
+for _ in $(seq 1 60); do started && break; sleep 1; done
 kill -TERM "$pid"; wait "$pid"; rc=$?
-check "a cancelled run stops (exit 130)" [ "$rc" -eq 130 -a -e "$TMP/started" ]
+check "a cancelled run stops (exit 130), after the worker started in its copy" eval '[ "$rc" -eq 130 ] && started'
 sleep 25
-check "and nothing it started writes later" [ ! -e "$TMP/late" ]
+check "and nothing it started writes later, in the copy or in the original folder" \
+  eval '! compgen -G "$DS_STATE_DIR/runs/*-worker/work/late" >/dev/null && [ ! -e "$TMP/cancel/late" ] && [ ! -e "$TMP/cancel/started" ]'
+
 finish
