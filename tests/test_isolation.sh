@@ -247,8 +247,11 @@ check "a .GIT directory is left out as repository metadata" excluded_as .GIT/con
 
 FL="$(cap_js "console.log(JSON.stringify(['.gitattributes', 'sub/.gitmodules', 'a/b/.gitignore', '.GitAttributes', '.git‌attributes',
   '.github/workflows/ci.yml', '.github/actions/x/action.yml', '.opencode/agent/a.md', 'x/.opencode/y', 'opencode.json', 'sub/opencode.jsonc',
-  '.envrc', 'sub/.envrc', '.vscode/settings.json', '.idea/workspace.xml', 'package.json', 'pkg/package.json', 'Package.JSON'].filter(p => !c.isFlagged(p))))")"
-check "isFlagged: every D7 path, at any depth and in any case, is flagged (missed: $FL)" test "$FL" = '[]'
-NF="$(cap_js "console.log(JSON.stringify(['src/a.ts', 'README.md', 'docs/github.md', 'package-lock.json', 'opencode.md', 'gitx', 'a/.vscodex/b', 'x.envrc', 'my.git'].filter(p => c.isFlagged(p))))")"
+  '.envrc', 'sub/.envrc', '.vscode/settings.json', '.idea/workspace.xml', 'package.json', 'pkg/package.json', 'Package.JSON',
+  'package.j\u017fon', '.v\u017fcode/tasks.json', 'opencode.j\u017fon', 'opencode.j\u017fonc', '.hu\u017f\u212ay/pre-commit',
+  '.claude/settings.json', 'sub/.claude/settings.local.json', '.CLAUDE/hooks/x.sh', '.mcp.json', 'sub/.mcp.json', '.husky/pre-commit', '.hus\u212ay/pre-push',
+  '.pre-commit-config.yaml', 'sub/.Pre-Commit-Config.yaml', '.npmrc', 'pkg/.npmrc', '.NPMRC'].filter(p => !c.isFlagged(p))))")"
+check "isFlagged: every D7 path (with .claude, .mcp.json, .husky, .pre-commit-config.yaml, .npmrc), at any depth and in any case, long s and Kelvin sign included, is flagged (missed: $FL)" test "$FL" = '[]'
+NF="$(cap_js "console.log(JSON.stringify(['src/a.ts', 'README.md', 'docs/github.md', 'package-lock.json', 'opencode.md', 'gitx', 'a/.vscodex/b', 'x.envrc', 'my.git', 'claude/x', 'mcp.json', '.husky.md', 'npmrc', 'pre-commit-config.yaml'].filter(p => c.isFlagged(p))))")"
 check "isFlagged: ordinary paths are not flagged (wrongly flagged: $NF)" test "$NF" = '[]'
 finish

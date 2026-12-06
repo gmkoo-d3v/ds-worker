@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { candidates, scanTree } from "./isolated-copy.mjs";
-const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json"]);
-const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea"]);
-const IGNORABLE = /[​-‏‪-‮⁠-⁯﻿]/g;
+const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc"]);
+const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea", ".claude", ".husky"]);
+const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const ARGS_PER_CALL = 64 * 1024;
 export function cleanGitEnv() {
     const env = {};
@@ -37,7 +37,7 @@ function must(gitDir, args, opts = {}) {
     return r.stdout;
 }
 function fold(name) {
-    return name.normalize("NFC").replace(IGNORABLE, "").toLowerCase();
+    return name.normalize("NFKC").replace(IGNORABLE, "").toUpperCase().toLowerCase();
 }
 export function isFlagged(path) {
     const parts = path.split("/").map(fold);

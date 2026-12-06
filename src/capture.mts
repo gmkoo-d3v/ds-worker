@@ -10,9 +10,9 @@ export type Capture = { changed: string[]; excluded: Excluded[]; flagged: string
 type GitOptions = { input?: string | Buffer; env?: Record<string, string> };
 type Entry = { kind: "file"; mode: string; abs: string } | { kind: "link"; target: Buffer } | { kind: "none" };
 
-const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json"]);
-const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea"]);
-const IGNORABLE = /[​-‏‪-‮⁠-⁯﻿]/g;
+const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc"]);
+const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea", ".claude", ".husky"]);
+const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const ARGS_PER_CALL = 64 * 1024;
 
 export function cleanGitEnv(): NodeJS.ProcessEnv {
@@ -47,7 +47,7 @@ function must(gitDir: string, args: string[], opts: GitOptions = {}): Buffer {
 }
 
 function fold(name: string): string {
-  return name.normalize("NFC").replace(IGNORABLE, "").toLowerCase();
+  return name.normalize("NFKC").replace(IGNORABLE, "").toUpperCase().toLowerCase();
 }
 
 export function isFlagged(path: string): boolean {
