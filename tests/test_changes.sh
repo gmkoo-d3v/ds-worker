@@ -49,6 +49,26 @@ DS_WORKER_SANDBOX=off work 'git push -q origin HEAD:refs/heads/pushed 2>/dev/nul
 check "a push from the worker's git does not reach the user's repository" \
   eval 'git -C "$(field .work_dir)" remote get-url origin >/dev/null && ! git rev-parse -q --verify refs/heads/pushed >/dev/null'
 
+state() { printf '%s|%s|%s|%s' "$(git rev-parse HEAD)" "$(git symbolic-ref -q HEAD)" "$(git status --porcelain)" "$(ls)"; }
+mine="$(state)"
+GIT_DIR="$TMP/work/.git" DS_WORKER_SANDBOX=off work 'echo n >newfile; git add newfile; git commit -qm by-worker' --verify 'git commit -q --allow-empty -m by-verify'
+GIT_DIR="$TMP/work/.git" GIT_WORK_TREE="$TMP/work" GIT_INDEX_FILE="$TMP/work/.git/index" DS_WORKER_SANDBOX=off \
+  work 'git commit -q --allow-empty -m by-worker; git checkout -q -b other'
+check "GIT_DIR and GIT_WORK_TREE of the caller do not lead the worker's git to the user's repository" \
+  eval '[ "$(state)" = "$mine" ] && [ "$(git log --format=%s | grep -c by-)" = 0 ]'
+
+work 'echo s >secret; chmod 000 secret'; wd="$(field .work_dir)"; r="$(folder)"
+check "a file the worker leaves unreadable: exit 1, the result on stdout with the capture error" \
+  eval '[ "$RC" -eq 1 ] && [ "$(field .outcome)" = FAILED ] && [ "$(field "[.changed_files, .patch, .patch_sha256] | tojson")" = "[null,null,null]" ] && [ "$(field ".errors | any(startswith(\"capture failed: \"))")" = true ]'
+check "and result.json is written" eval '[ "$(jq -r .outcome "$r/result.json")" = FAILED ]'
+chmod 600 "$wd/secret"
+work 'mkdir locked; echo f >locked/f; chmod 000 locked'; wd="$(field .work_dir)"; r="$(folder)"
+check "a folder the worker leaves unreadable: the same" \
+  eval '[ "$RC" -eq 1 ] && [ "$(field .changed_files)" = null ] && [ "$(field ".errors | any(startswith(\"capture failed: \"))")" = true ] && [ "$(jq -r .outcome "$r/result.json")" = FAILED ]'
+chmod 700 "$wd/locked"
+work '' --max-runtime 1 --verify 'chmod 000 .; sleep 5'; chmod 700 "$(field .work_dir)"
+check "a capture that fails after a time limit keeps exit 124" [ "$RC" -eq 124 -a "$(field .patch)" = null ]
+
 work '' --verify 'pwd; echo fine'
 check "--verify runs in the worker's copy and reports its real result" \
   eval '[ "$RC" -eq 0 ] && [ "$(field .verify.exit)" = 0 ] && grep -qxF "$(field .work_dir)" "$(field .verify.log)"'
@@ -82,6 +102,10 @@ STUB_CHECK='touch "$TMP/checking"; sleep 2' "$SKILL/bin/ds-worker" worker --quie
 for _ in $(seq 1 50); do [ -e "$TMP/checking" ] && break; sleep 0.1; done; kill -TERM "$pid"; wait "$pid"; rc=$?
 check "SIGTERM during the agent check is exit 130" [ "$rc" -eq 130 -a -e "$TMP/checking" ]
 check "and leaves no run folder" [ "$(worker_runs)" = "$before" ]
+
+rm -f "$TMP/checking"; STUB_CHECK='touch "$TMP/checking"; sleep 2' "$SKILL/bin/ds-worker" worker --quiet x 2>/dev/null & pid=$!
+for _ in $(seq 1 50); do [ -e "$TMP/checking" ] && break; sleep 0.1; done; kill -HUP "$pid"; wait "$pid"; rc=$?
+check "SIGHUP during the agent check: exit 130 and no run folder" [ "$rc" -eq 130 -a -e "$TMP/checking" -a "$(worker_runs)" = "$before" ]
 
 mkdir -p "$TMP/nodebin"; ln -s "$(command -v node)" "$TMP/nodebin/node"
 PATH="$TMP/bin:$TMP/nodebin:/usr/bin:/bin" DS_WORKER_SANDBOX=off STUB_CHECK='mv "$TMP/bin/opencode" "$TMP/bin/opencode.gone"' ds worker --json --quiet x

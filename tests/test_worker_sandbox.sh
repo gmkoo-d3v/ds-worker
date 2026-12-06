@@ -12,6 +12,7 @@ mkdir -p "$TMP/nosandbox" "$TMP/late"; printf '#!/bin/sh\necho "sandbox_apply: O
 chmod +x "$TMP/nosandbox/sandbox-exec"
 
 if [ "$(uname)" != Darwin ]; then
+  cd "$TMP/work" && git init -q . && echo 1 >a && git add a && git -c user.name=t -c user.email=t@t commit -qm x
   ds worker --json --quiet x
   check "elsewhere the worker runs without a sandbox, and says so" [ "$RC" -eq 0 -a "$(field .sandbox)" = none ]
   DS_WORKER_SANDBOX=on ds worker x; check "DS_WORKER_SANDBOX=on is refused here" [ "$RC" -eq 2 ]
@@ -34,7 +35,7 @@ ds worker x; check "the summary says so too" grep -q 'sandbox=seatbelt' "$TMP/st
 # A git setting the worker plants must not run when ds-worker lists the changes, outside the sandbox.
 export STUB_RUN='git config core.fsmonitor "touch $BOX/escaped"'
 ds worker --quiet x; check "a planted git setting does not run (sandbox on)" [ ! -e "$BOX/escaped" ]
-git config --unset core.fsmonitor; export STUB_RUN=""
+export STUB_RUN=""
 
 # A sandbox-exec that passes the check, then fails to apply for the run or for --verify.
 cat >"$TMP/late/sandbox-exec" <<'FAKE'

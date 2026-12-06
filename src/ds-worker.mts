@@ -89,7 +89,7 @@ type Run = {
 };
 
 type Logs = { raw: string; err: string; verify: string };
-type Copy = { name: string; cwd: string; captured: Capture };
+type Copy = { name: string; cwd: string; captured: Capture | null; failure: string };
 
 type Result = {
   role: string;
@@ -372,10 +372,11 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
   else if (run.givenUp === "idle") { outcome = "IDLE_TIMEOUT"; exit = 124; }
   else if (run.givenUp === "max-runtime") { outcome = "MAX_RUNTIME"; exit = 124; }
   else if (run.givenUp === "interrupted") { outcome = "INTERRUPTED"; exit = 130; }
-  else if (run.code !== 0) { outcome = "FAILED"; exit = 1; }
+  else if (run.code !== 0 || copy?.captured === null) { outcome = "FAILED"; exit = 1; }
   else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || (options.role === "direct" && parsed.errors.length !== 0)) { outcome = "FINAL_ARTIFACT_MISSING"; exit = 4; }
   else if (run.verifyRc !== null && run.verifyRc !== 0) { outcome = "VERIFY_FAILED"; exit = 5; }
   else { outcome = "CLEAN_RESULT"; exit = 0; }
+  const captured = copy?.captured ?? null;
   const status = ({ "0": "completed", "4": "completed_missing_final_artifact", "124": "timed_out_unknown" } as Record<string, string>)[String(exit)] ?? "failed";
   return {
     role: options.role,
@@ -392,12 +393,12 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
     tools: parsed.tools,
     tokens: parsed.tokens,
     text: parsed.text,
-    errors: parsed.errors,
-    changed_files: copy === null ? null : copy.captured.changed,
-    excluded: copy === null ? null : copy.captured.excluded,
-    flagged: copy === null ? null : copy.captured.flagged,
-    patch: copy === null ? null : copy.captured.patch,
-    patch_sha256: copy === null ? null : copy.captured.sha256,
+    errors: copy === null || copy.failure === "" ? parsed.errors : [...parsed.errors, copy.failure],
+    changed_files: captured === null ? null : captured.changed,
+    excluded: captured === null ? null : captured.excluded,
+    flagged: captured === null ? null : captured.flagged,
+    patch: captured === null ? null : captured.patch,
+    patch_sha256: captured === null ? null : captured.sha256,
     session_stop: run.stopped === "" ? null : run.stopped,
     raw_log: logs.raw,
     stderr_log: logs.err,
@@ -419,7 +420,7 @@ function onSignal(): void {
 }
 
 async function start(): Promise<void> {
-  await new Promise<void>((resolveTurn) => { setImmediate(resolveTurn); });
+  await new Promise<void>((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });
   lifecycle.started = true;
 }
 
@@ -429,6 +430,9 @@ async function runWorker(options: Options, stateDir: string): Promise<{ result: 
   }
   if (options.config.DS_WORKER_SANDBOX === "on" && process.platform !== "darwin") {
     throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)");
+  }
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("GIT_")) delete process.env[key];
   }
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const state = realpathSync(stateDir);
@@ -470,8 +474,14 @@ async function runWorker(options: Options, stateDir: string): Promise<{ result: 
   }
   if (options.verify !== "" && run.code === 0 && !lifecycle.cancelled) await runVerify(options, prepared.cwd, logs, sandbox, run);
   if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
-  const captured = capture(prepared.run, prepared.before, prepared.excluded);
-  const result = report(options, run, logs, sandbox !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured });
+  let captured: Capture | null = null;
+  let failure = "";
+  try {
+    captured = capture(prepared.run, prepared.before, prepared.excluded);
+  } catch (error) {
+    failure = `capture failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const result = report(options, run, logs, sandbox !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured, failure });
   writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify({ ...result, target: prepared.target, prefix: prepared.prefix }, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   return { result, logs };
 }
@@ -489,6 +499,7 @@ async function runReader(options: Options, stateDir: string): Promise<{ result: 
 async function main(): Promise<void> {
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
   delete process.env.CDPATH;
   delete process.env.OPENCODE_CONFIG_CONTENT;
   const options = await parseArgs(process.argv.slice(2));
