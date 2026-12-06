@@ -143,20 +143,30 @@ written during the run changes the profile of a later step.
 The profile denies everything first (`(deny default)`), then allows one thing per
 line: what the worker was measured to need. `worker-copy.md` ("The sandbox profile,
 rule by rule") gives each line its reason, and `tests/test_sandbox_default_deny.sh`
-fails when a line has none. A refusal is logged with the word ds-worker; to see what
-a run or its `--verify` was refused:
+fails when a line has none. A refusal is logged with the word ds-worker, except three
+that every program causes at start (named in `worker-copy.md`); to see what a run or
+its `--verify` was refused:
 `log show --last 10m --style compact --predicate 'eventMessage CONTAINS "ds-worker"'`.
 
-Reads stay open. The sandboxed process can write only:
+ds-worker starts each sandboxed step (the agent check, `opencode run`, `--verify`, and
+the probe before them) in a session of its own (`detached`), so no step has a
+controlling terminal: `/dev/tty` does not open, and no step can type into or print to
+the terminal ds-worker runs in. Its standard input is closed, and its output goes to
+the run's log files.
+
+Reads stay open, except terminal devices (`/dev/tty*`, `/dev/pty*`, `/dev/ptmx`):
+reading another terminal takes the keys the user types there. The sandboxed process
+can open for writing only:
 - `work/`, the copy;
 - `<run>/tmp`, which is its `TMPDIR`;
 - `<run>/opencode`, which holds its `XDG_DATA_HOME` (`opencode/data`) and
   `XDG_STATE_HOME` (`opencode/state`);
-- `/dev/null`, `/dev/tty` and `/dev/fd/*`.
+- `/dev/null` and `/dev/fd/*`.
 
-Everything else is refused: the whole `runs/` folder (this run's `base/`,
-`private.git/`, logs and `result.json`, and every other run), the user's copied root,
-the temp folders, wherever they lie.
+Every other path is refused: the whole `runs/` folder (this run's `base/`,
+`private.git/`, `result.json` and every other run), the user's copied root, the temp
+folders, wherever they lie. The run's logs are refused too; the step writes them only
+through the standard output and error that ds-worker opened for it.
 
 The environment of the sandboxed steps also sets `PATH` with `<run>/bin` first. It
 holds a `mktemp` shim, which the worker cannot write: a bare `mktemp`, `mktemp -d`
@@ -204,24 +214,38 @@ OpenCode's background service, as `opencode service status` names it when the ru
 starts, and 49374, its managed port, whatever that command says. The service runs
 outside any sandbox and runs agents for whoever asks on localhost; `GET /session`
 answered without a password (measured). Listening is allowed on localhost only, which
-Seatbelt takes to mean every address of this computer (see the limits).
+Seatbelt takes to mean every address of this computer (see the limits). Other local
+TCP servers (a database or a dev server the user runs) stay reachable: each decides
+for itself what a connection may do. Unix domain sockets are refused, binding and
+connecting, except the name resolver's (connecting was refused before too).
+
+HTTPS: OpenCode (Bun) and Node verify certificates themselves and work as outside
+(measured with the model port at 443: valid certificates accepted, expired and
+self-signed ones refused). Programs whose TLS falls back to macOS's own trust services
+(Apple's `/usr/bin/curl`, git from Apple and from Homebrew, Xcode's `/usr/bin/python3`)
+cannot reach those services: they still refuse a bad certificate, but also some valid
+ones (`SSL certificate problem: unable to get local issuer certificate`, curl exit 60;
+measured: example.com failed, github.com passed). `tests/test_sandbox.sh` shows both.
 
 Services: of the Mach and XPC services, only the one that answers user and group names
-(`com.apple.system.opendirectoryd.libinfo`) is allowed. Every service that acts for
-the worker outside the sandbox is refused: the ones examined first (LaunchServices
-`open`, cfprefsd's `defaults write`, Apple events) and those nobody had examined, which
-the earlier `(allow default)` profile reached (measured 2026-12-07, each refused now,
-`tests/test_sandbox_default_deny.sh`): the clipboard (`pbcopy`, `pbpaste`), Shortcuts
+(`com.apple.system.opendirectoryd.libinfo`) may be looked up by name. The refused ones
+include those examined first (LaunchServices `open`, cfprefsd's `defaults write`, Apple
+events) and those nobody had examined, which the earlier `(allow default)` profile
+reached (measured 2026-12-07; `tests/test_sandbox_default_deny.sh` shows each reached
+under `(allow default)` and refused under this profile): the clipboard (`pbcopy`, `pbpaste`), Shortcuts
 (`shortcuts list`; `shortcuts run` would likely run a user's shortcut outside, not
 tried because it runs the user's own content), the
 LaunchServices database (`lsregister -f` registered an app the worker built, with its
 URL scheme), darwin and distributed notifications, the keychain, TCC, the window
 server, FSEvents. Signals reach only programs in the same sandbox: the earlier profile
 let the worker kill any program of the user's, ds-worker and the supervising agent
-included. No `ioctl` is allowed: the agent check is not detached and keeps the terminal
-ds-worker runs in, and with the earlier profile a program in the check (a plugin in the
-user's folder, for one) could type a command into that terminal (TIOCSTI), which the
-shell then ran outside (measured in a pseudo-terminal).
+included. The earlier agent check kept the terminal ds-worker runs in, and a program in
+it (a plugin in the user's folder, for one) could type a command into that terminal
+(TIOCSTI), which the shell then ran outside, and read the user's other terminals
+(measured in a pseudo-terminal). Now the steps have no terminal, `file-ioctl` is not
+allowed (TIOCSTI on an inherited terminal is refused; Seatbelt still lets some
+read-only queries such as the window size through), and terminal devices are not
+readable.
 
 Known limits of the sandbox:
 - Reads are open: the worker can read whatever the user can, and send it to the
@@ -231,18 +255,18 @@ Known limits of the sandbox:
   `network-inbound` at `listen()` against the local address only. A server the worker
   starts on the LAN address answers a connection to that address (measured from this
   computer; not tried from another one), unless the firewall stops it.
-- `/dev/tty` stays writable, as before: a program in the agent check can print to the
-  terminal ds-worker runs in, escape sequences included.
-- What the denial costs (measured; run such a check after `apply`): Apple's
-  `/usr/bin/curl` and Xcode's `/usr/bin/python3` cannot verify some TLS certificates
-  (`unable to get local issuer certificate`: their LibreSSL asks TrustEvaluationAgent,
-  which is refused; OpenCode, Node, git and Python with `certifi` verify by
-  themselves). `ps`, `top` and `sudo` are set-user-ID, which macOS refuses in any
-  sandbox; `pgrep` and `pkill` cannot list processes. No pseudo-terminal: OpenCode
-  runs its shell commands without one. Python's `multiprocessing.shared_memory` is
-  refused (a shared memory segment can belong to a program outside). FSEvents is
-  refused: OpenCode logs `failed to subscribe` for its config folders and watches the
-  work folder another way. Xcode's build tools need services the profile refuses.
+- Pressing Ctrl-C in the terminal reaches ds-worker, not the agent check, which now
+  runs in its own session: ds-worker stops when the check ends (seconds; at most its
+  30-second limit).
+- What the denial costs (measured; run such a check after `apply`): certificate errors
+  from macOS's own TLS (above). `ps`, `top` and `sudo` are set-user-ID, which macOS
+  refuses in any sandbox; `pgrep` and `pkill` cannot list processes. No
+  pseudo-terminal: OpenCode runs its shell commands without one. Python's
+  `multiprocessing.shared_memory`, and semaphores not named `/mp-...` (joblib's loky),
+  are refused: shared memory and a semaphore name can belong to a program outside.
+  FSEvents is refused: OpenCode logs `failed to subscribe` for its config folders and
+  watches the work folder another way. The toolchains measured, and what they need, are
+  listed in `worker-copy.md`.
 - With `DS_WORKER_SANDBOX=off` none of the write, network or service limits apply:
   the worker can write the user's folder, the run's `private.git`, `base/` and
   `result.json`, and other runs. Only the run's own `TMPDIR`, `XDG_DATA_HOME` and

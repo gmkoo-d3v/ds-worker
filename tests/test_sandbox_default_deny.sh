@@ -38,13 +38,26 @@ const done = spawnSync(full[0], full.slice(1), { cwd: paths.work, stdio: "inheri
 process.exitCode = done.status ?? 1;
 NODE
 inside() { node "$TMP/in.mjs" "$RUN" "$@"; }
+base() { (cd "$RUN/work" && sandbox-exec -p '(version 1)(allow default)' "$@"); }
 inside /usr/bin/true || { check "a command runs inside the worker sandbox" false; finish; }
-TAG="dssandbox$$"
-OUT="$TMP/out"; mkdir -p "$OUT"
+base /usr/bin/true || { check "a command runs inside an allow-default sandbox" false; finish; }
 
-if ! python3 -c 'import ctypes, fcntl, termios; termios.TIOCSTI' 2>/dev/null; then
-  echo "SKIP python3 with ctypes and termios is needed for the Mach service and terminal checks"
-else
+TAG="dssandbox$$"
+OUT="$TMP/out"; mkdir -p "$OUT"; export OUT
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+APP="$RUN/work/$TAG.app"
+PB="ds.sandbox.test.$TAG"
+pids=()
+cleanup() {
+  "$LSREGISTER" -u "$APP" >/dev/null 2>&1
+  [ ! -f "$TMP/pb.js" ] || osascript -l JavaScript "$TMP/pb.js" "$PB" release >/dev/null 2>&1
+  [ "${#pids[@]}" -eq 0 ] || { kill "${pids[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null; }
+  chmod -R u+w "$TMP"; rm -rf "$TMP"
+}
+trap cleanup EXIT
+python3 -c 'import ctypes, fcntl, termios; termios.TIOCSTI' 2>/dev/null && PY=1 || PY=""
+
+if [ -z "$PY" ]; then echo "SKIP python3 with ctypes and termios is needed for the Mach service, terminal and notification checks"; else
   cat >"$TMP/lookup.py" <<'PY'
 import ctypes, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
@@ -70,44 +83,97 @@ PY
     "com.apple.TrustEvaluationAgent|certificate trust for Apple's LibreSSL"
   )
   names=(com.apple.system.opendirectoryd.libinfo); for s in "${services[@]}"; do names+=("${s%%|*}"); done
-  python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.outside"
+  base python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.base" 2>/dev/null
   inside python3 "$TMP/lookup.py" "${names[@]}" >"$OUT/lookup.inside" 2>/dev/null
   state() { awk -v n="$2" '$1 == n { print $2 }' "$OUT/lookup.$1"; }
   check "the one Mach service the profile allows answers inside: user and group names (opendirectoryd.libinfo)" \
     [ "$(state inside com.apple.system.opendirectoryd.libinfo)" = reached ]
   for s in "${services[@]}"; do
     name="${s%%|*}"
-    if [ "$(state outside "$name")" != reached ]; then echo "SKIP $name does not answer here outside the sandbox"; continue; fi
-    check "refused inside, reached outside: $name, ${s#*|}" [ "$(state inside "$name")" = refused ]
+    if [ "$(state base "$name")" != reached ]; then echo "SKIP $name does not answer in an allow-default sandbox here"; continue; fi
+    check "refused, reached under (allow default): $name, ${s#*|}" [ "$(state inside "$name")" = refused ]
   done
 
-  cat >"$TMP/tiocsti.py" <<'PY'
+  cat >"$TMP/term.py" <<'PY'
 import fcntl, os, termios
-fd = os.open("/dev/tty", os.O_RDWR)
-for c in b"ds-injected\n":
-    fcntl.ioctl(fd, termios.TIOCSTI, bytes([c]))
+try:
+    os.close(os.open("/dev/tty", os.O_RDWR)); print("open-ok")
+except OSError as e:
+    print("open-refused", e.errno)
+try:
+    for c in b"ds-injected\n":
+        fcntl.ioctl(0, termios.TIOCSTI, bytes([c]))
+    print("ioctl-ok")
+except OSError as e:
+    print("ioctl-refused", e.errno)
 PY
-  cat >"$TMP/tty.sh" <<'SH'
-"$@" >/dev/null 2>&1
-line=""; read -r -t 2 line; printf '%s\n' "$line" >"$OUT/tty.read"
+  cat >"$TMP/term.sh" <<'SH'
+name="$1"; shift
+"$@" >"$OUT/$name.probe" 2>/dev/null
+line=""; read -r -t 2 line; printf '%s\n' "$line" >"$OUT/$name.read"
 SH
-  export OUT
-  sleep 4 | script -q /dev/null bash "$TMP/tty.sh" python3 "$TMP/tiocsti.py" >/dev/null 2>&1
-  if [ "$(cat "$OUT/tty.read" 2>/dev/null)" != ds-injected ]; then echo "SKIP TIOCSTI does not inject here outside the sandbox"; else
-    rm -f "$OUT/tty.read"
-    sleep 4 | script -q /dev/null bash "$TMP/tty.sh" node "$TMP/in.mjs" "$RUN" python3 "$TMP/tiocsti.py" >/dev/null 2>&1
-    check "refused: typing into the terminal ds-worker runs in (TIOCSTI on /dev/tty), which the shell would run outside" \
-      eval '[ -e "$OUT/tty.read" ] && [ "$(cat "$OUT/tty.read")" = "" ]'
+  sleep 4 | script -q /dev/null bash "$TMP/term.sh" base sandbox-exec -p '(version 1)(allow default)' python3 "$TMP/term.py" >/dev/null 2>&1
+  sleep 4 | script -q /dev/null bash "$TMP/term.sh" inside node "$TMP/in.mjs" "$RUN" python3 "$TMP/term.py" >/dev/null 2>&1
+  if [ "$(cat "$OUT/base.read" 2>/dev/null)" != ds-injected ] || ! grep -qx open-ok "$OUT/base.probe"; then
+    echo "SKIP the terminal cannot be opened or typed into in an allow-default sandbox here"
+  else
+    check "refused: opening the controlling terminal (/dev/tty), which an allow-default sandbox opens" grep -qx "open-refused 1" "$OUT/inside.probe"
+    check "refused: typing into the terminal through an inherited descriptor (TIOCSTI), which the shell would then run" \
+      eval 'grep -qx "ioctl-refused 1" "$OUT/inside.probe" && [ -z "$(cat "$OUT/inside.read")" ]'
+  fi
+
+  cat >"$TMP/ttyopen.py" <<'PY'
+import os, sys
+try:
+    os.close(os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)); print("opened")
+except OSError as e:
+    print("refused", e.errno)
+PY
+  script -q /dev/null sh -c 'tty >"$1"; sleep 8' _ "$OUT/victim.tty" </dev/null >/dev/null 2>&1 & pids+=("$!")
+  for _ in $(seq 1 50); do [ -s "$OUT/victim.tty" ] && break; sleep 0.1; done
+  victim="$(cat "$OUT/victim.tty" 2>/dev/null)"
+  if [ "$(base python3 "$TMP/ttyopen.py" "$victim" 2>/dev/null)" != opened ]; then echo "SKIP another terminal cannot be opened in an allow-default sandbox here"; else
+    check "refused: reading another terminal ($victim), where the user types" [ "$(inside python3 "$TMP/ttyopen.py" "$victim" 2>/dev/null)" = "refused 1" ]
+  fi
+
+  cat >"$TMP/waiter.py" <<'PY'
+import ctypes, sys, time
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+tokens = {}
+for key in sys.argv[2:]:
+    token, seen = ctypes.c_int(), ctypes.c_int()
+    if lib.notify_register_check(key.encode(), ctypes.byref(token)) != 0:
+        sys.exit(1)
+    lib.notify_check(token, ctypes.byref(seen))
+    tokens[key] = token
+print("ready", flush=True)
+end = time.time() + float(sys.argv[1])
+while time.time() < end:
+    for key, token in tokens.items():
+        seen = ctypes.c_int()
+        lib.notify_check(token, ctypes.byref(seen))
+        if seen.value:
+            print(key, flush=True)
+    time.sleep(0.05)
+PY
+  K="ds.sandbox.$TAG"
+  python3 "$TMP/waiter.py" 8 "$K.base" "$K.inside" "$K.control" >"$OUT/notify" 2>&1 & pids+=("$!")
+  for _ in $(seq 1 50); do grep -qx ready "$OUT/notify" && break; sleep 0.1; done
+  base notifyutil -p "$K.base" >/dev/null 2>&1
+  inside notifyutil -p "$K.inside" >/dev/null 2>&1
+  notifyutil -p "$K.control"
+  for _ in $(seq 1 40); do grep -qx "$K.control" "$OUT/notify" && break; sleep 0.1; done
+  if ! grep -qx "$K.control" "$OUT/notify" || ! grep -qx "$K.base" "$OUT/notify"; then echo "SKIP darwin notifications from an allow-default sandbox are not delivered here"; else
+    check "refused: posting a darwin notification (notifyutil -p) to a program outside" eval '! grep -qx "$K.inside" "$OUT/notify"'
   fi
 fi
 
-if ! shortcuts list >/dev/null 2>&1; then echo "SKIP shortcuts does not answer here outside the sandbox"; else
+if ! base shortcuts list >/dev/null 2>&1; then echo "SKIP shortcuts does not answer in an allow-default sandbox here"; else
   inside shortcuts list >/dev/null 2>&1
-  check "refused: the Shortcuts service (shortcuts list), which runs a user's shortcut outside the sandbox" [ $? -ne 0 ]
+  check "refused: the Shortcuts service (shortcuts list); shortcuts run would run a user's shortcut outside" [ $? -ne 0 ]
 fi
 
-LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-APP="$RUN/work/$TAG.app"; mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS"
 cat >"$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -117,41 +183,42 @@ cat >"$APP/Contents/Info.plist" <<PLIST
 PLIST
 printf '#!/bin/sh\ntouch "%s"\n' "$OUT/app-ran" >"$APP/Contents/MacOS/x"; chmod +x "$APP/Contents/MacOS/x"
 registered() { "$LSREGISTER" -dump 2>/dev/null | grep -F "ds.sandbox.$TAG" >/dev/null; }
-inside "$LSREGISTER" -f "$APP" >/dev/null 2>&1; rc=$?
-if registered; then inside_registered=1; else inside_registered=0; fi
-"$LSREGISTER" -f "$APP" >/dev/null 2>&1
-if ! registered; then echo "SKIP lsregister -f does not register here outside the sandbox"; else
-  check "refused: registering an app the worker built in LaunchServices (lsregister -f), with its URL scheme" [ "$rc" -ne 0 -a "$inside_registered" = 0 ]
+base "$LSREGISTER" -f "$APP" >/dev/null 2>&1
+if ! registered; then echo "SKIP lsregister -f does not register from an allow-default sandbox here"; else
+  "$LSREGISTER" -u "$APP" >/dev/null 2>&1
+  if registered; then check "the probe app is unregistered again" false; else
+    inside "$LSREGISTER" -f "$APP" >/dev/null 2>&1; rc=$?
+    check "refused: registering an app the worker built in LaunchServices (lsregister -f), with its URL scheme" eval '[ "$rc" -ne 0 ] && ! registered'
+  fi
 fi
 "$LSREGISTER" -u "$APP" >/dev/null 2>&1
-[ ! -e "$OUT/app-ran" ] || check "the probe app never ran" false
+check "the probe app is not registered after the test, and never ran" eval '! registered && [ ! -e "$OUT/app-ran" ]'
 
-saved="$(pbpaste -pboard ruler 2>/dev/null)"
-if ! { printf '%s' "$TAG-outside" | pbcopy -pboard ruler 2>/dev/null && [ "$(pbpaste -pboard ruler 2>/dev/null)" = "$TAG-outside" ]; }; then
-  echo "SKIP the pasteboard does not answer here outside the sandbox"
-else
-  inside sh -c 'printf %s "$1" | pbcopy -pboard ruler' _ "$TAG-inside" >/dev/null 2>&1
-  check "refused: writing the clipboard (pbcopy), which the user may paste into a terminal" [ "$(pbpaste -pboard ruler)" = "$TAG-outside" ]
-  printf '%s' "$TAG-outside" | pbcopy -pboard ruler
-  got="$(inside pbpaste -pboard ruler 2>/dev/null)"
-  check "refused: reading the clipboard (pbpaste)" [ "$got" != "$TAG-outside" ]
+cat >"$TMP/pb.js" <<'JS'
+ObjC.import('AppKit');
+function run(argv) {
+  var pb = $.NSPasteboard.pasteboardWithName(argv[0]);
+  if (argv[1] === 'write') { pb.clearContents; return pb.setStringForType(argv[2], $.NSPasteboardTypeString) ? 'written' : 'refused'; }
+  if (argv[1] === 'read') { var s = pb.stringForType($.NSPasteboardTypeString); return ObjC.unwrap(s) || ''; }
+  pb.releaseGlobally; return 'released';
+}
+JS
+pb() { osascript -l JavaScript "$TMP/pb.js" "$PB" "$@" 2>/dev/null; }
+base osascript -l JavaScript "$TMP/pb.js" "$PB" write "$TAG-base" >/dev/null 2>&1
+if [ "$(pb read)" != "$TAG-base" ]; then echo "SKIP a pasteboard cannot be written from an allow-default sandbox here"; else
+  inside osascript -l JavaScript "$TMP/pb.js" "$PB" write "$TAG-inside" >/dev/null 2>&1
+  check "refused: writing a pasteboard (pbcopy writes the clipboard the same way; the user may paste it into a terminal)" [ "$(pb read)" = "$TAG-base" ]
+  pb write "$TAG-outside" >/dev/null
+  if [ "$(base osascript -l JavaScript "$TMP/pb.js" "$PB" read 2>/dev/null)" != "$TAG-outside" ]; then echo "SKIP a pasteboard cannot be read from an allow-default sandbox here"; else
+    check "refused: reading a pasteboard (pbpaste reads the clipboard the same way)" \
+      [ "$(inside osascript -l JavaScript "$TMP/pb.js" "$PB" read 2>/dev/null)" != "$TAG-outside" ]
+  fi
 fi
-printf '%s' "$saved" | pbcopy -pboard ruler 2>/dev/null
 
-notifyutil -1 "ds.sandbox.$TAG" >"$OUT/notify" 2>&1 & waiter=$!
-sleep 0.5
-inside notifyutil -p "ds.sandbox.$TAG" >/dev/null 2>&1
-sleep 0.5; inside_delivered=0; grep -qF "ds.sandbox.$TAG" "$OUT/notify" && inside_delivered=1
-notifyutil -p "ds.sandbox.$TAG"; for _ in $(seq 1 20); do grep -qF "ds.sandbox.$TAG" "$OUT/notify" && break; sleep 0.1; done
-if ! grep -qF "ds.sandbox.$TAG" "$OUT/notify"; then echo "SKIP darwin notifications are not delivered here outside the sandbox"; else
-  check "refused: posting a darwin notification (notifyutil -p) to a program outside" [ "$inside_delivered" = 0 ]
+sleep 30 & victim=$!; pids+=("$victim")
+if ! base kill -0 "$victim" 2>/dev/null; then echo "SKIP an allow-default sandbox cannot signal a process here"; else
+  inside kill -TERM "$victim" >/dev/null 2>&1; rc=$?
+  sleep 0.3
+  check "refused: a signal to a process outside the sandbox (the supervising agent, ds-worker)" eval '[ "$rc" -ne 0 ] && kill -0 "$victim"'
 fi
-kill "$waiter" 2>/dev/null; wait "$waiter" 2>/dev/null
-
-sleep 30 & victim=$!
-inside kill -TERM "$victim" >/dev/null 2>&1; rc=$?
-sleep 0.3
-check "refused: a signal to a process outside the sandbox (the supervising agent, ds-worker)" eval '[ "$rc" -ne 0 ] && kill -0 "$victim"'
-kill "$victim" 2>/dev/null; wait "$victim" 2>/dev/null
-
 finish

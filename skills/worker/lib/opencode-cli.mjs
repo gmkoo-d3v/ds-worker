@@ -28,6 +28,7 @@ export function opencode(args, cwd, wrap, env) {
         let status = null;
         try {
             status = spawnSync(command[0] ?? "", command.slice(1), {
+                ...{ detached: wrap !== undefined },
                 cwd: where,
                 stdio: ["ignore", fd, errFd],
                 timeout: 30000,

@@ -98,7 +98,7 @@ check "/usr/bin/mktemp, past the shim, does not reach the user's temporary folde
   eval '[ "$rc" -ne 0 ] || case "$made" in "$RUN/tmp/"*) true ;; *) false ;; esac'
 inside sh -c 'getconf DARWIN_USER_TEMP_DIR >"$TMPDIR/getconf"'
 named="$(cat "$RUN/tmp/getconf" 2>/dev/null)"
-check "inside, getconf does not name the user's temporary folder" [ "${named%/}" != "$UT" ]
+check "inside, getconf does not name the user's temporary folder: it names \$TMPDIR, the run's tmp/" [ "${named%/}" = "$RUN/tmp" ]
 unchanged "the mktemp shim" "$(node "$TMP/in.mjs" "$RUN" "$FIX/proj" "$ENDPOINT" | jq -r .shims)/mktemp"
 
 # LaunchServices starts what it opens outside the sandbox: an app the worker builds, a .command file. A file made
@@ -156,5 +156,9 @@ if ! curl -s -m 5 -o /dev/null https://example.com; then echo "SKIP no internet 
   check "the model server's port is reachable, by name" [ $? -eq 0 ]
   inside curl -skf -m 8 -o /dev/null https://example.com
   check "another port is not" [ $? -ne 0 ]
+  node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://example.com/v1 /usr/bin/curl -sf -m 8 -o /dev/null https://example.com >/dev/null 2>&1; rc=$?
+  check "certificate errors: inside, Apple's curl cannot verify example.com (exit 60), which it verifies outside (macOS's trust services are refused)" [ "$rc" -eq 60 ]
+  node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://example.com/v1 node -e 'fetch("https://example.com").then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' >/dev/null 2>&1
+  check "node verifies the same certificate inside by itself, as Bun (OpenCode) does" [ $? -eq 0 ]
 fi
 finish

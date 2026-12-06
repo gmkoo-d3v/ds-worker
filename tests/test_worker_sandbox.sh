@@ -168,6 +168,28 @@ check "nor the user's temporary folder (a Bun library planted there; /usr/bin/mk
 rm -f "$PLANT"; [ -z "$bypass" ] || rm -f "$bypass"
 export STUB_RUN=""
 
+if ! python3 -c 'import os' 2>/dev/null || ! command -v script >/dev/null; then echo "SKIP python3 and script are needed for the terminal checks"; else
+  cat >"$TMP/tty.py" <<'PY'
+import os, sys
+session = "own" if os.getsid(0) == int(sys.argv[1]) else "shared"
+try:
+    os.close(os.open("/dev/tty", os.O_RDWR)); print(session, "opened")
+except OSError as e:
+    print(session, "refused")
+PY
+  cat >"$TMP/tty-run.sh" <<'SH'
+python3 "$TMP/tty.py" $$ >"$TMP/control.tty"
+export STUB_CHECK='python3 "$TMP/tty.py" $$ >"$TMPDIR/check.tty"'
+export STUB_RUN='python3 "$TMP/tty.py" $$ >"$TMPDIR/run.tty"'
+"$SKILL/bin/ds-worker" worker --json --quiet --verify 'python3 "$TMP/tty.py" $$ >"$TMPDIR/verify.tty"' x >"$TMP/tty.json" 2>"$TMP/tty.err"
+SH
+  export SKILL; sleep 8 | script -q /dev/null bash "$TMP/tty-run.sh" >/dev/null 2>&1
+  OUT="$(cat "$TMP/tty.json" 2>/dev/null)"
+  check "(run in a terminal: a program outside the sandbox opens /dev/tty)" grep -q " opened$" "$TMP/control.tty"
+  check "the agent check, the run and --verify each start in a session of their own, without the terminal: /dev/tty does not open" \
+    eval '[ "$(field .outcome)" = CLEAN_RESULT ] && [ "$(seen check.tty)" = "own refused" ] && [ "$(seen run.tty)" = "own refused" ] && [ "$(seen verify.tty)" = "own refused" ]'
+fi
+
 before="$(worker_runs)"; rm -f "$TMP/opencode.calls"; outer worker --json --quiet x
 check "a sandbox that cannot be applied is exit 3, and nothing runs" \
   eval '[ "$RC" -eq 3 ] && [ "$(worker_runs)" = "$before" ] && ! grep -q "^run " "$TMP/opencode.calls"' 

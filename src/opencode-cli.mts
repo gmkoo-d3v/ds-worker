@@ -32,6 +32,7 @@ export function opencode(args: string[], cwd?: string, wrap?: Wrap, env?: Record
     let status: number | null = null;
     try {
       status = spawnSync(command[0] ?? "", command.slice(1), {
+        ...{ detached: wrap !== undefined },
         cwd: where,
         stdio: ["ignore", fd, errFd],
         timeout: 30000,

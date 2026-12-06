@@ -216,7 +216,7 @@ ds-worker apply 20261206-141502-4242-worker
 
 - worker의 복사본, 그 실행의 `tmp`와 OpenCode 폴더, `/dev/null` 같은 몇몇 장치에만 쓸 수 있습니다.
 - 이 컴퓨터와 모델 서버의 포트에만 접속할 수 있습니다. 그 포트를 쓰는 호스트는 어디든 닿을 수 있습니다. ds-worker가 모델 서버의 주소를 찾지 못하면 포트는 443이 되고, 이는 웹 대부분을 엽니다.
-- macOS 서비스는 사용자 이름을 찾아 주는 하나만 쓸 수 있습니다. OpenCode의 배경 서비스에 닿거나, 앱을 열거나, 환경설정을 쓰거나, Apple 이벤트를 보내거나, 클립보드·단축어·키체인을 쓰거나, 샌드박스 밖의 프로그램을 멈출 수 없습니다.
+- macOS 서비스는 사용자 이름을 찾아 주는 하나만 쓸 수 있습니다. OpenCode의 배경 서비스에 닿거나, 앱을 열거나, 환경설정을 쓰거나, Apple 이벤트를 보내거나, 클립보드·단축어·키체인을 쓰거나, 샌드박스 밖의 프로그램을 멈추거나, 내 터미널을 쓸 수 없습니다.
 - 내가 읽을 수 있는 것은 모두 읽을 수 있습니다. 복사본의 `.env`도 포함됩니다.
 
 샌드박스를 켜 두세요. 샌드박스가 있으면 worker는 내 폴더나, `apply`가 신뢰하는 실행 기록에 쓸 수 없습니다.
@@ -257,6 +257,7 @@ rm -rf ~/.local/state/ds-worker/runs/20261206-141502-4242-worker
 | `has more permissions here than its role allows` | `./install.sh`를 실행하세요. 그래도 메시지가 나오면 프로젝트에서 같은 이름의 에이전트를 찾아보세요. |
 | 종료 코드 3과 `SANDBOX_NOT_APPLIED` (macOS) | 메시지를 읽으세요. 대개 에이전트 자체의 샌드박스가 원인입니다. macOS는 다른 샌드박스 안에서 샌드박스를 시작할 수 없기 때문입니다. 그 밖에서 `ds-worker`를 실행하세요. 거부가 `--verify`에서 났다면 worker는 이미 복사본에서 실행을 마쳤습니다. 내 폴더는 그대로입니다. |
 | `--verify` 로그의 `Operation not permitted` | 샌드박스가 테스트가 한 일을 거부한 것입니다. 흔히 복사본 밖에 쓰려 한 경우로 홈 폴더의 캐시가 그렇고, 키체인 같은 macOS 서비스일 수도 있습니다. 무엇이 거부됐는지는 `log show --last 10m --predicate 'eventMessage CONTAINS "ds-worker"'`가 알려 줍니다. 캐시를 프로젝트 안으로 돌리거나, 그 테스트를 빼세요. 그런 뒤 worker를 다시 실행하세요. `apply` 뒤에 그 테스트를 직접 실행하세요. |
+| `--verify`의 인증서 오류 (macOS), 예: `SSL certificate problem: unable to get local issuer certificate` | 샌드박스가 macOS 자체의 인증서 서비스를 막습니다. 그러면 Apple의 `curl`, `git`, Xcode의 `python3`가 올바른 인증서 일부도 거부합니다. OpenCode와 Node는 영향이 없습니다. `curl`이나 `git`에 최신 인증서 묶음을 주거나(`curl --cacert`, `GIT_SSL_CAINFO`), `apply` 뒤에 그 테스트를 직접 실행하세요. |
 | `--verify`가 비공개 git 의존성을 받아 오지 못함 | worker와 테스트에는 `GIT_SSH_COMMAND`나 `GIT_ASKPASS` 같은 `GIT_*` 변수가 넘어가지 않습니다. 그 테스트 없이 worker를 다시 실행하고, `apply` 뒤에 테스트를 직접 실행하세요. |
 | 호스팅 모델을 쓰는 샌드박스 안의 `worker`가 로그인하지 못함 (macOS) | worker 실행마다 빈 데이터로 OpenCode를 시작하므로, `opencode auth login`으로 한 로그인이 없습니다. 아직 시험하지 않은 부분입니다. `opencode.jsonc`에 `"apiKey": "{env:MY_KEY}"`처럼 키를 주세요. worker의 명령과 테스트도 그 변수를 읽을 수 있으므로, 이 용도로만 만든 키를 쓰세요. |
 | 종료 코드 4 | 다시 요청하세요. `explorer`, `reviewer`, `critic`은 `--session <id>`로 세션을 이어갈 수 있습니다. |

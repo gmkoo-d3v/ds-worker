@@ -259,40 +259,84 @@ Only a `CLEAN_RESULT` run is applied (see above).
 
 `skills/worker/sandbox/worker.sb` denies everything, then allows one thing per line.
 The allowances are what the agent check, `opencode run` and `--verify` were measured
-to need on 2026-12-07 (macOS 27.2, OpenCode 2.4.5 with the local model, git, `npm
-test`, `python3 -m pytest`, the usual shell tools). The refusals were read from the
-system log; an allowance that a run used but did not need was removed (`file-ioctl`
-on `/dev/null`, free disk space, process facts: runs passed without them). No
-`ioctl` on a file or device is allowed, so a program cannot type into a terminal with
-TIOCSTI. What the sandbox does, and its limits, is in
-`opencode-cli.md` ("The worker sandbox"). `tests/test_sandbox_default_deny.sh` fails
-when a line of the profile has no reason below, or a reason names a line the profile
-lacks.
+to need on 2026-12-07 (macOS 27.2; OpenCode 2.4.5 with the local model, git, node
+and `npm test`, python3 and `python3 -m pytest`, the usual shell tools). The refusals
+were read from the system log; an allowance that a run used but did not need was
+removed (`file-ioctl` on `/dev/null`, free disk space, process facts: runs passed
+without them). What the sandbox does, and its limits, is in `opencode-cli.md` ("The
+worker sandbox"). `tests/test_sandbox_default_deny.sh` fails when a line of the profile
+has no reason below, or a reason names a line the profile lacks.
 
-- `(deny default (with message "ds-worker"))` — everything not allowed below is refused, macOS services nobody has examined included; each refusal is logged with the word ds-worker.
+Refusals are logged with the word ds-worker (`log show --last 10m --style compact
+--predicate 'eventMessage CONTAINS "ds-worker"'`), except three that every program
+causes at start and that are refused silently: the system log (`com.apple.logd`),
+darwin notifications (`com.apple.system.notification_center`) and
+`/dev/dtracehelper`. A missing log line does not mean an operation was allowed.
+
+- `(deny default (with message "ds-worker"))` — everything not allowed below is refused, macOS services nobody has examined included.
 - `(allow process-fork)` — shells, git and test runners start other programs.
 - `(allow process-exec)` — the same; what they start stays in this sandbox (macOS refuses set-user-ID programs such as `ps` and `sudo` in any sandbox).
 - `(allow file-read*)` — reads stay open: the copy, the tools and their libraries (see the limits in `opencode-cli.md`).
+- `(deny file-read* (regex #"^/dev/(tty|pty|ptmx)") (with message "ds-worker"))` — terminals are devices, not files: reading the user's terminal (`/dev/ttys004`) takes the keys the user types, a password included.
 - `(allow file-map-executable)` — programs load libraries and native modules from wherever they can read them.
-- `(allow sysctl-read)` — runtimes read the system's facts (processor count, memory, OS version) at start.
+- `(allow sysctl-read)` — runtimes read the system's facts (processor count, memory, OS version) at start; a broad allowance kept for compatibility, every key is readable, as outside a sandbox.
 - `(allow signal (target same-sandbox))` — a program may stop what it started, never a program outside the sandbox (the supervising agent, ds-worker, the user's apps).
-- `(allow ipc-posix-sem)` — Python's `multiprocessing` (Pool, Lock, Queue) needs named semaphores; a semaphore carries no data.
+- `(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))` — Python's `multiprocessing` (Pool, Lock, Queue) names its semaphores `/mp-...`; other names are refused.
 - `(allow file-write* (subpath (param "WORK")))` — the copy, which the worker is there to change.
 - `(allow file-write* (subpath (param "TMP")))` — the run's own `$TMPDIR`.
 - `(allow file-write* (subpath (param "OPENCODE")))` — OpenCode's data and state for this run (`XDG_DATA_HOME`, `XDG_STATE_HOME`).
 - `(allow file-write* (literal "/dev/null"))` — programs throw output away there.
-- `(allow file-write* (literal "/dev/tty"))` — programs that print to their terminal; kept from the earlier profile (a limit, see `opencode-cli.md`).
 - `(allow file-write* (regex #"^/dev/fd/"))` — `/dev/fd/N` reopens a descriptor the program already holds (`/dev/stdout`, a shell's `>(...)`); the kernel keeps its mode.
 - `(allow network-bind network-inbound (local ip "localhost:*"))` — OpenCode's own server, and servers that tests start, listen on this computer.
 - `(allow network-outbound (remote ip "localhost:*"))` — OpenCode talks to its own server, on a port that cannot be chosen.
 - `(allow network-outbound (remote ip (string-append "*:" (param "PORT"))))` — the model server; Seatbelt accepts only `*` or `localhost` as a host, so this is the port alone.
 - `(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))` — name resolution, for an endpoint given by name; the port rule above still decides.
-- `(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))))` — OpenCode's background service runs outside any sandbox and runs agents for whoever asks it.
-- `(deny network-outbound (remote ip "localhost:49374"))` — its managed port, whatever `opencode service status` says.
+- `(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))) (with message "ds-worker"))` — OpenCode's background service runs outside any sandbox and runs agents for whoever asks it.
+- `(deny network-outbound (remote ip "localhost:49374") (with message "ds-worker"))` — its managed port, whatever `opencode service status` says.
 - `(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))` — user and group names (`id`, `ls -l`, Node's `os.userInfo()`, which throws without it); the only Mach service the worker needs, and it only answers lookups.
 - `(deny mach-lookup (global-name "com.apple.logd") (with no-log))` — every program asks for the system log at start; refused without a log line, so the log shows the refusals that matter.
 - `(deny mach-lookup (global-name "com.apple.system.notification_center") (with no-log))` — the same for darwin notifications.
 - `(deny file-write-data (literal "/dev/dtracehelper") (with no-log))` — the same for the DTrace probes that programs register at start.
+
+No rule allows `/dev/tty`. ds-worker starts every sandboxed step in a session of its
+own (`detached`), so no step has a controlling terminal and `/dev/tty` cannot be
+opened at all; the earlier profile's `/dev/tty` write allowance had nothing left to
+serve and was removed.
+
+### Toolchains measured under the profile
+
+A typical check of each toolchain installed on the measuring Mac (2026-12-07, macOS
+27.2), run in a run's copy under this profile and under the earlier `(allow default)`
+profile. Nothing was widened for them.
+
+| Toolchain | Check | This profile | Earlier profile |
+| --- | --- | --- | --- |
+| OpenCode 2.4.5 (Bun) | worker run: write, edit, shell tools | pass | pass |
+| git 2.x (Homebrew) | `git add`, `git commit`, `git status` | pass | pass |
+| node 26, npm 11 | `npm test` (`node --test`) | pass | pass |
+| pnpm | `pnpm test` | pass | pass |
+| TypeScript (`tsc`) | `tsc -p .` | pass | pass |
+| python3 3.9 (Xcode), pytest 8.4 | `python3 -m pytest`, `multiprocessing` Pool and Lock | pass | pass |
+| make, clang (Xcode) | `make` building and running a C program | pass | pass |
+| ruby 2.6 | minitest | pass | pass |
+| perl 5 | `prove` (Test::More) | pass | pass |
+| swiftc (Xcode) | compile and run one file | `Operation not permitted` on `~/.cache/clang/ModuleCache`; passes with `-module-cache-path` in the project | same |
+| swift build (SwiftPM) | build a package | fails: SwiftPM starts its own `sandbox-exec` (refused inside a sandbox); with `--disable-sandbox` and caches in the project, the link step is refused | fails |
+| uv | `uv run` | `Operation not permitted` on `~/.cache/uv`; passes with `UV_CACHE_DIR` in the project | same |
+| Go, Rust (cargo), a JVM | — | not installed on the measuring Mac; not measured | — |
+
+A check that fails only inside the sandbox runs after `apply`, outside it.
+
+### Certificate errors in `--verify`
+
+OpenCode (Bun) and Node verify HTTPS certificates themselves, so a hosted model works
+as outside. Programs whose TLS falls back to macOS's trust services (Apple's
+`/usr/bin/curl`, git, Xcode's `/usr/bin/python3`) cannot reach those services inside:
+some valid certificates then fail with `SSL certificate problem: unable to get local
+issuer certificate` (curl exit 60). Bad certificates are still refused. curl and git
+pass when given a current certificate bundle (`curl --cacert`, `GIT_SSL_CAINFO`;
+measured with Homebrew's `ca-certificates`); Xcode's python3 did not take
+`SSL_CERT_FILE`. Otherwise run that check after `apply`.
 
 ## Known limits
 

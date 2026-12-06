@@ -64,7 +64,7 @@ if [ "$(uname)" = Darwin ]; then   # the worker sandbox, with the real OpenCode 
   DS_WORKER_SANDBOX=on "$SKILL/bin/ds-worker" worker --dir "$box/verify" --max-runtime 300 --json --quiet --verify "$verify" \
     "Create notes.txt containing the word done. Then run exactly this shell command and nothing else: git status --short" >"$TMP/sbx3.json" 2>/dev/null
   check "under the default-deny profile OpenCode writes and runs a shell, and --verify passes ($verify)" eval \
-    '[ "$(jq -r .outcome "$TMP/sbx3.json")" = CLEAN_RESULT ] && [ "$(jq -r .verify.exit "$TMP/sbx3.json")" = 0 ] && jq -e ".changed_files | index(\"notes.txt\")" "$TMP/sbx3.json" >/dev/null'
+    '[ "$(jq -r .outcome "$TMP/sbx3.json")" = CLEAN_RESULT ] && [ "$(jq -r .verify.exit "$TMP/sbx3.json")" = 0 ] && jq -e ".changed_files | index(\"notes.txt\")" "$TMP/sbx3.json" >/dev/null && jq -e ".tools | index(\"shell\")" "$TMP/sbx3.json" >/dev/null'
   rm -rf "$box"
 fi
 

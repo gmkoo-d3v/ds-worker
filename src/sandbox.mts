@@ -87,7 +87,7 @@ export function sandboxCommand(command: string[], paths: SandboxPaths, profile: 
 export function sandboxProblem(paths: SandboxPaths, profile: string): string | null {
   if (profile === "") return `cannot read ${PROFILE}`;
   const probe = sandboxCommand(["/usr/bin/true"], paths, profile);
-  const check = spawnSync(probe[0] ?? "", probe.slice(1), { encoding: "utf8", maxBuffer: Infinity });
+  const check = spawnSync(probe[0] ?? "", probe.slice(1), { ...{ detached: true }, encoding: "utf8", maxBuffer: Infinity });
   if (check.status === 0) return null;
   const first = (check.stderr ?? "").split("\n")[0] ?? "";
   return first !== "" ? first : `exit ${check.status ?? 127}`;
