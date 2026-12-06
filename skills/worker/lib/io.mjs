@@ -132,6 +132,14 @@ export function readIfFile(path) {
         return null;
     }
 }
+export function at(value, key) {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+        ? value[key]
+        : null;
+}
+export function asObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
+}
 export function parseJson(text) {
     return JSON.parse(text.replace(/^\uFEFF/, ""));
 }

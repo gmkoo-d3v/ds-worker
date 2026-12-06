@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TMP/opencode.calls"   # every call, for the tests that expect none
+case "${1:-} ${2:-}" in
+  "debug agents")
+    eval "${STUB_CHECK:-}"
+    # A server that is still loading lists only the built-in agents, once.
+    if [ -n "${STUB_LOADING:-}" ] && [ ! -e "$STUB_LOADING" ]; then touch "$STUB_LOADING"; echo '[{"name": "build"}]'; exit 0; fi
+    if [ -n "${STUB_COLD:-}" ] && [ ! -e "$STUB_COLD" ]; then touch "$STUB_COLD"; echo "[]"; exit 0; fi
+    if [ -n "${STUB_AGENTS+x}" ]; then printf '%s' "$STUB_AGENTS"; else cat "$TMP/agents.json"; fi
+    exit "${STUB_AGENTS_EXIT:-0}" ;;
+  "debug config")
+    pwd >"$TMP/config.cwd"
+    [ -n "${STUB_CONFIG+x}" ] || exit 1
+    printf '%s' "$STUB_CONFIG" ;;
+  "models "*) printf '%s\n' local/model other/model ;;
+  "service status") printf '%s\n' "${STUB_SERVICE:-}"; exit "${STUB_SERVICE_EXIT:-0}" ;;
+  "api session.interrupt") printf '{"interrupted":true}\n' ;;
+  "api session.active") printf '%s\n' "${STUB_ACTIVE:-[]}" ;;
+  "run "*)
+    printf '%s\n' "$@" >"$TMP/argv"; pwd >"$TMP/cwd"
+    eval "${STUB_RUN:-}"; rc=$?
+    [ -z "${STUB_TEXT:-}" ] || jq -nc --arg text "$STUB_TEXT" '{type: "text", sessionID: "ses_1", part: {text: $text}}'
+    exit "$rc" ;;
+esac

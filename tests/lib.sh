@@ -37,37 +37,9 @@ WORKER_REPORT=$'### STATUS\n### CHANGES\n### VERIFICATION\n### NOT DONE\n### RIS
 # `debug config` leaves its directory in $TMP/config.cwd and prints $STUB_CONFIG, or fails when that is unset.
 stub_opencode() {
   mkdir -p "$TMP/bin" "$TMP/work"
-  cat >"$TMP/bin/opencode" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$TMP/opencode.calls"   # every call, for the tests that expect none
-case "${1:-} ${2:-}" in
-  "debug agents")
-    eval "${STUB_CHECK:-}"
-    # A server that is still loading lists only the built-in agents, once.
-    if [ -n "${STUB_LOADING:-}" ] && [ ! -e "$STUB_LOADING" ]; then touch "$STUB_LOADING"; echo '[{"name": "build"}]'; exit 0; fi
-    if [ -n "${STUB_COLD:-}" ] && [ ! -e "$STUB_COLD" ]; then touch "$STUB_COLD"; echo "[]"; exit 0; fi
-    if [ -n "${STUB_AGENTS+x}" ]; then printf '%s' "$STUB_AGENTS"; else cat "$TMP/agents.json"; fi
-    exit "${STUB_AGENTS_EXIT:-0}" ;;
-  "debug config")
-    pwd >"$TMP/config.cwd"
-    [ -n "${STUB_CONFIG+x}" ] || exit 1
-    printf '%s' "$STUB_CONFIG" ;;
-  "models "*) printf '%s\n' local/model other/model ;;
-  "service status") printf '%s\n' "${STUB_SERVICE:-}"; exit "${STUB_SERVICE_EXIT:-0}" ;;
-  "api session.interrupt") printf '{"interrupted":true}\n' ;;
-  "api session.active") printf '%s\n' "${STUB_ACTIVE:-[]}" ;;
-  "run "*)
-    printf '%s\n' "$@" >"$TMP/argv"; pwd >"$TMP/cwd"
-    eval "${STUB_RUN:-}"; rc=$?
-    [ -z "${STUB_TEXT:-}" ] || jq -nc --arg text "$STUB_TEXT" '{type: "text", sessionID: "ses_1", part: {text: $text}}'
-    exit "$rc" ;;
-esac
-STUB
+  cp "$ROOT/tests/stub/opencode" "$TMP/bin/opencode"
   chmod +x "$TMP/bin/opencode"
-  jq -n 'def agent($name; $allow): {name: $name, mode: "all", permissions:
-      ([["*", "allow"], ["*", "deny"]] + [$allow[] | [., "allow"]] | map({action: .[0], resource: "*", effect: .[1]}))};
-    [agent("ds-explorer"; ["read", "grep"]), agent("ds-reviewer"; ["read"]), agent("doc-critic"; ["read"]),
-     agent("ds-worker"; ["read", "edit", "shell"])]' >"$TMP/agents.json"
+  cp "$ROOT/tests/stub/agents.json" "$TMP/agents.json"
   export TMP PATH="$TMP/bin:$PATH" DS_CONFIG="$TMP/config" DS_STATE_DIR="$TMP/state" XDG_CONFIG_HOME="$TMP/xdg" DS_MODEL=local/model
   unset DS_MODEL_CRITIC DS_MODEL_ENDPOINT DS_MODEL_API_KEY_ENV DS_IDLE_TIMEOUT DS_MAX_RUNTIME STUB_AGENTS STUB_CONFIG
   export STUB_RUN="" STUB_TEXT=""

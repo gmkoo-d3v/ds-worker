@@ -7,6 +7,7 @@ import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
 import { callerDir, headLines, insideFolder, onPath, readIfFile, tailLines } from "./io.mjs";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mjs";
+import { heading, outcomeOf, reportComplete } from "./outcome.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mjs";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mjs";
@@ -55,9 +56,6 @@ exit: 0 done, 1 failed, 2 not started, 3 the unrestricted agent ran or the sandb
 class Refusal extends Error {
     code;
     constructor(message, code = 2) { super(message); this.code = code; }
-}
-function heading(text) {
-    return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
 }
 function usage() {
     process.stderr.write(USAGE);
@@ -367,44 +365,14 @@ function sandboxRefused(code, stderrLog) {
 }
 function report(options, run, logs, sandboxed, copy) {
     const { parsed } = run;
-    let outcome;
-    let exit;
-    if (run.givenUp === "unrestricted") {
-        outcome = "UNRESTRICTED_AGENT";
-        exit = 3;
-    }
-    else if (run.givenUp === "sandbox") {
-        outcome = "SANDBOX_NOT_APPLIED";
-        exit = 3;
-    }
-    else if (run.givenUp === "idle") {
-        outcome = "IDLE_TIMEOUT";
-        exit = 124;
-    }
-    else if (run.givenUp === "max-runtime") {
-        outcome = "MAX_RUNTIME";
-        exit = 124;
-    }
-    else if (run.givenUp === "interrupted") {
-        outcome = "INTERRUPTED";
-        exit = 130;
-    }
-    else if (run.code !== 0 || copy?.captured === null) {
-        outcome = "FAILED";
-        exit = 1;
-    }
-    else if (run.verifyRc !== null && run.verifyRc !== 0) {
-        outcome = "VERIFY_FAILED";
-        exit = 5;
-    }
-    else if (!options.report.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(parsed.text)) || parsed.errors.length !== 0) {
-        outcome = "FINAL_ARTIFACT_MISSING";
-        exit = 4;
-    }
-    else {
-        outcome = "CLEAN_RESULT";
-        exit = 0;
-    }
+    const { outcome, exit } = outcomeOf({
+        givenUp: run.givenUp,
+        code: run.code,
+        captureFailed: copy?.captured === null,
+        verifyRc: run.verifyRc,
+        reportComplete: reportComplete(options.report, parsed.text),
+        errors: parsed.errors.length,
+    });
     const captured = copy?.captured ?? null;
     const status = { "0": "completed", "4": "completed_missing_final_artifact", "124": "timed_out_unknown" }[String(exit)] ?? "failed";
     return {

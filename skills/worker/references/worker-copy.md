@@ -179,7 +179,9 @@ trust that list: it recomputes both rules from the trees in `private.git`.
 
 Names are compared after NFKC, removal of invisible format characters, and case folding,
 because APFS opens `.GitAttributes` or `package.jſon` (long s) as the flagged name; `ſ`
-counts as `s`, `K` (Kelvin sign) as `k`.
+counts as `s`, `K` (Kelvin sign) as `k`, and `ẞ`, `ß` and `ss` are one name, as APFS treats them.
+The fold is lowercase, uppercase, lowercase, so that folding twice gives the same name
+(`tests/unit/property/fold.test.mts` checks every code point).
 
 ## `ds-worker apply <run> [--allow-flagged]`
 
@@ -188,12 +190,24 @@ a folder (anything with a `/` is taken as a path). The target is the copied root
 `result.json` names.
 
 First it takes two locks: one for the target folder and one for the run, each an atomic
-`mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid.
+`mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid and a
+random token. Only applies that share one `DS_STATE_DIR` and one process-id namespace
+exclude each other: a stale holder is found by asking the kernel about its pid.
 A second apply on the same folder or run exits 2, "another apply is running for
 <target>", and writes nothing. Reason: two overlapping applies both passed the base
 check, both exited 0, and the folder ended with a mix of the two runs (found in review).
-A lock whose pid no longer exists is taken over. The preflight runs while both locks
-are held, and they are released when apply ends.
+A lock whose pid no longer exists is taken over, but only by the apply that holds
+`<lock>.break`. That apply reads the pid again and removes the lock only when it is
+still the same lock, token included. Reason: `rename` has no compare-and-swap. Without the breaker,
+two applies that both saw the dead pid could clear a live lock that a third apply had
+just taken, and two applies then held one target. TLC finds that run in
+`models/ApplyLockOld.tla`; `models/ApplyLock.tla` mirrors the code and holds in every
+state (`tests/test_tla.sh`). The token matters because a pid can be reused: a new apply
+with the dead holder's pid must not lose its lock (`models/ApplyLockPid.cfg` shows how it
+would). Release removes the lock only while it still holds this apply's token. An apply
+that finds the breaker held exits 2 and names it.
+If an apply died while holding the breaker, remove `<lock>.break` by hand. The preflight
+runs while both locks are held, and they are released when apply ends.
 
 Before it writes anything, apply checks the following. Any failure is exit 2 with nothing
 written:
@@ -265,6 +279,3 @@ Only a `CLEAN_RESULT` run is applied (see above).
   file is tracked, so a tracked file under an ignored folder (force-added `dist/`) is
   listed in `ignored` and not applied. It is listed, so nothing is hidden; apply it by
   hand.
-- **Taking over a stale lock** renames it aside and checks the pid it held; two
-  applies that take over the same stale lock at the same instant can, in a narrow race,
-  both go on. Node has no `flock`.

@@ -1,14 +1,6 @@
 import { readFileSync } from "node:fs";
-import { jqString, parseJson, readIfFile } from "./io.mjs";
+import { asObject, at, jqString, parseJson, readIfFile } from "./io.mjs";
 import { opencode } from "./opencode-cli.mjs";
-function at(value, key) {
-    return typeof value === "object" && value !== null && !Array.isArray(value)
-        ? value[key]
-        : null;
-}
-function asObject(value) {
-    return typeof value === "object" && value !== null && !Array.isArray(value) ? value : null;
-}
 function baseUrlIn(doc, provider) {
     const settings = at(at(at(at(doc, "providers"), provider), "settings"), "baseURL");
     const options = at(at(at(at(doc, "provider"), provider), "options"), "baseURL");
