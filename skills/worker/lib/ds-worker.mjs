@@ -211,10 +211,16 @@ async function parseArgs(argv) {
                 stdinUsed = true;
                 prompt = await new Promise((resolveStdin) => {
                     const chunks = [];
-                    const done = () => resolveStdin(Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").replace(/\n+$/, ""));
-                    cancel.signal.addEventListener("abort", () => { process.stdin.destroy(); done(); }, { once: true });
+                    const stop = () => {
+                        process.stdin.destroy();
+                        resolveStdin("");
+                    };
+                    cancel.signal.addEventListener("abort", stop, { once: true });
                     process.stdin.on("data", (chunk) => { chunks.push(chunk); });
-                    process.stdin.on("end", done);
+                    process.stdin.on("end", () => {
+                        cancel.signal.removeEventListener("abort", stop);
+                        resolveStdin(Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").replace(/\n+$/, ""));
+                    });
                 });
                 stopIfCancelled();
                 break;

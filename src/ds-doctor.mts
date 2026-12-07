@@ -8,6 +8,7 @@ import { authConfig, providerBaseUrl } from "./direct-call.mts";
 import { callerDir, insideFolder, onPath, readIfFile, settle } from "./io.mts";
 import { Interrupted, checkAgent, opencode } from "./opencode-cli.mts";
 import { loadProfile, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
+import type { SandboxPaths } from "./sandbox.mts";
 
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
 const OFF = "DS_WORKER_SANDBOX=off removes every boundary of the worker; ask the user first";
@@ -87,36 +88,64 @@ async function doctor(args: string[]): Promise<number> {
   const skillCurrent = readIfFile(join(SKILL, "SKILL.md"));
   report("OpenCode skill worker is the current version (install.sh updates it)", skillInstalled !== null && skillCurrent !== null && skillInstalled.equals(skillCurrent));
 
-  const endpoint = config.DS_MODEL_ENDPOINT || (inState ? "" : providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "", callerDir()));
-  if (endpoint === "") console.log("--    direct: no endpoint configured");
-  else {
-    const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
-    const ok = auth !== null && spawnSync("curl", ["-q", "-sSf", "-m", "5", "-K", "-", `${endpoint.replace(/\/$/, "")}/models`], {
-      input: auth === "" ? "" : `${auth}\n`,
-      stdio: ["pipe", "ignore", "ignore"],
-    }).status === 0;
-    report(`the model server answers at ${endpoint}`, ok);
-  }
-  if (config.DS_WORKER_SANDBOX === "off") {
-    console.log("--    worker sandbox: off");
-  } else if (config.DS_WORKER_SANDBOX === "on" && !inState) {
-    let run = "";
+  let endpoint = "";
+  let run = "";
+  let workerUrl = "";
+  let paths: SandboxPaths | null = null;
+  let broken = false;
+  const sandboxStep = (step: () => void) => (): void => {
+    if (broken) return;
     try {
-      run = mkdtempSync(join(tmpdir(), "ds-doctor-"));
-      for (const name of ["work", "tmp", "opencode"]) mkdirSync(join(run, name));
-      const paths = sandboxPaths(run, workerEndpoint(config.DS_MODEL, callerDir()));
-      const problem = sandboxProblem(paths, loadProfile());
-      report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (${OFF})`}`, problem === null);
+      step();
     } catch (error) {
+      broken = true;
       report(`the worker sandbox can be applied: ${error instanceof Error ? error.message : String(error)} (${OFF})`, false);
-    } finally {
-      if (run !== "") rmSync(run, { recursive: true, force: true });
     }
+  };
+  const tail: (() => void)[] = [
+    () => { endpoint = config.DS_MODEL_ENDPOINT || (inState ? "" : providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "", callerDir())); },
+    () => {
+      if (endpoint === "") {
+        console.log("--    direct: no endpoint configured");
+        return;
+      }
+      const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
+      const ok = auth !== null && spawnSync("curl", ["-q", "-sSf", "-m", "5", "-K", "-", `${endpoint.replace(/\/$/, "")}/models`], {
+        input: auth === "" ? "" : `${auth}\n`,
+        stdio: ["pipe", "ignore", "ignore"],
+      }).status === 0;
+      report(`the model server answers at ${endpoint}`, ok);
+    },
+  ];
+  if (config.DS_WORKER_SANDBOX === "off") {
+    tail.push(() => { console.log("--    worker sandbox: off"); });
+  } else if (config.DS_WORKER_SANDBOX === "on" && !inState) {
+    tail.push(
+      sandboxStep(() => {
+        run = mkdtempSync(join(tmpdir(), "ds-doctor-"));
+        for (const name of ["work", "tmp", "opencode"]) mkdirSync(join(run, name));
+        workerUrl = workerEndpoint(config.DS_MODEL, callerDir());
+      }),
+      sandboxStep(() => { paths = sandboxPaths(run, workerUrl); }),
+      sandboxStep(() => {
+        if (paths === null) return;
+        const problem = sandboxProblem(paths, loadProfile());
+        report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (${OFF})`}`, problem === null);
+      }),
+    );
   } else if (config.DS_WORKER_SANDBOX !== "on") {
-    report("DS_WORKER_SANDBOX must be on or off", false);
+    tail.push(() => { report("DS_WORKER_SANDBOX must be on or off", false); });
   }
-  if (await stopped()) return 130;
+  try {
+    for (const step of tail) {
+      if (await stopped()) return 130;
+      step();
+    }
+  } finally {
+    if (run !== "") rmSync(run, { recursive: true, force: true });
+  }
   return failed ? 1 : 0;
 }
 
-process.exitCode = await doctor(process.argv.slice(2));
+const code = await doctor(process.argv.slice(2));
+process.exitCode = (await stopped()) ? 130 : code;

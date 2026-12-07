@@ -1,41 +1,70 @@
 import { spawnSync } from "node:child_process";
 
 export type Row = { pid: number; ppid: number; pgid: number; sid: number; state: string; started: string };
+export type Table = { rows: Row[]; degraded: boolean };
 export type Snapshot = Map<number, string>;
+type Self = { pgid: number; sid: number };
 
 const DARWIN = String.raw`open(my $ps, "-|", "ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart=") or exit 1;
 while (<$ps>) {
-  my ($pid, $ppid, $pgid, $stat, $start) = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*?)\s*$/ or next;
+  my ($pid, $ppid, $pgid, $stat, $start) = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*?)\s*$/ or do { print "?\n"; next };
   my $sid = syscall(310, $pid + 0);
+  if ($sid < 0) { next if $!{ESRCH}; $sid = -1; }
   print "$pid $ppid $pgid $sid $stat $start\n";
 }
 close($ps) or exit 1;`;
 const ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.*?)\s*$/;
+const STARTED = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}$/;
+const LIST_TIMEOUT = 5000;
 
-export function processTable(): Row[] | null {
-  const options = { encoding: "utf8" as const, timeout: 5000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } };
+export function parseTable(text: string): Table | null {
+  const rows: Row[] = [];
+  let degraded = false;
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    const match = ROW.exec(line);
+    if (!match) {
+      degraded = true;
+      continue;
+    }
+    const sid = Number(match[4]);
+    const started = STARTED.test(match[6] ?? "") ? match[6] ?? "" : "";
+    if (sid < 0 || started === "") degraded = true;
+    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), sid: sid < 0 ? -1 : sid, state: match[5] ?? "", started });
+  }
+  return rows.length > 0 ? { rows, degraded } : null;
+}
+
+export function processTable(timeout = LIST_TIMEOUT): Table | null {
+  const options = { encoding: "utf8" as const, timeout: Math.max(1, Math.min(LIST_TIMEOUT, Math.floor(timeout))), maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } };
   const run = process.platform === "darwin"
     ? spawnSync("perl", ["-e", DARWIN], options)
     : spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,sid=,stat=,lstart="], options);
   if (run.status !== 0 || typeof run.stdout !== "string") return null;
-  const rows: Row[] = [];
-  for (const line of run.stdout.split("\n")) {
-    const match = ROW.exec(line);
-    if (match) rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), sid: Number(match[4]), state: match[5] ?? "", started: match[6] ?? "" });
-  }
-  return rows.length > 0 ? rows : null;
+  return parseTable(run.stdout);
 }
 
-export function targets(rows: Row[], leader: number, own: number, snapshot: Snapshot): number[] {
-  if (leader <= 1) return [];
+function selfOf(rows: Row[]): Self | null {
+  const row = rows.find((item) => item.pid === process.pid);
+  return row === undefined ? null : { pgid: row.pgid, sid: row.sid };
+}
+
+function validLeader(leader: number, self: Self | null): boolean {
+  return Number.isSafeInteger(leader) && leader > 1 && leader !== process.pid && leader !== self?.pgid && leader !== self?.sid;
+}
+
+export function targets(rows: Row[], leader: number, snapshot: Snapshot): number[] {
+  const self = selfOf(rows);
+  if (!validLeader(leader, self)) return [];
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const first = snapshot.get(leader);
   const current = byPid.get(leader);
-  const reused = first !== undefined && current !== undefined && current.started !== first;
-  const byLeader = leader !== own && !reused;
+  const reused = first !== undefined && current !== undefined && (current.started === "" || current.started !== first);
+  const bySession = self !== null && self.sid > 0 && !reused;
   const marked = new Set<number>();
   for (const row of rows) {
-    if ((byLeader && (row.sid === leader || row.pgid === leader)) || snapshot.get(row.pid) === row.started) marked.add(row.pid);
+    const known = row.started !== "" && snapshot.get(row.pid) === row.started;
+    if ((bySession && row.sid === leader) || (!reused && row.pgid === leader) || known) marked.add(row.pid);
   }
   const found: number[] = [];
   for (const row of rows) {
@@ -52,41 +81,62 @@ export function targets(rows: Row[], leader: number, own: number, snapshot: Snap
   return found.filter((pid) => pid > 1 && pid !== process.pid && !(byPid.get(pid)?.state.startsWith("Z") ?? true));
 }
 
-function ownSession(rows: Row[]): number {
-  return rows.find((row) => row.pid === process.pid)?.sid ?? -1;
-}
+let known: Self | null = null;
+let warnedList = false;
+let warnedPartial = false;
 
-let warned = false;
-
-function cannotList(): void {
-  if (!warned) process.stderr.write("ds-worker: cannot list processes here: check that OpenCode has really stopped\n");
-  warned = true;
+function look(timeout: number): Table | null {
+  const table = processTable(timeout);
+  if (table === null) return null;
+  known = selfOf(table.rows) ?? known;
+  if (table.degraded && !warnedPartial) {
+    process.stderr.write("ds-worker: some processes could not be identified (session or start time unknown): stopping what a step started may miss some\n");
+    warnedPartial = true;
+  }
+  return table;
 }
 
 export function snapshotOf(leader: number): Snapshot {
-  const rows = processTable();
-  if (rows === null) return new Map();
-  const byPid = new Map(rows.map((row) => [row.pid, row]));
-  return new Map(targets(rows, leader, ownSession(rows), new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""]));
+  const table = look(LIST_TIMEOUT);
+  if (table === null) return new Map();
+  const byPid = new Map(table.rows.map((row) => [row.pid, row]));
+  const entries = targets(table.rows, leader, new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""] as const);
+  return new Map(entries.filter(([, started]) => started !== ""));
 }
 
 export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boolean): Promise<void> {
+  if (!validLeader(leader, known)) {
+    process.stderr.write(`ds-worker: not stopping anything for ${leader}: not a process ds-worker started\n`);
+    return;
+  }
   const deadline = performance.now() + 2000;
-  for (;;) {
-    const rows = processTable();
-    if (rows === null) {
-      cannotList();
+  let killed: number[] = [];
+  for (let round = 0; ; round += 1) {
+    const remaining = deadline - performance.now();
+    if (round > 0 && remaining <= 0) {
+      process.stderr.write(`ds-worker: could not confirm that these stopped: ${killed.join(" ")}\n`);
+      return;
+    }
+    const table = look(round === 0 ? LIST_TIMEOUT : remaining);
+    if (table === null && round > 0) {
+      process.stderr.write(`ds-worker: could not confirm that these stopped: ${killed.join(" ")}\n`);
+      return;
+    }
+    if (table === null) {
+      if (!warnedList) process.stderr.write("ds-worker: cannot list processes here: check that OpenCode has really stopped\n");
+      warnedList = true;
       try { process.kill(-leader, "SIGKILL"); } catch {}
       if (leaderAlive) { try { process.kill(leader, "SIGKILL"); } catch {} }
       return;
     }
-    const left = targets(rows, leader, ownSession(rows), snapshot);
+    const left = targets(table.rows, leader, snapshot);
     if (left.length === 0) return;
-    if (performance.now() >= deadline) {
+    if (round > 0 && performance.now() >= deadline) {
       process.stderr.write(`ds-worker: still running after the stop: ${left.join(" ")}\n`);
       return;
     }
     for (const pid of left) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    killed = left;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }

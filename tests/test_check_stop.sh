@@ -268,6 +268,55 @@ check "SIGTERM while ds-worker waits for the rest of its prompt on stdin: exit 1
   eval '[ "$RC" -eq 130 ] && under "$ELAPSED" 2 && grep -qx "ds-worker: cancelled before the run started" "$TMP/stderr" && ! grep -q "copied" "$TMP/stderr"'
 kill "$feeder" 2>/dev/null; wait "$feeder" 2>/dev/null
 
+cat >"$TMP/listeners.cjs" <<'JS'
+const fs = require("node:fs");
+let live = 0;
+const add = EventTarget.prototype.addEventListener, remove = EventTarget.prototype.removeEventListener;
+EventTarget.prototype.addEventListener = function (type, ...rest) { if (type === "abort") live += 1; return add.call(this, type, ...rest); };
+EventTarget.prototype.removeEventListener = function (type, ...rest) { if (type === "abort") live -= 1; return remove.call(this, type, ...rest); };
+process.on("SIGTERM", () => { fs.writeFileSync(process.env.HOOK_OUT, String(live)); });
+JS
+export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-eof"; rm -f "$TMP/abort-listeners"
+printf 'a prompt' | HOOK_OUT="$TMP/abort-listeners" NODE_OPTIONS="--require=$TMP/listeners.cjs" STUB_CHECK="$HANG" "$SKILL/bin/ds-worker" worker --quiet - 2>"$TMP/stderr" & pid=$!; DRIVERS="$DRIVERS $pid"
+if f="$(first 150 "$DS_STATE_DIR/runs/*/tmp/check.1")" && ready "$f"; then
+  stop TERM "$pid"
+  check "a prompt read from stdin to its end leaves no listener on the cancellation behind: a later signal reads nothing again ($(cat "$TMP/abort-listeners" 2>/dev/null) left)" \
+    eval '[ "$RC" -eq 130 ] && [ "$(cat "$TMP/abort-listeners" 2>/dev/null)" = 0 ]'
+else kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; check "the check after a prompt from stdin started" false; fi
+
+cat >"$TMP/output.cjs" <<'JS'
+const name = process.env.HOOK_STREAM === "error" ? "error" : "log";
+const original = console[name];
+let sent = false;
+console[name] = function (...args) {
+  const result = original.apply(this, args);
+  if (!sent) { sent = true; process.kill(process.pid, "SIGTERM"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); }
+  return result;
+};
+JS
+RC=0; NODE_OPTIONS="--require=$TMP/output.cjs" "$SKILL/bin/ds-doctor" --config >/dev/null 2>&1 || RC=$?
+check "ds-doctor --config, SIGTERM while it prints: exit 130 (got $RC)" [ "$RC" -eq 130 ]
+RC=0; HOOK_STREAM=error NODE_OPTIONS="--require=$TMP/output.cjs" "$SKILL/bin/ds-doctor" --bogus >/dev/null 2>&1 || RC=$?
+check "ds-doctor with a wrong argument, SIGTERM while it prints its usage: exit 130 (got $RC)" [ "$RC" -eq 130 ]
+
+HOOK="$(launcher_hook)"
+printf '#!/bin/bash\nexec perl -e "sleep 60" "%s"\n' "$TOKEN" >"$TMP/stuck-launcher"; chmod +x "$TMP/stuck-launcher"
+export DS_STATE_DIR="$TMP/state-probe"
+doctor_on() {
+  local t0 guard pid
+  t0="$(now)"
+  DS_WORKER_SANDBOX=on FAKE_LAUNCHER="$TMP/stuck-launcher" NODE_OPTIONS="--require=$HOOK $*" "$SKILL/bin/ds-doctor" >"$TMP/doctor.out" 2>&1 & pid=$!; DRIVERS="$DRIVERS $pid"
+  perl -e 'sleep 30; kill 9, $ARGV[0]' "$pid" "$TOKEN" & guard=$!; DRIVERS="$DRIVERS $guard"
+  wait "$pid"; RC=$?; ELAPSED="$(since "$t0")"
+  kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
+}
+doctor_on
+check "ds-doctor: a sandbox probe that hangs is given up after 10 s and reported (exit $RC, ${ELAPSED}s)" \
+  eval '[ "$RC" -eq 1 ] && under "$ELAPSED" 20 && grep -q "did not finish in 10 s" "$TMP/doctor.out"'
+HOOK_AT=ds-worker HOOK_SIGNAL=SIGTERM doctor_on "--require=$TMP/between.cjs"
+check "ds-doctor, SIGTERM after its last agent check: no further blocking step starts; exit 130 within 5 s (took ${ELAPSED}s)" \
+  eval '[ "$RC" -eq 130 ] && under "$ELAPSED" 5'
+
 piped() {
   local late="$1" reader filler guard t0
   export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-pipe-$late"

@@ -5,7 +5,7 @@ export HOME="$TMP/home"; mkdir -p "$HOME"
 cd "$TMP/work" || exit 1
 TOKEN="dsfix$$r$RANDOM$RANDOM"; export TOKEN
 LEFT=""; DRIVER=""; GUARD=""
-mine() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *"$TOKEN"*) return 0 ;; esac; return 1; }
+mine() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *"$TOKEN"*|*"$TMP/bin/opencode"*) return 0 ;; esac; return 1; }
 reap() {
   local f p
   for f in "$TMP"/state*/runs/*/tmp/check.*; do [ -f "$f" ] && LEFT="$LEFT $(cat "$f")"; done

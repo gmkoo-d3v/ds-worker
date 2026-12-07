@@ -9,6 +9,7 @@ export type SandboxPaths = { work: string; tmp: string; opencode: string; shims:
   servicePort: number };
 
 const LAUNCHER = "/usr/bin/sandbox-exec";
+const PROBE_TIMEOUT = 10000;
 const MANAGED_SERVICE_PORT = 49374;
 const PROFILE = fileURLToPath(new URL("../sandbox/worker.sb", import.meta.url));
 
@@ -87,8 +88,9 @@ export function sandboxCommand(command: string[], paths: SandboxPaths, profile: 
 export function sandboxProblem(paths: SandboxPaths, profile: string): string | null {
   if (profile === "") return `cannot read ${PROFILE}`;
   const probe = sandboxCommand(["/usr/bin/true"], paths, profile);
-  const check = spawnSync(probe[0] ?? "", probe.slice(1), { ...{ detached: true }, encoding: "utf8", maxBuffer: Infinity });
+  const check = spawnSync(probe[0] ?? "", probe.slice(1), { ...{ detached: true }, encoding: "utf8", maxBuffer: Infinity, timeout: PROBE_TIMEOUT, killSignal: "SIGKILL" });
   if (check.status === 0) return null;
+  if ((check.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
   const first = (check.stderr ?? "").split("\n")[0] ?? "";
   return first !== "" ? first : `exit ${check.status ?? 127}`;
 }

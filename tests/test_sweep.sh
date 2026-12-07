@@ -69,8 +69,11 @@ export const T = process.env.TMP;
 export const LIB = process.env.LIB;
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const live = (pid) => {
-  const state = (spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "").trim();
-  return state !== "" && !state.startsWith("Z");
+  const read = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  const state = (read.stdout ?? "").trim();
+  if (read.status === 1 && state === "") return false;
+  if (read.status !== 0 || state === "") throw new Error(`cannot tell whether ${pid} runs`);
+  return !state.startsWith("Z");
 };
 export const exists = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 export const has = (name) => existsSync(join(T, `pid.${name}`));
@@ -95,37 +98,138 @@ case_js() {
   cat >"$TMP/$1.mjs"
   node "$TMP/$1.mjs" >"$TMP/$1.out" 2>"$TMP/$1.err" & local pid=$!
   perl -e 'sleep 20; kill 9, $ARGV[0]' "$pid" "$TOKEN" & local guard=$!
-  wait "$pid"
+  wait "$pid"; echo "$?" >"$TMP/$1.rc"
   kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
 }
 expect() {
-  local name="$1" what="$2" last
-  last="$(tail -n 1 "$TMP/$name.out" 2>/dev/null)"
-  if [ "$last" = ok ]; then check "$what" true; else check "$what" false; [ -z "$last" ] || echo "    $last"; sed "s/^/    /" "$TMP/$name.err" | head -5; fi
+  local name="$1" what="$2" last rc
+  last="$(tail -n 1 "$TMP/$name.out" 2>/dev/null)"; rc="$(cat "$TMP/$name.rc" 2>/dev/null)"
+  if [ "$last" = ok ] && [ "$rc" = 0 ]; then check "$what" true; else check "$what" false; echo "    exit $rc: $last"; sed "s/^/    /" "$TMP/$name.err" | head -5; fi
 }
 
 case_js table <<'JS'
 import { LIB, report } from "./h.mjs";
 const { targets } = await import(`${LIB}/process-sweep.mjs`);
 const row = (pid, ppid, pgid, sid, started, state = "S") => ({ pid, ppid, pgid, sid, state, started });
-const L = 100, own = 7;
-const rows = [
+const L = 100;
+const me = (ppid, pgid, sid) => row(process.pid, ppid, pgid, sid, "me");
+const others = [
   row(1, 0, 1, 1, "boot"), row(101, 1, 101, L, "t1"), row(102, 101, 102, 102, "t2"), row(103, 1, 103, 103, "t3"),
   row(104, 1, 104, 104, "reused"), row(105, 104, 105, 104, "t5"), row(106, 1, 106, L, "t6", "Z"), row(107, 1, L, 107, "t7"),
-  row(108, 1, 108, own, "t8"), row(process.pid, 1, own, L, "me"), row(110, 1, 110, 1, "t10"), row(111, 1, 111, 0, "t11"),
+  row(108, 1, 108, 7, "t8"), row(110, 1, 110, 1, "t10"), row(111, 1, 111, 0, "t11"), row(112, 1, 112, -1, "t12"), row(113, 1, 113, 113, ""),
 ];
-const snapshot = new Map([[103, "t3"], [104, "first"]]);
-const got = (r, leader, session, snap) => JSON.stringify(targets(r, leader, session, snap).sort((a, b) => a - b));
+const rows = [me(101, 7, 7), ...others];
+const snapshot = new Map([[103, "t3"], [104, "first"], [113, ""]]);
+const got = (r, leader, snap) => JSON.stringify(targets(r, leader, snap).sort((a, b) => a - b));
 const expect = (what, value, want) => (value === want ? "" : `${what}: ${value}, not ${want}`);
 report([
-  expect("session, group, descendants, a snapshot pid that is the same process", got(rows, L, own, snapshot), "[101,102,103,107]"),
-  expect("the leader's pid in use by a later process", got([...rows, row(L, 1, L, L, "later")], L, own, new Map([...snapshot, [L, "early"]])), "[103]"),
-  expect("a leader value equal to the caller's own session", got(rows, own, own, new Map()), "[]"),
-  expect("a leader value of 0", got(rows, 0, own, new Map()), "[]"),
-  expect("a leader value of 1", got(rows, 1, own, new Map()), "[]"),
+  expect("session, group, descendants, a snapshot pid that is the same process", got(rows, L, snapshot), "[101,102,103,107]"),
+  expect("the leader's pid in use by a later process", got([...rows, row(L, 1, L, L, "later")], L, new Map([...snapshot, [L, "early"]])), "[103]"),
+  expect("the leader's pid with an unknown start time", got([...rows, row(L, 1, L, L, "")], L, new Map([...snapshot, [L, "early"]])), "[103]"),
+  expect("a leader equal to the caller's session", got([me(1, 7, L), ...others], L, snapshot), "[]"),
+  expect("a leader equal to the caller's group", got([me(1, L, 7), ...others], L, snapshot), "[]"),
+  expect("no row for the caller: no matching by session", got(others, L, snapshot), "[103,107]"),
+  expect("the caller's session unknown: no matching by session", got([me(1, 7, -1), ...others], L, snapshot), "[103,107]"),
+  ...[0, 1, -3, 2.5, Number.NaN, process.pid].map((leader) => expect(`a leader of ${leader}`, got(rows, leader, snapshot), "[]")),
 ]);
 JS
-expect table "the sweep's targets: the leader's session and group and what descends from them; a pid from the snapshot only while it is the same process (start time); never a reused pid, its children, a zombie, the caller, or a session of 0, 1 or the caller's own"
+expect table "the sweep's targets: the leader's session and group and what descends from them, a snapshot pid only while its start time matches; never a reused or unknown pid, a zombie, the caller, or a leader that is 0, 1, not an integer, or the caller's own pid, group or session; no session matching when the caller's session is unknown"
+
+case_js parse <<'JS'
+import { LIB, report } from "./h.mjs";
+const { parseTable } = await import(`${LIB}/process-sweep.mjs`);
+const T1 = "Mon Dec  8 01:21:33 2026";
+const partial = parseTable([`10 1 10 10 S ${T1}`, "garbage", `11 1 11 -1 S ${T1}`, "12 1 12 12 S yesterday", ""].join("\n"));
+const clean = parseTable([`10 1 10 10 Ss ${T1}`, `11 10 11 10 S ${T1}`].join("\n"));
+const shape = (t) => JSON.stringify(t?.rows.map((r) => [r.pid, r.sid, r.started]));
+report([
+  partial?.degraded === true ? "" : "a listing with a malformed line, an unknown session and a bad start time is not marked partial",
+  shape(partial) === JSON.stringify([[10, 10, T1], [11, -1, T1], [12, 12, ""]]) ? "" : `rows: ${shape(partial)}`,
+  clean?.degraded === false ? "" : "a clean listing is marked partial",
+]);
+JS
+expect parse "a listing with a malformed line, a failed session lookup or a start time that cannot be read is marked partial, and those fields are unknown"
+
+cat >"$TMP/fake.mjs" <<'JS'
+import cp from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const real = cp.spawnSync;
+export const T1 = "Mon Dec  8 01:21:33 2026";
+export const line = (pid, ppid, pgid, sid, started = T1) => `${pid} ${ppid} ${pgid} ${sid} S ${started}`;
+export const sent = [];
+export const errors = [];
+export function fake(listings) {
+  let calls = 0;
+  cp.spawnSync = function (file, args, ...rest) {
+    const listing = (file === "perl" && args?.[0] === "-e") || (file === "ps" && args?.[0] === "-axo");
+    if (!listing) return real.call(this, file, args, ...rest);
+    const next = listings[Math.min(calls, listings.length - 1)];
+    calls += 1;
+    const limit = rest[0]?.timeout ?? Infinity;
+    if (next.wait) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(next.wait, limit));
+    if ((next.wait ?? 0) > limit) return { status: null, error: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }) };
+    return { status: 0, stdout: `${next.lines.join("\n")}\n` };
+  };
+  syncBuiltinESMExports();
+  process.kill = (pid, signal) => { sent.push(`${pid}:${signal}`); return true; };
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => { errors.push(String(chunk)); return write(chunk, ...rest); };
+}
+JS
+
+case_js slow <<'JS'
+import { LIB, report } from "./h.mjs";
+import { fake, line, sent } from "./fake.mjs";
+const me = process.pid;
+fake([{ wait: 2100, lines: [line(me, 1, 7, 7), line(4242, me, 4242, 4242), line(4243, 4242, 4243, 4242)] }, { lines: [line(me, 1, 7, 7)] }]);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+await sweep(4242, new Map(), false);
+report([sent.includes("4243:SIGKILL") ? "" : `no SIGKILL for the child after a first listing slower than the 2 s budget: ${sent.join(",") || "nothing sent"}`]);
+JS
+expect slow "a first listing slower than the 2 s budget still gets one kill pass over what it found (no real signal: recorded)"
+
+case_js budget <<'JS'
+import { LIB, report } from "./h.mjs";
+import { errors, fake, line } from "./fake.mjs";
+const me = process.pid;
+const found = [line(me, 1, 7, 7), line(4342, me, 4342, 4342), line(4343, 4342, 4343, 4342)];
+fake([{ lines: found }, { wait: 4000, lines: found }]);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+const t0 = performance.now();
+await sweep(4342, new Map(), false);
+const s = (performance.now() - t0) / 1000;
+report([s < 3 ? "" : `took ${s.toFixed(1)}s`, errors.some((text) => text.includes("could not confirm")) ? "" : "it did not say what it could not confirm"]);
+JS
+expect budget "a later listing is bounded by what is left of the 2 s budget, and what could not be confirmed stopped is named"
+
+case_js partial <<'JS'
+import { LIB, report } from "./h.mjs";
+import { errors, fake, line } from "./fake.mjs";
+const me = process.pid;
+fake([{ lines: [line(me, 1, 7, 7), "garbage", line(5001, 1, 5001, -1), line(5002, 1, 5002, 5002, "")] }]);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+await sweep(4242, new Map(), false);
+await sweep(4242, new Map(), false);
+const n = errors.filter((text) => text.includes("could not be identified")).length;
+report([n === 1 ? "" : `${n} warnings about processes that could not be identified, not 1`]);
+JS
+expect partial "a partial listing is said once, not taken silently as complete"
+
+case_js guard <<'JS'
+import { spawnSync } from "node:child_process";
+import { LIB, report } from "./h.mjs";
+const group = Number(spawnSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" }).stdout);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+await sweep(2147483, new Map(), false);
+const sent = [];
+process.kill = (pid, signal) => { sent.push(`${pid}:${signal}`); return true; };
+const path = process.env.PATH;
+process.env.PATH = "/nonexistent";
+for (const leader of [0, 1, -3, 2.5, process.pid, group]) await sweep(leader, new Map(), true);
+process.env.PATH = path;
+report([group > 1 ? "" : "the caller's group was not read", sent.length === 0 ? "" : `signals sent where processes cannot be listed: ${sent.join(",")}`]);
+JS
+expect guard "where processes cannot be listed, no signal goes to a leader of 0, 1, -3 or 2.5, to the caller, or to the caller's own group (recorded, not sent)"
 
 case_js natural <<'JS'
 import { gone, report, run } from "./h.mjs";
@@ -308,4 +412,20 @@ report([during === before ? "" : `the watchdog changed the signal listeners: ${b
   checking === before ? "" : `the agent check changed them: ${before} -> ${checking || "not measured"}`]);
 JS
 expect listeners "neither the watchdog nor the agent check adds or removes a signal listener: the caller owns them"
+
+case_js selfexit <<'JS'
+console.log("ok");
+process.exit(3);
+JS
+out="$(expect selfexit "self-test")"
+check "the harness fails a driver that prints ok but exits 3" grep -q '^FAIL' <<<"$out"
+case_js selflive <<'JS'
+import { writeFileSync } from "node:fs";
+import { T, gone, report } from "./h.mjs";
+writeFileSync(`${T}/pid.selflive`, String(process.pid));
+process.env.PATH = "/nonexistent";
+report([await gone("selflive")]);
+JS
+out="$(expect selflive "self-test")"
+check "the harness fails when it cannot read whether a process runs" grep -q '^FAIL' <<<"$out"
 finish
