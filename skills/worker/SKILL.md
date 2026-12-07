@@ -189,8 +189,8 @@ the full instruction. `--json` gives the session id and tokens.
 - 124 — a time limit ended it; the work is uncertain. Inspect `raw_log`, `stderr_log`,
   `changed_files` and the patch; never automatically re-run a writing task.
 - 130 — cancelled, also when the signal came during the agent check or the capture.
-  The user's folder is untouched; a run cancelled before it started leaves no run
-  folder. `session_stop` is always null: every run has its own private server.
+  The user's folder is untouched; a run cancelled before it started removes its run
+  folder (what it cannot remove is printed). `session_stop` is always null: every run has its own private server.
 - `Operation not permitted` in a sandboxed `--verify` log (macOS) — the command wrote
   outside the copy and the run's `tmp` (a cache in the home folder), or used a macOS
   service the sandbox refuses (the keychain, the clipboard; the sandbox allows only

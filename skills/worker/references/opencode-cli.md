@@ -95,28 +95,64 @@ the supervisor must discard such a run.
 
 ## Stopping a run ds-worker gave up on
 
-Cancelling `ds-worker`, or a time limit, stops `opencode run` and every process it
-started (`src/process-watchdog.mts`): its server and each shell run in process groups
-of their own, so killing one group is not enough. The agent check and `--verify` run
-through the same watchdog. What it stops depends on how the step ends:
-- Given up (a signal, or a time limit, such as the agent check's 30 seconds per
-  attempt): `SIGTERM`, up to 3 s, then `SIGKILL` for the step's process group and every
-  descendant `ps` listed. Where `ps` is refused, ds-worker says so and can reach only
-  the step and its process group.
-- Ended by itself, also when a signal comes in the same moment: `SIGKILL` for its
-  process group. A descendant that left the group and whose parent has ended cannot be
-  found then.
+Cancelling `ds-worker`, or a time limit, stops `opencode run` and what it started
+(`src/process-watchdog.mts`, `src/process-sweep.mts`). Its server and each shell run in
+process groups of their own, so killing one group is not enough. The agent check and
+`--verify` run through the same watchdog, and each step is spawned `detached`, so it
+leads a session of its own whose id is its pid.
 
-A signal during the agent check: the check owns `SIGINT`, `SIGTERM` and `SIGHUP` from
-its start to its end, so no further attempt starts after one. The running attempt is
-stopped as above, then ds-worker removes the run folder and exits 130, as for any
-signal before the run starts. That takes about 3 s plus the time to remove the run
-folder, which grows with the copy of the user's folder; `tests/test_check_stop.sh`
-holds it to 5 s with a small folder. For a `worker` the check's answer goes to a
-folder in the run folder, which the sandboxed check cannot write (only `work/`,
-`tmp/` and `opencode/` are writable); for the reader roles and `ds-doctor` it goes to
-the system temporary folder. ds-worker reads it only from regular files, up to 16 MiB,
-and not at all after a signal or a time limit.
+However a step ends (by itself, a time limit, a signal, or an error in ds-worker after
+the start), ds-worker lists the processes and kills, with `SIGKILL`:
+- the processes in the step's session or process group, and their descendants;
+- the pids it listed before `SIGTERM`, but only while each one's start time is
+  unchanged, so a pid the system gave to another program meanwhile is left alone.
+
+It lists again until none is left, for at most 2 s, and names any that are. A step
+that is given up first gets `SIGTERM` and up to 3 s to close down. ds-worker then
+waits at most 2 s for the step's end and says so if the system never reports it. Time
+limits use a monotonic clock.
+
+How the session id is read differs by system:
+- macOS: `ps` prints 0 for every session, so ds-worker asks `getsid` through perl
+  (`syscall(310)`, `SYS_getsid` in the SDK's `sys/syscall.h`). `tests/test_session_id.sh`
+  pins that it is the real session.
+- Linux: from `ps -o sid=`.
+
+Where processes cannot be listed (no `ps` or perl, or inside another sandbox),
+ds-worker says so once and kills the step's process group only.
+
+What is not found: a process that starts a session of its own (`setsid`, a daemon)
+and whose parent has ended by the time ds-worker lists. A process that keeps its
+session, or whose parent is still listed, is found.
+
+A signal during the agent check: ds-worker and `ds-doctor` each own `SIGINT`, `SIGTERM`
+and `SIGHUP` for their whole life; the check and the watchdog only read that a signal
+came. No further attempt starts after one. The running attempt is stopped as above.
+
+Then the two programs differ:
+- **ds-worker** removes the run folder, prints "cancelled before the run started" and
+  exits 130 through its exit code, so the line still reaches a stderr pipe that was
+  full. If nobody reads that pipe, it exits after 2 s anyway and the line can be lost.
+  The removal is best effort; what it could not remove is printed.
+- **ds-doctor** exits 130, also for a signal while it judges an agent or between two
+  checks.
+
+The time ds-worker takes is about 3 s plus the time to remove the run folder, which
+grows with the copy of the user's folder; `tests/test_check_stop.sh` holds it to 5 s
+with a small folder. `ds-doctor`'s own `opencode models`, provider lookup, curl and
+sandbox probe stay synchronous. A signal during one of them takes effect when it ends:
+at most 30 s, or at once for Ctrl-C in a terminal, which reaches the child too.
+
+Where the check's answer goes:
+- for a `worker`, to a folder in the run folder, which the sandboxed check cannot
+  write (only `work/`, `tmp/` and `opencode/` are writable);
+- for the reader roles and `ds-doctor`, to the system temporary folder.
+
+ds-worker reads the answer only from regular files. An answer over 16 MiB is refused
+("answered with more than 16 MiB"), not read in part. For stderr it reads the first
+64 KiB, enough for a launcher refusal, which is stderr's first line. It reads neither
+when the watchdog has already marked the attempt interrupted or timed out. A signal
+that comes during the read is acted on when the read ends.
 
 ds-worker no longer asks OpenCode's shared background service to interrupt the
 session, and `session_stop` is always null. Every run uses `--standalone`, so its
@@ -125,10 +161,10 @@ from the event stream, which the model and the worker control, and sending it to
 shared service, outside any sandbox, could interrupt someone else's session (found in
 review; Ruling 28).
 
-Known limit: a process that double-forks into a new session (`setsid`) can escape the
-process-tree stop and keep running after the run. For a `worker` it can keep writing
-`work/` after capture; what is applied still equals the patch, because `apply` reads
-its bytes from `private.git`.
+Known limit: a process that starts a session of its own (`setsid`) after its parent
+has ended is not found (above) and can keep running after the run. For a `worker` it
+can keep writing `work/` after capture; what is applied still equals the patch, because
+`apply` reads its bytes from `private.git`.
 
 ## Model names
 
@@ -280,10 +316,18 @@ Known limits of the sandbox:
   computer; not tried from another one), unless the firewall stops it.
 - Pressing Ctrl-C in the terminal reaches ds-worker, not the agent check, which runs
   in its own session. ds-worker then stops the check and what it started, as
-  "Stopping a run ds-worker gave up on" describes. Before 2026-12-07 the check ran
-  synchronously: a signal waited for up to four 30-second attempts, a program the check
-  started outlived its time limit, and a sandboxed check could replace the file
-  ds-worker read its answer from with a FIFO, which hung ds-worker for good.
+  "Stopping a run ds-worker gave up on" describes.
+- History:
+  - Before 2026-12-07 the check ran synchronously. A signal waited for up to four
+    30-second attempts, and a program the check started outlived its time limit. A
+    sandboxed check could also replace the file ds-worker read its answer from with a
+    FIFO, which hung ds-worker for good.
+  - Until 2026-12-08 more gaps remained:
+    - cleanup followed only the process group and a parentage snapshot, so a child in a
+      group of its own outlived a step that ended by itself;
+    - the check added and removed its own signal listeners, so `ds-doctor` could lose a
+      signal;
+    - an answer over 16 MiB was read in part, as if complete.
 - What the denial costs (measured; run such a check after `apply`): certificate errors
   from macOS's own TLS (above). `ps`, `top` and `sudo` are set-user-ID, which macOS
   refuses in any sandbox; `pgrep` and `pkill` cannot list processes. No

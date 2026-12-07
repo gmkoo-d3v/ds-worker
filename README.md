@@ -223,7 +223,7 @@ Keep the sandbox on. With it, the worker cannot write your folder or the run's r
 
 **Linux.** ds-worker has no sandbox of its own on Linux. The worker and the `--verify` test run as the account that runs ds-worker. They can write anywhere that account can, use the network and change the run's record. So `apply`'s checks hold only as far as that account is isolated. Run ds-worker in a container or under a separate account, with a copy of the project and its own `DS_STATE_DIR`. Give that environment no write access to your real folder, and only the network and the credentials the task needs. Read the patch it produces, then bring it to your real folder yourself, for example with `git apply`.
 
-**Cancel and time limits.** When you cancel a run or it reaches a time limit, ds-worker tries to stop the processes it started and their children. A process that detached itself, or that ds-worker could not list, can survive.
+**Cancel and time limits.** When you cancel a run or it reaches a time limit, ds-worker tries to stop the processes it started and their children. A process that started a session of its own after its parent ended, or any process where ds-worker cannot list processes, can survive.
 
 **Logs.** The logs of each run are in `~/.local/state/ds-worker/runs`. They hold what the model and OpenCode reported. Only your account can read them. Treat a whole run folder as sensitive. It can hold copies of your files, such as `.env`, until you delete it. To drop one run, delete its folder. Replace the run name in this example with yours, and check it before you run the command:
 

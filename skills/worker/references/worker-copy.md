@@ -88,19 +88,26 @@ worker's and `--verify`'s git see none of them. Otherwise a caller's `GIT_DIR` o
 `--verify` that fetches private git dependencies may fail.
 
 `SIGINT`, `SIGTERM` or `SIGHUP` before the run starts removes the run folder and exits
-130. A sandbox that cannot be applied, or a failed agent check, also removes it. A
-signal sets a cancel flag whenever it comes. During the agent check the watchdog that
-runs it stops it first (`opencode-cli.md`, "Stopping a run ds-worker gave up on" says
-what that reaches); then the run folder goes and ds-worker exits 130. Node runs the
-handler only when the event loop turns, so ds-worker lets it turn after the capture: a
-signal during the capture ends the run `INTERRUPTED`, exit 130, and `result.json` is
-kept. Before, a signal during the capture gave `CLEAN_RESULT`, and one during a failing
-agent check gave exit 2.
+130; what cannot be removed is printed. A sandbox that cannot be applied, or a failed
+agent check, also removes it.
+
+ds-worker owns the three signals for its whole life. A signal marks the run cancelled
+whenever it comes; the watchdog and the agent check only read that mark. During the
+agent check the watchdog stops the check first (`opencode-cli.md`, "Stopping a run
+ds-worker gave up on", says what that reaches). Then the run folder goes, and
+ds-worker exits 130 through its exit code, so the cancellation line drains, with a
+2 s forced exit if nobody reads stderr.
+
+Node runs the handler only when the event loop turns, so ds-worker lets it turn after
+the capture: a signal during the capture ends the run `INTERRUPTED`, exit 130, and
+`result.json` is kept. Before, a signal during the capture gave `CLEAN_RESULT`, and one
+during a failing agent check gave exit 2.
 
 ## Capture
 
-Capture runs after the run and `--verify` have ended and their process groups were
-stopped, so nothing changes `work/` while it reads.
+Capture runs after the run and `--verify` have ended and what they started was
+stopped (their sessions, groups and descendants), so nothing changes `work/` while it
+reads, except a daemon (below).
 
 1. Candidates: `work/` is scanned again and compared with the scan taken right after
    the copy (type, inode, ctime, size, mode of every entry). This does not ask git, so
@@ -357,9 +364,9 @@ take `SSL_CERT_FILE`. Otherwise run that check after `apply`.
   hand"). The fold check is broader than APFS and also refuses two distinct files on
   Linux.
 - A deletion of a path that is already gone is listed as written.
-- **A daemon that outlives the run.** A process the worker double-forks into a new
-  session (`setsid`) can escape the process-tree stop and keep writing `work/` after
-  capture. What it writes later is not applied: apply takes its bytes from the trees in
+- **A daemon that outlives the run.** A process the worker starts in a session of its
+  own (`setsid`), and whose parent has ended by the time ds-worker lists, is not found
+  and can keep writing `work/` after capture. What it writes later is not applied: apply takes its bytes from the trees in
   `private.git`, so what is applied equals the reviewed patch. With the sandbox off it
   can also write elsewhere (see above).
 - **Ignore rules match without the index.** `check-ignore --no-index` ignores whether a
