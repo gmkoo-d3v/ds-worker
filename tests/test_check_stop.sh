@@ -259,6 +259,15 @@ check "a check that puts a folder it locked in place of its answer is refused as
   eval '[ "$RC" -eq 2 ] && grep -q "is not listed" "$TMP/stderr" && no_temp "$TMP/ztmp"'
 chmod -R u+rwx "$TMP/ztmp" 2>/dev/null
 
+export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-stdin"; rm -f "$TMP/prompt"; mkfifo "$TMP/prompt"
+( exec 3>"$TMP/prompt"; printf 'a partial prompt' >&3; perl -e 'sleep 30' "$TOKEN" ) & feeder=$!; DRIVERS="$DRIVERS $feeder"
+"$SKILL/bin/ds-worker" worker - <"$TMP/prompt" 2>"$TMP/stderr" & pid=$!; DRIVERS="$DRIVERS $pid"
+sleep 2
+stop TERM "$pid"
+check "SIGTERM while ds-worker waits for the rest of its prompt on stdin: exit 130 within 2 s (took ${ELAPSED}s), cancelled before the run started, nothing copied" \
+  eval '[ "$RC" -eq 130 ] && under "$ELAPSED" 2 && grep -qx "ds-worker: cancelled before the run started" "$TMP/stderr" && ! grep -q "copied" "$TMP/stderr"'
+kill "$feeder" 2>/dev/null; wait "$feeder" 2>/dev/null
+
 piped() {
   local late="$1" reader filler guard t0
   export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-pipe-$late"

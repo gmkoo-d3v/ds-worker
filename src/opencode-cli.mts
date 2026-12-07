@@ -119,10 +119,7 @@ export async function checkAgent(agent: string, dir: string, access: "read-only"
     found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
     if (found.length > 0) break;
   }
-  const answer = oversized ? OVERSIZED : verdict(found, access);
-  await settle();
-  if (cancel.aborted) throw new Interrupted("the agent check was interrupted");
-  return answer;
+  return oversized ? OVERSIZED : verdict(found, access);
 }
 
 function verdict(found: Agent[], access: "read-only" | "write"): string {

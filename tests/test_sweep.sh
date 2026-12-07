@@ -112,7 +112,7 @@ const L = 100, own = 7;
 const rows = [
   row(1, 0, 1, 1, "boot"), row(101, 1, 101, L, "t1"), row(102, 101, 102, 102, "t2"), row(103, 1, 103, 103, "t3"),
   row(104, 1, 104, 104, "reused"), row(105, 104, 105, 104, "t5"), row(106, 1, 106, L, "t6", "Z"), row(107, 1, L, 107, "t7"),
-  row(108, 1, 108, own, "t8"), row(process.pid, 1, own, L, "me"),
+  row(108, 1, 108, own, "t8"), row(process.pid, 1, own, L, "me"), row(110, 1, 110, 1, "t10"), row(111, 1, 111, 0, "t11"),
 ];
 const snapshot = new Map([[103, "t3"], [104, "first"]]);
 const got = (r, leader, session, snap) => JSON.stringify(targets(r, leader, session, snap).sort((a, b) => a - b));
@@ -208,6 +208,37 @@ report([error === "fixture fstat error" ? "" : `rejection: ${error || "none"}`,
   leader > 0 && !exists(leader) ? "" : `the leader ${leader} was not reaped when the call ended`, await gone("throw-own")]);
 JS
 expect throw "an error after the start: the leader, which ignores TERM, is stopped and reaped before the error is passed on, and its child is gone"
+
+case_js throwlist <<'JS'
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { exists, has, recorded, report, run } from "./h.mjs";
+process.env.NAME = "tfall";
+const fstat = fs.fstatSync;
+let thrown = false;
+fs.fstatSync = function (...args) {
+  if (!thrown && has("tfall-own") && has("tfall-leader")) { thrown = true; process.env.PATH = "/nonexistent"; throw new Error("fixture fstat error"); }
+  return fstat.apply(this, args);
+};
+syncBuiltinESMExports();
+const path = process.env.PATH;
+let error = "";
+try { await run("ignore"); } catch (e) { error = e.message; }
+process.env.PATH = path;
+const leader = recorded("tfall-leader");
+report([error === "fixture fstat error" ? "" : `rejection: ${error || "none"}`, leader > 0 && !exists(leader) ? "" : `the leader ${leader} was not reaped when the call ended`]);
+JS
+expect throwlist "an error after the start where processes cannot be listed: the leader is still reaped before the error is passed on"
+
+case_js late <<'JS'
+import { gone, report, run } from "./h.mjs";
+process.env.NAME = "late";
+const cancel = new AbortController();
+setTimeout(() => cancel.abort(), 1800);
+const r = await run("ignore", { max: 1 }, cancel.signal);
+report([r.code === 130 && r.givenUp === "interrupted" ? "" : JSON.stringify(r), await gone("late-own")]);
+JS
+expect late "a signal during a timeout's grace: the end is reported as interrupted (130), not as the timeout"
 
 case_js lost <<'JS'
 import { ChildProcess } from "node:child_process";

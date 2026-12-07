@@ -30,10 +30,6 @@ export async function runWithWatchdog(command: string[], at: At, limits: Limits,
   const outFd = openSync(at.stdout, "wx", 0o600);
   try {
     const errFd = openSync(at.stderr, "wx", 0o600);
-    if (cancel.aborted) {
-      close(errFd);
-      return { code: 130, givenUp: "interrupted" };
-    }
     let child: ChildProcess;
     try {
       child = spawn(command[0] ?? "", command.slice(1), {

@@ -211,9 +211,12 @@ async function parseArgs(argv) {
                 stdinUsed = true;
                 prompt = await new Promise((resolveStdin) => {
                     const chunks = [];
+                    const done = () => resolveStdin(Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").replace(/\n+$/, ""));
+                    cancel.signal.addEventListener("abort", () => { process.stdin.destroy(); done(); }, { once: true });
                     process.stdin.on("data", (chunk) => { chunks.push(chunk); });
-                    process.stdin.on("end", () => resolveStdin(Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").replace(/\n+$/, "")));
+                    process.stdin.on("end", done);
                 });
+                stopIfCancelled();
                 break;
             default:
                 if (arg.startsWith("-"))
@@ -306,12 +309,9 @@ function sandboxRefusal(problem) {
 }
 async function checkBeforeRun(options, cwd, sandbox) {
     try {
-        const answer = await checkAgent(options.agent, cwd, options.access, cancel.signal, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
-        stopIfCancelled();
-        return answer;
+        return await checkAgent(options.agent, cwd, options.access, cancel.signal, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
     }
     catch (error) {
-        stopIfCancelled();
         if (error instanceof LaunchRefused)
             throw sandboxRefusal(error.message);
         throw error;
@@ -539,7 +539,6 @@ async function main() {
     delete process.env.CDPATH;
     delete process.env.OPENCODE_CONFIG_CONTENT;
     const options = await parseArgs(process.argv.slice(2));
-    stopIfCancelled();
     const profile = options.role === "worker" ? loadProfile() : "";
     const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -588,8 +587,9 @@ const ignoreEpipe = (error) => {
 };
 process.stdout.on("error", ignoreEpipe);
 process.stderr.on("error", ignoreEpipe);
-main().catch(async (error) => {
+main().catch(async (thrown) => {
     await settle();
+    const error = cancel.signal.aborted && !lifecycle.started ? new Refusal("cancelled before the run started", 130) : thrown;
     if (error instanceof Refusal) {
         if (error.message !== "")
             process.stderr.write(`ds-worker: ${error.message}\n`);

@@ -114,11 +114,7 @@ export async function checkAgent(agent, dir, access, cancel, wrap, env, scratch)
         if (found.length > 0)
             break;
     }
-    const answer = oversized ? OVERSIZED : verdict(found, access);
-    await settle();
-    if (cancel.aborted)
-        throw new Interrupted("the agent check was interrupted");
-    return answer;
+    return oversized ? OVERSIZED : verdict(found, access);
 }
 function verdict(found, access) {
     const tools = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
