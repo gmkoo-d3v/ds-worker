@@ -62,8 +62,6 @@ async function doctor(args) {
                 report(`opencode models lists ${model}`, models.split("\n").includes(model));
         }
     }
-    if (await stopped())
-        return 130;
     const configHome = process.env.XDG_CONFIG_HOME || `${process.env.HOME ?? ""}/.config`;
     for (const agent of ["ds-explorer", "ds-reviewer", "doc-critic", "ds-worker"]) {
         const access = agent === "ds-worker" ? "write" : "read-only";
@@ -86,8 +84,6 @@ async function doctor(args) {
         const current = readIfFile(copy);
         const same = installed !== null && current !== null && installed.equals(current);
         report(`agent ${agent} is the current version, not a link (install.sh updates it)`, notLink && same);
-        if (await stopped())
-            return 130;
     }
     const skillCopy = join(configHome, "opencode", "skills", "worker", "SKILL.md");
     const skillInstalled = readIfFile(skillCopy);

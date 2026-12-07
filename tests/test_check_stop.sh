@@ -206,7 +206,7 @@ cat >"$TMP/between.cjs" <<'JS'
 const fs = require("node:fs"), lstat = fs.lstatSync;
 let sent = false;
 fs.lstatSync = function (p, ...rest) {
-  if (!sent && typeof p === "string" && p.endsWith("/opencode/agent/ds-explorer.md")) {
+  if (!sent && typeof p === "string" && p.endsWith(`/opencode/agent/${process.env.HOOK_AT || "ds-explorer"}.md`)) {
     sent = true;
     process.kill(process.pid, process.env.HOOK_SIGNAL);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
@@ -225,6 +225,20 @@ for hook in verdict between; do
       eval '[ "$RC" -eq 130 ] && [ "$(grep -c "^debug agents" "$TMP/opencode.calls")" -eq 1 ]'
   done
 done
+rm -f "$TMP/opencode.calls"
+RC=0; HOOK_AT=ds-worker HOOK_SIGNAL=SIGTERM NODE_OPTIONS="--require=$TMP/between.cjs" "$SKILL/bin/ds-doctor" >/dev/null 2>&1 || RC=$?
+check "ds-doctor, SIGTERM after its last agent check, during its last synchronous steps: exit 130 (got $RC)" \
+  eval '[ "$RC" -eq 130 ] && [ "$(grep -c "^debug agents" "$TMP/opencode.calls")" -eq 4 ]'
+if [ "$(uname)" = Darwin ]; then
+  export DS_STATE_DIR="$TMP/state-stuck"
+  STUB_CHECK=': >"$TMPDIR/stuck"; chflags uchg "$TMPDIR/stuck"; '"$HANG" "$SKILL/bin/ds-worker" worker --quiet x 2>"$TMP/stderr" & pid=$!; DRIVERS="$DRIVERS $pid"
+  if f="$(first 150 "$DS_STATE_DIR/runs/*/tmp/check.1")" && ready "$f"; then
+    stop TERM "$pid"
+    check "a run folder that cannot be removed is named: exit 130, and the file left is printed" \
+      eval '[ "$RC" -eq 130 ] && grep -q "ds-worker: could not remove .*/tmp/stuck" "$TMP/stderr" && grep -qx "ds-worker: cancelled before the run started" "$TMP/stderr"'
+  else kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; check "the check with a file it cannot remove started" false; fi
+  chflags -R nouchg "$DS_STATE_DIR" 2>/dev/null
+fi
 for sig in TERM HUP; do
   export DS_STATE_DIR="$TMP/state-wverdict-$sig"; rm -f "$TMP/opencode.calls"
   HOOK_SIGNAL="SIG$sig" NODE_OPTIONS="--require=$TMP/verdict.cjs" ds worker --quiet x

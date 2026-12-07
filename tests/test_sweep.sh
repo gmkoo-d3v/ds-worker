@@ -4,7 +4,7 @@ ps -axo pid= >/dev/null 2>&1 || { echo "SKIP ps cannot run here (inside another 
 TOKEN="dsfix$$r$RANDOM$RANDOM"
 export TMP TOKEN LIB="$SKILL/lib"
 mine() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *"$TOKEN"*) return 0 ;; esac; return 1; }
-reap() { local f p; for f in "$TMP"/pid.*; do [ -f "$f" ] || continue; p="$(cat "$f")"; mine "$p" && kill -9 "$p" 2>/dev/null; done; }
+reap() { local f p; for f in "$TMP"/pid.* "$TMP"/churn.pids; do [ -f "$f" ] || continue; for p in $(cat "$f"); do mine "$p" && kill -9 "$p" 2>/dev/null; done; done; }
 trap 'reap; chmod -R u+w "$TMP"; rm -rf "$TMP"' EXIT
 
 cat >"$TMP/common.pl" <<'PL'
@@ -47,6 +47,14 @@ pause($ENV{PAUSE} || 1);
 PL
 fixture lost <<'PL'
 sleep 60 while 1;
+PL
+fixture churn <<'PL'
+if (fork == 0) {
+  setpgrp(0, 0);
+  for my $i (1 .. 300) { my $p = fork; if ($p == 0) { hold(); } open my $f, ">>", "$ENV{TMP}/churn.pids"; print $f "$p\n"; close $f; pause(0.01); }
+  exit 0;
+}
+pause(0.5);
 PL
 fixture fallback <<'PL'
 if (fork == 0) { rec("fallback"); hold(); }
@@ -132,6 +140,17 @@ await run("member");
 report([await gone("member"), await gone("apart")]);
 JS
 expect member "an attempt that ends by itself: a child in a group of its own and that child's child in a session of its own are gone"
+
+case_js churn <<'JS'
+import { readFileSync } from "node:fs";
+import { T, live, report, run, sleep } from "./h.mjs";
+await run("churn");
+await sleep(300);
+const pids = readFileSync(`${T}/churn.pids`, "utf8").split("\n").filter(Boolean).map(Number);
+const left = pids.filter(live);
+report([pids.length > 0 ? "" : "no child started", left.length === 0 ? "" : `${left.length} of ${pids.length} still running`]);
+JS
+expect churn "a child that keeps starting children after the step ended: the sweep lists again until none is left"
 
 case_js timeout <<'JS'
 import { gone, report, run } from "./h.mjs";
