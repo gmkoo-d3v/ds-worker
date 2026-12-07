@@ -14,6 +14,7 @@ trap 'reap; chmod -R u+w "$TMP"; rm -rf "$TMP"' EXIT
 
 HANG='n=$(($(ls "$TMPDIR" | grep -c "^check\.") + 1)); perl -e "setpgrp(0,0); sleep 308" & own=$!; sleep 308 & echo "$$ $! $own" >"$TMPDIR/.check" && mv "$TMPDIR/.check" "$TMPDIR/check.$n"; trap "" TERM; wait'
 now() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.2f\n", clock_gettime(CLOCK_MONOTONIC)'; }
+since() { awk -v a="$(now)" -v b="$1" 'BEGIN { printf "%.2f\n", a - b }'; }
 alive() { local p; for p in "$@"; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
 all_alive() { local p; [ "$#" -gt 0 ] || return 1; for p in "$@"; do kill -0 "$p" 2>/dev/null || return 1; done; }
 gone() { [ "$#" -gt 0 ] || return 1; for _ in $(seq 1 10); do alive "$@" || return 0; sleep 0.1; done; return 1; }
@@ -42,7 +43,7 @@ fi
 first_pids=("${PIDS[@]}")
 t0="$(now)"
 two="$(first 450 "${one%.1}.2")"
-interval="$(echo "$(now) - $t0" | bc)"
+interval="$(since "$t0")"
 check "sandbox $mode: an attempt that hangs is given up after its 30 s and 3 s of grace, then the check tries again (after ${interval}s)" \
   eval '[ -n "$two" ] && within "$interval" 29.5 35'
 check "sandbox $mode: nothing the timed-out attempt started is left: the check, its child, its child in a group of its own" gone "${first_pids[@]}"
@@ -50,7 +51,7 @@ if [ -n "$two" ] && ready "$two"; then
   second_pids=("${PIDS[@]}")
   t0="$(now)"; kill -TERM "$pid"
   perl -e 'sleep 15; kill 9, $ARGV[0]' "$pid" & guard=$!
-  wait "$pid"; rc=$?; elapsed="$(echo "$(now) - $t0" | bc)"
+  wait "$pid"; rc=$?; elapsed="$(since "$t0")"
   kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
   check "sandbox $mode: SIGTERM in the second attempt: exit 130 within 5 s (took ${elapsed}s)" eval '[ "$rc" -eq 130 ] && within "$elapsed" 0 5'
   check "sandbox $mode: and nothing of the second attempt is left" gone "${second_pids[@]}"

@@ -14,6 +14,7 @@ trap 'reap; chmod -R u+w "$TMP"; rm -rf "$TMP"' EXIT
 
 HANG='n=$(($(ls "$TMPDIR" | grep -c "^check\.") + 1)); perl -e "setpgrp(0,0); sleep 307" & own=$!; sleep 307 & echo "$$ $! $own" >"$TMPDIR/.check" && mv "$TMPDIR/.check" "$TMPDIR/check.$n"; trap "" TERM; wait'
 now() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.2f\n", clock_gettime(CLOCK_MONOTONIC)'; }
+since() { awk -v a="$(now)" -v b="$1" 'BEGIN { printf "%.2f\n", a - b }'; }
 alive() { local p; for p in "$@"; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
 all_alive() { local p; [ "$#" -gt 0 ] || return 1; for p in "$@"; do kill -0 "$p" 2>/dev/null || return 1; done; }
 gone() { [ "$#" -gt 0 ] || return 1; for _ in $(seq 1 10); do alive "$@" || return 0; sleep 0.1; done; return 1; }
@@ -34,7 +35,7 @@ stop() {
   t0="$(now)"; kill -"$sig" "$pid"; [ -z "${3:-}" ] || : >"$3"
   perl -e 'sleep 15; kill 9, $ARGV[0]' "$pid" & guard=$!
   wait "$pid"; RC=$?
-  ELAPSED="$(echo "$(now) - $t0" | bc)"
+  ELAPSED="$(since "$t0")"
   kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
 }
 
@@ -81,7 +82,7 @@ for mode in "${modes[@]}"; do
   SWAP='for d in "${TMPDIR%/tmp}"/oc-* "$TMPDIR"/oc-*; do [ -d "$d" ] || continue; if rm -f "$d/stdout" 2>/dev/null && mkfifo "$d/stdout" 2>/dev/null; then : >"$TMP/swapped" 2>/dev/null || : >"$TMPDIR/swapped"; else : >"$TMPDIR/refused"; fi; done'
   STUB_TEXT="$WORKER_REPORT" STUB_CHECK="$SWAP" "$SKILL/bin/ds-worker" worker --quiet x 2>"$TMP/stderr" & pid=$!
   t0="$(now)"; perl -e 'sleep 15; kill 9, $ARGV[0]' "$pid" & guard=$!
-  wait "$pid"; RC=$?; ELAPSED="$(echo "$(now) - $t0" | bc)"; kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
+  wait "$pid"; RC=$?; ELAPSED="$(since "$t0")"; kill "$guard" 2>/dev/null; wait "$guard" 2>/dev/null
   if [ "$mode" = on ]; then
     check "sandbox on: the check cannot replace the files ds-worker reads its answer from, and the run goes on (${ELAPSED}s)" \
       eval '[ "$RC" -eq 0 ] && under "$ELAPSED" 10 && [ -n "$(ls "$DS_STATE_DIR"/runs/*/tmp/refused 2>/dev/null)" ] && [ -z "$(ls "$DS_STATE_DIR"/runs/*/tmp/swapped 2>/dev/null)" ]'
