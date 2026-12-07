@@ -126,6 +126,7 @@ report([
   expect("session, group, descendants, a snapshot pid that is the same process", got(rows, L, snapshot), "[101,102,103,107]"),
   expect("the leader's pid in use by a later process", got([...rows, row(L, 1, L, L, "later")], L, new Map([...snapshot, [L, "early"]])), "[103]"),
   expect("the leader's pid with an unknown start time", got([...rows, row(L, 1, L, L, "")], L, new Map([...snapshot, [L, "early"]])), "[103]"),
+  expect("the leader's start time unknown both before and now", got([...rows, row(L, 1, L, L, "")], L, new Map([...snapshot, [L, ""]])), "[103]"),
   expect("a leader equal to the caller's session", got([me(1, 7, L), ...others], L, snapshot), "[]"),
   expect("a leader equal to the caller's group", got([me(1, L, 7), ...others], L, snapshot), "[]"),
   expect("no row for the caller: no matching by session", got(others, L, snapshot), "[103,107]"),
