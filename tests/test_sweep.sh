@@ -3,7 +3,7 @@
 ps -axo pid= >/dev/null 2>&1 || { echo "SKIP ps cannot run here (inside another sandbox?): what the watchdog finds is not tested"; exit 0; }
 TOKEN="dsfix$$r$RANDOM$RANDOM"
 export TMP TOKEN LIB="$SKILL/lib"
-mine() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *"$TOKEN"*) return 0 ;; esac; return 1; }
+mine() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *"$TOKEN"*|*"$TMP/"*) return 0 ;; esac; return 1; }
 reap() { local f p; for f in "$TMP"/pid.* "$TMP"/churn.pids; do [ -f "$f" ] || continue; for p in $(cat "$f"); do mine "$p" && kill -9 "$p" 2>/dev/null; done; done; }
 trap 'reap; chmod -R u+w "$TMP"; rm -rf "$TMP"' EXIT
 
@@ -29,24 +29,24 @@ PL
 fixture grace <<'PL'
 $SIG{TERM} = sub { if (fork == 0) { setpgrp(0, 0); rec($ENV{NAME}); hold(); } pause(0.3); exit 0; };
 rec("$ENV{NAME}-leader");
-sleep 60 while 1;
+sleep 60;
 PL
 fixture snapshot <<'PL'
 $SIG{TERM} = "IGNORE";
 if (fork == 0) { if (fork == 0) { require POSIX; POSIX::setsid(); rec("snap"); hold(); } pause(2); exit 0; }
-sleep 60 while 1;
+sleep 60;
 PL
 fixture ignore <<'PL'
 $SIG{TERM} = "IGNORE";
 if (fork == 0) { setpgrp(0, 0); $SIG{TERM} = "DEFAULT"; rec("$ENV{NAME}-own"); hold(); }
 rec("$ENV{NAME}-leader");
-sleep 60 while 1;
+sleep 60;
 PL
 fixture plain <<'PL'
 pause($ENV{PAUSE} || 1);
 PL
 fixture lost <<'PL'
-sleep 60 while 1;
+sleep 60;
 PL
 fixture churn <<'PL'
 if (fork == 0) {
