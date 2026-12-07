@@ -90,8 +90,8 @@ worker's and `--verify`'s git see none of them. Otherwise a caller's `GIT_DIR` o
 `SIGINT`, `SIGTERM` or `SIGHUP` before the run starts removes the run folder and exits
 130. A sandbox that cannot be applied, or a failed agent check, also removes it. A
 signal sets a cancel flag whenever it comes. During the agent check the watchdog that
-runs it stops it and everything it started first (`opencode-cli.md`, "Stopping a run
-ds-worker gave up on"); then the run folder goes and ds-worker exits 130. Node runs the
+runs it stops it first (`opencode-cli.md`, "Stopping a run ds-worker gave up on" says
+what that reaches); then the run folder goes and ds-worker exits 130. Node runs the
 handler only when the event loop turns, so ds-worker lets it turn after the capture: a
 signal during the capture ends the run `INTERRUPTED`, exit 130, and `result.json` is
 kept. Before, a signal during the capture gave `CLEAN_RESULT`, and one during a failing

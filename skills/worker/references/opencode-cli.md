@@ -98,12 +98,25 @@ the supervisor must discard such a run.
 Cancelling `ds-worker`, or a time limit, stops `opencode run` and every process it
 started (`src/process-watchdog.mts`): its server and each shell run in process groups
 of their own, so killing one group is not enough. The agent check and `--verify` run
-through the same watchdog. A signal during the agent check stops it within about 3 s
-(`SIGTERM`, then `SIGKILL` for its process group and every process under it), then
-ds-worker removes the run folder and exits 130, as for any signal before the run
-starts; `tests/test_check_stop.sh` holds it to 5 s. An agent-check attempt that reaches
-its 30-second limit is stopped the same way before the next attempt, and after an
-attempt that ended by itself its process group is killed.
+through the same watchdog. What it stops depends on how the step ends:
+- Given up (a signal, or a time limit, such as the agent check's 30 seconds per
+  attempt): `SIGTERM`, up to 3 s, then `SIGKILL` for the step's process group and every
+  descendant `ps` listed. Where `ps` is refused, ds-worker says so and can reach only
+  the step and its process group.
+- Ended by itself, also when a signal comes in the same moment: `SIGKILL` for its
+  process group. A descendant that left the group and whose parent has ended cannot be
+  found then.
+
+A signal during the agent check: the check owns `SIGINT`, `SIGTERM` and `SIGHUP` from
+its start to its end, so no further attempt starts after one. The running attempt is
+stopped as above, then ds-worker removes the run folder and exits 130, as for any
+signal before the run starts. That takes about 3 s plus the time to remove the run
+folder, which grows with the copy of the user's folder; `tests/test_check_stop.sh`
+holds it to 5 s with a small folder. For a `worker` the check's answer goes to a
+folder in the run folder, which the sandboxed check cannot write (only `work/`,
+`tmp/` and `opencode/` are writable); for the reader roles and `ds-doctor` it goes to
+the system temporary folder. ds-worker reads it only from regular files, up to 16 MiB,
+and not at all after a signal or a time limit.
 
 ds-worker no longer asks OpenCode's shared background service to interrupt the
 session, and `session_stop` is always null. Every run uses `--standalone`, so its
@@ -266,9 +279,11 @@ Known limits of the sandbox:
   starts on the LAN address answers a connection to that address (measured from this
   computer; not tried from another one), unless the firewall stops it.
 - Pressing Ctrl-C in the terminal reaches ds-worker, not the agent check, which runs
-  in its own session. ds-worker then stops the check and everything it started
-  (above). Before 2026-12-07 the check ran synchronously: a signal waited for up to
-  four 30-second attempts, and a program the check started outlived its time limit.
+  in its own session. ds-worker then stops the check and what it started, as
+  "Stopping a run ds-worker gave up on" describes. Before 2026-12-07 the check ran
+  synchronously: a signal waited for up to four 30-second attempts, a program the check
+  started outlived its time limit, and a sandboxed check could replace the file
+  ds-worker read its answer from with a FIFO, which hung ds-worker for good.
 - What the denial costs (measured; run such a check after `apply`): certificate errors
   from macOS's own TLS (above). `ps`, `top` and `sudo` are set-user-ID, which macOS
   refuses in any sandbox; `pgrep` and `pkill` cannot list processes. No

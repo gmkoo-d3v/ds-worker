@@ -122,6 +122,39 @@ export function tailLines(file, count) {
         closeSync(fd);
     }
 }
+export function readRegular(path, max) {
+    let fd;
+    try {
+        fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    }
+    catch {
+        return null;
+    }
+    try {
+        if (!fstatSync(fd).isFile())
+            return null;
+        const parts = [];
+        const buffer = Buffer.alloc(CHUNK);
+        let total = 0;
+        while (total < max) {
+            const read = readSync(fd, buffer, 0, Math.min(CHUNK, max - total), null);
+            if (read === 0)
+                break;
+            parts.push(Buffer.from(buffer.subarray(0, read)));
+            total += read;
+        }
+        return Buffer.concat(parts).toString("utf8");
+    }
+    catch {
+        return null;
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+export async function settle() {
+    await new Promise((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });
+}
 export function readIfFile(path) {
     try {
         if (!statSync(path, { throwIfNoEntry: false })?.isFile())

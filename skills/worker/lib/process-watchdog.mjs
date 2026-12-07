@@ -148,7 +148,7 @@ export async function runWithWatchdog(command, at, limits) {
             }
             if (state.givenUp !== "")
                 await exitedPromise;
-            else if (child.pid !== undefined) {
+            if (child.pid !== undefined) {
                 try {
                     process.kill(-child.pid, "SIGKILL");
                 }

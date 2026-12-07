@@ -5,7 +5,7 @@ import { applyNamed } from "./apply.mjs";
 import { capture, fold } from "./capture.mjs";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mjs";
-import { callerDir, headLines, insideFolder, onPath, readIfFile, tailLines } from "./io.mjs";
+import { callerDir, headLines, insideFolder, onPath, readIfFile, settle, tailLines } from "./io.mjs";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mjs";
 import { heading, outcomeOf, reportComplete } from "./outcome.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
@@ -307,7 +307,7 @@ function sandboxRefusal(problem) {
 async function checkBeforeRun(options, cwd, sandbox) {
     lifecycle.checking = true;
     try {
-        return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env);
+        return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
     }
     catch (error) {
         if (error instanceof Interrupted)
@@ -425,9 +425,6 @@ function onSignal() {
     lifecycle.cancelled = true;
     if (!lifecycle.started && !lifecycle.checking)
         cancelBeforeStart();
-}
-async function settle() {
-    await new Promise((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });
 }
 async function start() {
     await settle();

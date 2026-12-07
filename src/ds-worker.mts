@@ -7,7 +7,7 @@ import type { Capture } from "./capture.mts";
 import { configPath, loadConfig } from "./config.mts";
 import type { Key } from "./config.mts";
 import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mts";
-import { callerDir, headLines, insideFolder, onPath, readIfFile, tailLines } from "./io.mts";
+import { callerDir, headLines, insideFolder, onPath, readIfFile, settle, tailLines } from "./io.mts";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mts";
 import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { heading, outcomeOf, reportComplete } from "./outcome.mts";
@@ -330,7 +330,7 @@ function sandboxRefusal(problem: string): Refusal {
 async function checkBeforeRun(options: Options, cwd: string, sandbox: Sandbox | null): Promise<string> {
   lifecycle.checking = true;
   try {
-    return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env);
+    return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
   } catch (error) {
     if (error instanceof Interrupted) lifecycle.cancelled = true;
     if (error instanceof LaunchRefused) throw sandboxRefusal(error.message);
@@ -446,10 +446,6 @@ function cancelBeforeStart(): never {
 function onSignal(): void {
   lifecycle.cancelled = true;
   if (!lifecycle.started && !lifecycle.checking) cancelBeforeStart();
-}
-
-async function settle(): Promise<void> {
-  await new Promise<void>((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });
 }
 
 async function start(): Promise<void> {

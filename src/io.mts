@@ -88,6 +88,32 @@ export function tailLines(file: string, count: number): string {
   }
 }
 
+export function readRegular(path: string, max: number): string | null {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); } catch { return null; }
+  try {
+    if (!fstatSync(fd).isFile()) return null;
+    const parts: Buffer[] = [];
+    const buffer = Buffer.alloc(CHUNK);
+    let total = 0;
+    while (total < max) {
+      const read = readSync(fd, buffer, 0, Math.min(CHUNK, max - total), null);
+      if (read === 0) break;
+      parts.push(Buffer.from(buffer.subarray(0, read)));
+      total += read;
+    }
+    return Buffer.concat(parts).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export async function settle(): Promise<void> {
+  await new Promise<void>((resolveTurn) => { setImmediate(() => { setImmediate(resolveTurn); }); });
+}
+
 export function readIfFile(path: string): Buffer | null {
   try {
     if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return null;

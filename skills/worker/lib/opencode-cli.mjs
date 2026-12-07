@@ -2,7 +2,7 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { asObject, at, headLines, jqString, parseJson } from "./io.mjs";
+import { asObject, at, headLines, jqString, parseJson, readRegular, settle } from "./io.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 export class LaunchRefused extends Error {
 }
@@ -50,11 +50,13 @@ export function opencode(args, cwd) {
         rmSync(dir, { recursive: true, force: true });
     }
 }
-async function listAgents(dir, wrap, env) {
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+const OUTPUT_MAX = 16 * 1024 * 1024;
+async function listAgents(dir, wrap, env, scratch) {
     const failed = { status: null, givenUp: "", stdout: "", stderr: "" };
     let tmp;
     try {
-        tmp = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
+        tmp = mkdtempSync(join(scratch ?? tmpdir(), "oc-"));
     }
     catch {
         return failed;
@@ -66,13 +68,21 @@ async function listAgents(dir, wrap, env) {
         const command = ["opencode", "debug", "agents", "--standalone"];
         const run = await runWithWatchdog(wrap === undefined ? command : wrap(command), { cwd: dir, stdout, stderr, ...(env === undefined ? {} : { env }) }, { idle: 0, max: 30, progress: 0 });
         givenUp = run.givenUp;
-        return { status: run.code, givenUp, stdout: readFileSync(stdout, "utf8"), stderr: headLines(stderr, 5) };
+        if (givenUp !== "")
+            return { ...failed, status: run.code, givenUp };
+        const head = (readRegular(stderr, 64 * 1024) ?? "").split("\n").slice(0, 5).join("\n");
+        return { status: run.code, givenUp, stdout: readRegular(stdout, OUTPUT_MAX) ?? "", stderr: head };
     }
     catch {
         return { ...failed, givenUp };
     }
     finally {
-        rmSync(tmp, { recursive: true, force: true });
+        try {
+            rmSync(tmp, { recursive: true, force: true });
+        }
+        catch {
+            process.stderr.write(`ds-worker: could not remove ${tmp}\n`);
+        }
     }
 }
 function agents(json) {
@@ -85,19 +95,38 @@ function agents(json) {
         return null;
     }
 }
-export async function checkAgent(agent, dir, access, wrap, env) {
-    let found = [];
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-        const run = await listAgents(dir, wrap, env);
-        if (run.givenUp === "interrupted")
+export async function checkAgent(agent, dir, access, wrap, env, scratch) {
+    let interrupted = false;
+    const interrupt = () => { interrupted = true; };
+    for (const signal of SIGNALS)
+        process.on(signal, interrupt);
+    try {
+        let found = [];
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            await settle();
+            if (interrupted)
+                throw new Interrupted("the agent check was interrupted");
+            const run = await listAgents(dir, wrap, env, scratch);
+            if (run.givenUp === "interrupted")
+                throw new Interrupted("the agent check was interrupted");
+            const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
+            if (refused !== null)
+                throw new LaunchRefused(refused);
+            found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
+            if (found.length > 0)
+                break;
+        }
+        await settle();
+        if (interrupted)
             throw new Interrupted("the agent check was interrupted");
-        const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
-        if (refused !== null)
-            throw new LaunchRefused(refused);
-        found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
-        if (found.length > 0)
-            break;
+        return verdict(found, access);
     }
+    finally {
+        for (const signal of SIGNALS)
+            process.off(signal, interrupt);
+    }
+}
+function verdict(found, access) {
     const tools = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
     const [current] = found;
     if (found.length > 1)

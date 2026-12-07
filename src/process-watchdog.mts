@@ -121,7 +121,7 @@ export async function runWithWatchdog(
         throw error;
       }
       if (state.givenUp !== "") await exitedPromise;
-      else if (child.pid !== undefined) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
+      if (child.pid !== undefined) { try { process.kill(-child.pid, "SIGKILL"); } catch {} }
       let code: number;
       if (spawnFailed) code = 127;
       else if (exitSignal !== null) code = 128 + (constants.signals[exitSignal] ?? 0);

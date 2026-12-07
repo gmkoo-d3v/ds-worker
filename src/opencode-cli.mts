@@ -2,7 +2,7 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { asObject, at, headLines, jqString, parseJson } from "./io.mts";
+import { asObject, at, headLines, jqString, parseJson, readRegular, settle } from "./io.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
 import type { GivenUp } from "./process-watchdog.mts";
 
@@ -55,11 +55,14 @@ export function opencode(args: string[], cwd?: string): { ok: boolean; status: n
 
 type Listing = { status: number | null; givenUp: GivenUp; stdout: string; stderr: string };
 
-async function listAgents(dir: string, wrap?: Wrap, env?: Record<string, string>): Promise<Listing> {
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const OUTPUT_MAX = 16 * 1024 * 1024;
+
+async function listAgents(dir: string, wrap?: Wrap, env?: Record<string, string>, scratch?: string): Promise<Listing> {
   const failed: Listing = { status: null, givenUp: "", stdout: "", stderr: "" };
   let tmp: string;
   try {
-    tmp = mkdtempSync(join(env?.TMPDIR ?? tmpdir(), "oc-"));
+    tmp = mkdtempSync(join(scratch ?? tmpdir(), "oc-"));
   } catch {
     return failed;
   }
@@ -74,11 +77,17 @@ async function listAgents(dir: string, wrap?: Wrap, env?: Record<string, string>
       { idle: 0, max: 30, progress: 0 },
     );
     givenUp = run.givenUp;
-    return { status: run.code, givenUp, stdout: readFileSync(stdout, "utf8"), stderr: headLines(stderr, 5) };
+    if (givenUp !== "") return { ...failed, status: run.code, givenUp };
+    const head = (readRegular(stderr, 64 * 1024) ?? "").split("\n").slice(0, 5).join("\n");
+    return { status: run.code, givenUp, stdout: readRegular(stdout, OUTPUT_MAX) ?? "", stderr: head };
   } catch {
     return { ...failed, givenUp };
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      process.stderr.write(`ds-worker: could not remove ${tmp}\n`);
+    }
   }
 }
 
@@ -95,16 +104,31 @@ function agents(json: string): Agent[] | null {
   }
 }
 
-export async function checkAgent(agent: string, dir: string, access: "read-only" | "write", wrap?: Wrap, env?: Record<string, string>): Promise<string> {
-  let found: Agent[] = [];
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const run = await listAgents(dir, wrap, env);
-    if (run.givenUp === "interrupted") throw new Interrupted("the agent check was interrupted");
-    const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
-    if (refused !== null) throw new LaunchRefused(refused);
-    found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
-    if (found.length > 0) break;
+export async function checkAgent(agent: string, dir: string, access: "read-only" | "write", wrap?: Wrap, env?: Record<string, string>, scratch?: string): Promise<string> {
+  let interrupted = false;
+  const interrupt = (): void => { interrupted = true; };
+  for (const signal of SIGNALS) process.on(signal, interrupt);
+  try {
+    let found: Agent[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await settle();
+      if (interrupted) throw new Interrupted("the agent check was interrupted");
+      const run = await listAgents(dir, wrap, env, scratch);
+      if (run.givenUp === "interrupted") throw new Interrupted("the agent check was interrupted");
+      const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
+      if (refused !== null) throw new LaunchRefused(refused);
+      found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
+      if (found.length > 0) break;
+    }
+    await settle();
+    if (interrupted) throw new Interrupted("the agent check was interrupted");
+    return verdict(found, access);
+  } finally {
+    for (const signal of SIGNALS) process.off(signal, interrupt);
   }
+}
+
+function verdict(found: Agent[], access: "read-only" | "write"): string {
   const tools: unknown[] = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
   const [current] = found;
   if (found.length > 1) return "is defined more than once";
