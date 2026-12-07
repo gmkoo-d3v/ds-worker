@@ -433,5 +433,5 @@ process.env.PATH = "/nonexistent";
 report([await gone("selflive")]);
 JS
 out="$(expect selflive "self-test")"
-check "the harness fails when it cannot read whether a process runs" grep -q '^FAIL' <<<"$out"
+check "the harness fails when it cannot read whether a process runs, and says so" eval 'grep -q "^FAIL" <<<"$out" && grep -q "cannot tell whether" <<<"$out"'
 finish
