@@ -19,9 +19,9 @@ out="$(node --input-type=module -e '
   const names = ["own", "orphan", "apart"];
   for (let i = 0; i < 100 && !names.every((n) => existsSync(`${dir}/${n}`)); i += 1) await new Promise((r) => setTimeout(r, 50));
   const pids = Object.fromEntries(names.map((n) => [n, Number(readFileSync(`${dir}/${n}`, "utf8"))]));
-  const rows = processTable() ?? [];
+  const rows = processTable()?.rows ?? [];
   const sid = (pid) => rows.find((row) => row.pid === pid)?.sid ?? "none";
-  console.log(JSON.stringify({ leader: child.pid, leaderSid: sid(child.pid), own: sid(pids.own), orphan: sid(pids.orphan), apart: pids.apart, apartSid: sid(pids.apart), self: sid(process.pid) }));
+  console.log(JSON.stringify({ leader: child.pid, leaderSid: sid(child.pid), own: sid(pids.own), orphan: sid(pids.orphan), apart: pids.apart, apartSid: sid(pids.apart), self: sid(process.pid), started: rows.find((row) => row.pid === child.pid)?.started ?? "" }));
 ' "$SKILL/lib/process-sweep.mjs" "$TMP" 2>&1)"
 echo "$out" | grep -q '^{' || echo "$out"
 v() { jq -r "$1" <<<"$out" 2>/dev/null; }
@@ -32,5 +32,6 @@ check "a child that made a process group of its own stays in that session ($(v .
 check "a grandchild whose parent has ended stays in that session ($(v .orphan))" same "$(v .orphan)" "$(v .leader)"
 check "a child that called setsid leaves it: its session is its own ($(v .apart) has $(v .apartSid))" \
   eval 'same "$(v .apartSid)" "$(v .apart)" && [ "$(v .apartSid)" != "$(v .leader)" ]'
+check "the leader's start time is read from this system's ps ($(v .started))" eval '[ -n "$(v .started)" ]'
 check "the caller's own session is another one ($(v .self))" eval '[[ "$(v .self)" =~ ^[0-9]+$ ]] && [ "$(v .self)" != "$(v .leader)" ]'
 finish
