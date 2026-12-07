@@ -22,10 +22,10 @@ check "a log that is moved during the run: the time limit still ends it" [ "$RC"
 export STUB_RUN=""
 echo kept >"$TMP/victim"; ln -s "$TMP/victim" "$TMP/planted.log"
 node --input-type=module -e "import { runWithWatchdog } from '$SKILL/lib/process-watchdog.mjs';
-  await runWithWatchdog(['true'], { cwd: '$TMP', stdout: '$TMP/planted.log', stderr: '$TMP/fresh.err' }, { idle: 0, max: 5, progress: 0 })" 2>/dev/null; rc=$?
+  await runWithWatchdog(['true'], { cwd: '$TMP', stdout: '$TMP/planted.log', stderr: '$TMP/fresh.err' }, { idle: 0, max: 5, progress: 0 }, new AbortController().signal)" 2>/dev/null; rc=$?
 check "a log name that exists already, a link too, is not opened" [ "$rc" -ne 0 -a "$(cat "$TMP/victim")" = kept ]
 node --input-type=module -e "import { runWithWatchdog } from '$SKILL/lib/process-watchdog.mjs';
-  await runWithWatchdog(['true'], { cwd: '$TMP', stdout: '$TMP/fresh.out', stderr: '$TMP/planted.log' }, { idle: 0, max: 5, progress: 0 })" 2>/dev/null; rc=$?
+  await runWithWatchdog(['true'], { cwd: '$TMP', stdout: '$TMP/fresh.out', stderr: '$TMP/planted.log' }, { idle: 0, max: 5, progress: 0 }, new AbortController().signal)" 2>/dev/null; rc=$?
 check "nor for stderr" [ "$rc" -ne 0 -a "$(cat "$TMP/victim")" = kept ]
 rm -f "$TMP/planted.log" "$TMP/fresh.out" "$TMP/fresh.err"
 

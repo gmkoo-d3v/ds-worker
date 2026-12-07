@@ -5,18 +5,26 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KEYS, configPath, loadConfig, setting } from "./config.mts";
 import { authConfig, providerBaseUrl } from "./direct-call.mts";
-import { callerDir, insideFolder, onPath, readIfFile } from "./io.mts";
+import { callerDir, insideFolder, onPath, readIfFile, settle } from "./io.mts";
 import { Interrupted, checkAgent, opencode } from "./opencode-cli.mts";
 import { loadProfile, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
 const SKILL = fileURLToPath(new URL("..", import.meta.url));
 const OFF = "DS_WORKER_SANDBOX=off removes every boundary of the worker; ask the user first";
 
-const args = process.argv.slice(2);
-if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
-  console.error("usage: ds-doctor [--config]");
-  process.exitCode = 2;
-} else {
+const cancel = new AbortController();
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => cancel.abort());
+
+async function stopped(): Promise<boolean> {
+  await settle();
+  return cancel.signal.aborted;
+}
+
+async function doctor(args: string[]): Promise<number> {
+  if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
+    console.error("usage: ds-doctor [--config]");
+    return 2;
+  }
   console.log(`config: ${configPath}`);
   for (const key of KEYS) {
     const { value, source } = setting(key);
@@ -31,82 +39,86 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--config")) {
       if (!(KEYS as readonly string[]).includes(key)) console.log(`unused: ${key} (no longer a setting; delete the line)`);
     }
   }
-  if (args[0] !== "--config") {
-    const config = loadConfig();
-    let failed = false;
-    const report = (what: string, ok: boolean): void => {
-      console.log(`${ok ? "ok    " : "FAIL  "}${what}`);
-      if (!ok) failed = true;
-    };
+  if (args[0] === "--config") return 0;
+  const config = loadConfig();
+  let failed = false;
+  const report = (what: string, ok: boolean): void => {
+    console.log(`${ok ? "ok    " : "FAIL  "}${what}`);
+    if (!ok) failed = true;
+  };
 
-    for (const tool of ["curl", "git", "opencode"]) report(`${tool} is on PATH`, onPath(tool));
-    report("DS_MODEL is set (install.sh --model)", config.DS_MODEL !== "");
-    const stateDir = resolve(callerDir(), config.DS_STATE_DIR);
-    const here = process.cwd();
-    const inState = insideFolder(here, stateDir) || insideFolder(callerDir(), stateDir);
-    if (inState) {
-      report(`OpenCode checks skipped: this folder is inside DS_STATE_DIR (${stateDir}), whose files may come from a worker and would load into OpenCode; run ds-doctor in another folder`, false);
-    } else {
-      const models = opencode(["models", "--standalone"], here).stdout;
-      for (const model of [config.DS_MODEL, config.DS_MODEL_CRITIC]) {
-        if (model !== "") report(`opencode models lists ${model}`, models.split("\n").includes(model));
-      }
+  for (const tool of ["curl", "git", "opencode"]) report(`${tool} is on PATH`, onPath(tool));
+  report("DS_MODEL is set (install.sh --model)", config.DS_MODEL !== "");
+  const stateDir = resolve(callerDir(), config.DS_STATE_DIR);
+  const here = process.cwd();
+  const inState = insideFolder(here, stateDir) || insideFolder(callerDir(), stateDir);
+  if (inState) {
+    report(`OpenCode checks skipped: this folder is inside DS_STATE_DIR (${stateDir}), whose files may come from a worker and would load into OpenCode; run ds-doctor in another folder`, false);
+  } else {
+    const models = opencode(["models", "--standalone"], here).stdout;
+    for (const model of [config.DS_MODEL, config.DS_MODEL_CRITIC]) {
+      if (model !== "") report(`opencode models lists ${model}`, models.split("\n").includes(model));
     }
-    const configHome = process.env.XDG_CONFIG_HOME || `${process.env.HOME ?? ""}/.config`;
-    for (const agent of ["ds-explorer", "ds-reviewer", "doc-critic", "ds-worker"]) {
-      const access = agent === "ds-worker" ? "write" : "read-only";
-      if (!inState) {
-        let answer: string;
-        try {
-          answer = await checkAgent(agent, here, access);
-        } catch (error) {
-          if (error instanceof Interrupted) process.exit(130);
-          throw error;
-        }
-        report(`agent ${agent}: ${answer}`, answer === "ok");
-      }
-      const file = join(configHome, "opencode", "agent", `${agent}.md`);
-      const copy = join(SKILL, "agents", `${agent}.md`);
-      const notLink = lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() !== true;
-      const installed = notLink ? readIfFile(file) : null;
-      const current = readIfFile(copy);
-      const same = installed !== null && current !== null && installed.equals(current);
-      report(`agent ${agent} is the current version, not a link (install.sh updates it)`, notLink && same);
-    }
-
-    const skillCopy = join(configHome, "opencode", "skills", "worker", "SKILL.md");
-    const skillInstalled = readIfFile(skillCopy);
-    const skillCurrent = readIfFile(join(SKILL, "SKILL.md"));
-    report("OpenCode skill worker is the current version (install.sh updates it)", skillInstalled !== null && skillCurrent !== null && skillInstalled.equals(skillCurrent));
-
-    const endpoint = config.DS_MODEL_ENDPOINT || (inState ? "" : providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "", callerDir()));
-    if (endpoint === "") console.log("--    direct: no endpoint configured");
-    else {
-      const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
-      const ok = auth !== null && spawnSync("curl", ["-q", "-sSf", "-m", "5", "-K", "-", `${endpoint.replace(/\/$/, "")}/models`], {
-        input: auth === "" ? "" : `${auth}\n`,
-        stdio: ["pipe", "ignore", "ignore"],
-      }).status === 0;
-      report(`the model server answers at ${endpoint}`, ok);
-    }
-    if (config.DS_WORKER_SANDBOX === "off") {
-      console.log("--    worker sandbox: off");
-    } else if (config.DS_WORKER_SANDBOX === "on" && !inState) {
-      let run = "";
-      try {
-        run = mkdtempSync(join(tmpdir(), "ds-doctor-"));
-        for (const name of ["work", "tmp", "opencode"]) mkdirSync(join(run, name));
-        const paths = sandboxPaths(run, workerEndpoint(config.DS_MODEL, callerDir()));
-        const problem = sandboxProblem(paths, loadProfile());
-        report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (${OFF})`}`, problem === null);
-      } catch (error) {
-        report(`the worker sandbox can be applied: ${error instanceof Error ? error.message : String(error)} (${OFF})`, false);
-      } finally {
-        if (run !== "") rmSync(run, { recursive: true, force: true });
-      }
-    } else if (config.DS_WORKER_SANDBOX !== "on") {
-      report("DS_WORKER_SANDBOX must be on or off", false);
-    }
-    process.exitCode = failed ? 1 : 0;
   }
+  if (await stopped()) return 130;
+  const configHome = process.env.XDG_CONFIG_HOME || `${process.env.HOME ?? ""}/.config`;
+  for (const agent of ["ds-explorer", "ds-reviewer", "doc-critic", "ds-worker"]) {
+    const access = agent === "ds-worker" ? "write" : "read-only";
+    if (!inState) {
+      let answer: string;
+      try {
+        answer = await checkAgent(agent, here, access, cancel.signal);
+      } catch (error) {
+        if (error instanceof Interrupted) return 130;
+        throw error;
+      }
+      report(`agent ${agent}: ${answer}`, answer === "ok");
+    }
+    const file = join(configHome, "opencode", "agent", `${agent}.md`);
+    const copy = join(SKILL, "agents", `${agent}.md`);
+    const notLink = lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() !== true;
+    const installed = notLink ? readIfFile(file) : null;
+    const current = readIfFile(copy);
+    const same = installed !== null && current !== null && installed.equals(current);
+    report(`agent ${agent} is the current version, not a link (install.sh updates it)`, notLink && same);
+    if (await stopped()) return 130;
+  }
+
+  const skillCopy = join(configHome, "opencode", "skills", "worker", "SKILL.md");
+  const skillInstalled = readIfFile(skillCopy);
+  const skillCurrent = readIfFile(join(SKILL, "SKILL.md"));
+  report("OpenCode skill worker is the current version (install.sh updates it)", skillInstalled !== null && skillCurrent !== null && skillInstalled.equals(skillCurrent));
+
+  const endpoint = config.DS_MODEL_ENDPOINT || (inState ? "" : providerBaseUrl(config.DS_MODEL.split("/")[0] ?? "", callerDir()));
+  if (endpoint === "") console.log("--    direct: no endpoint configured");
+  else {
+    const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
+    const ok = auth !== null && spawnSync("curl", ["-q", "-sSf", "-m", "5", "-K", "-", `${endpoint.replace(/\/$/, "")}/models`], {
+      input: auth === "" ? "" : `${auth}\n`,
+      stdio: ["pipe", "ignore", "ignore"],
+    }).status === 0;
+    report(`the model server answers at ${endpoint}`, ok);
+  }
+  if (config.DS_WORKER_SANDBOX === "off") {
+    console.log("--    worker sandbox: off");
+  } else if (config.DS_WORKER_SANDBOX === "on" && !inState) {
+    let run = "";
+    try {
+      run = mkdtempSync(join(tmpdir(), "ds-doctor-"));
+      for (const name of ["work", "tmp", "opencode"]) mkdirSync(join(run, name));
+      const paths = sandboxPaths(run, workerEndpoint(config.DS_MODEL, callerDir()));
+      const problem = sandboxProblem(paths, loadProfile());
+      report(`the worker sandbox can be applied${problem === null ? "" : `: ${problem} (${OFF})`}`, problem === null);
+    } catch (error) {
+      report(`the worker sandbox can be applied: ${error instanceof Error ? error.message : String(error)} (${OFF})`, false);
+    } finally {
+      if (run !== "") rmSync(run, { recursive: true, force: true });
+    }
+  } else if (config.DS_WORKER_SANDBOX !== "on") {
+    report("DS_WORKER_SANDBOX must be on or off", false);
+  }
+  if (await stopped()) return 130;
+  return failed ? 1 : 0;
 }
+
+process.exitCode = await doctor(process.argv.slice(2));

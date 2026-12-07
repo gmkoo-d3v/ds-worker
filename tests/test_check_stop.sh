@@ -55,6 +55,8 @@ hang() {
   check "$what: the check, its child and its child in a group of its own are gone" gone "${PIDS[@]}"
 }
 
+export ORPHAN_PL='my $p = fork; if ($p == 0) { sleep 307; exit 0 } setpgrp($p, $p); open my $f, ">", "$ENV{TMPDIR}/orphan"; print $f $p; close $f;'
+
 modes=(off)
 if [ "$(uname)" = Darwin ]; then
   if sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then modes+=(on)
@@ -65,6 +67,7 @@ for mode in "${modes[@]}"; do
   export DS_WORKER_SANDBOX="$mode"
   hang "sandbox $mode, SIGTERM during the agent check" TERM term
   hang "sandbox $mode, SIGINT during the agent check" INT int
+  hang "sandbox $mode, SIGHUP during the agent check" HUP hup
 
   for try in 1 2 3; do
     export DS_STATE_DIR="$TMP/state-$mode-race$try"; rm -f "$TMP/go"
@@ -95,6 +98,12 @@ for mode in "${modes[@]}"; do
   STUB_TEXT="$WORKER_REPORT" STUB_CHECK='sleep 307 & echo $! >"$TMPDIR/bg"' ds worker --json --quiet x
   bg="$(cat "$DS_STATE_DIR"/runs/*/tmp/bg 2>/dev/null)"; LEFT="$LEFT $bg"
   check "sandbox $mode: a check that ended by itself leaves no child behind" eval '[ "$RC" -eq 0 ] && [ -n "$bg" ] && gone "$bg"'
+
+  export DS_STATE_DIR="$TMP/state-$mode-orphan"
+  STUB_TEXT="$WORKER_REPORT" STUB_CHECK='perl -e "$ORPHAN_PL"' ds worker --json --quiet x
+  orphan="$(cat "$DS_STATE_DIR"/runs/*/tmp/orphan 2>/dev/null)"; LEFT="$LEFT $orphan"
+  check "sandbox $mode: a check that ended by itself leaves no child in a process group of its own whose parent has ended" \
+    eval '[ "$RC" -eq 0 ] && [ -n "$orphan" ] && gone "$orphan"'
 done
 
 cat >"$TMP/slow.cjs" <<'JS'
@@ -159,4 +168,82 @@ if f="$(first 150 "$TMP/dtmp/check.1")" && ready "$f"; then
   check "ds-doctor: nothing the check started is left" gone "${PIDS[@]}"
   check "ds-doctor: the check's temporary folder is removed" no_temp "$TMP/dtmp"
 else kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; check "ds-doctor: the agent check started" false; fi
+mkdir -p "$TMP/rtmp"
+export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-reviewer"
+STUB_CHECK="$HANG" TMPDIR="$TMP/rtmp" "$SKILL/bin/ds-worker" reviewer --quiet x 2>"$TMP/stderr" & pid=$!
+if f="$(first 150 "$TMP/rtmp/check.1")" && ready "$f"; then
+  stop TERM "$pid"
+  check "reviewer, SIGTERM during the agent check: exit 130 within 5 s (took ${ELAPSED}s), cancelled before the run started" \
+    eval '[ "$RC" -eq 130 ] && under "$ELAPSED" 5 && grep -qx "ds-worker: cancelled before the run started" "$TMP/stderr"'
+  check "reviewer: nothing the check started is left, and its temporary folder is removed" eval 'gone "${PIDS[@]}" && no_temp "$TMP/rtmp"'
+else kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; check "reviewer: the agent check started" false; fi
+
+cat >"$TMP/verdict.cjs" <<'JS'
+const lastIndexOf = Array.prototype.lastIndexOf;
+let sent = false;
+Array.prototype.lastIndexOf = function (value, ...rest) {
+  if (!sent && value === true && this.length > 0 && this.every((item) => typeof item === "boolean")) {
+    sent = true;
+    process.kill(process.pid, process.env.HOOK_SIGNAL);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  }
+  return lastIndexOf.call(this, value, ...rest);
+};
+JS
+cat >"$TMP/between.cjs" <<'JS'
+const fs = require("node:fs"), lstat = fs.lstatSync;
+let sent = false;
+fs.lstatSync = function (p, ...rest) {
+  if (!sent && typeof p === "string" && p.endsWith("/opencode/agent/ds-explorer.md")) {
+    sent = true;
+    process.kill(process.pid, process.env.HOOK_SIGNAL);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  }
+  return lstat.call(this, p, ...rest);
+};
+require("node:module").syncBuiltinESMExports();
+JS
+export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-doctor"
+for hook in verdict between; do
+  when="while it judges an agent's permissions"; [ "$hook" = verdict ] || when="between two agent checks"
+  for sig in TERM HUP; do
+    rm -f "$TMP/opencode.calls"
+    RC=0; HOOK_SIGNAL="SIG$sig" NODE_OPTIONS="--require=$TMP/$hook.cjs" "$SKILL/bin/ds-doctor" >/dev/null 2>&1 || RC=$?
+    check "ds-doctor, SIG$sig $when: exit 130 (got $RC), and no further check starts" \
+      eval '[ "$RC" -eq 130 ] && [ "$(grep -c "^debug agents" "$TMP/opencode.calls")" -eq 1 ]'
+  done
+done
+for sig in TERM HUP; do
+  export DS_STATE_DIR="$TMP/state-wverdict-$sig"; rm -f "$TMP/opencode.calls"
+  HOOK_SIGNAL="SIG$sig" NODE_OPTIONS="--require=$TMP/verdict.cjs" ds worker --quiet x
+  check "ds-worker, SIG$sig while it judges the agent's permissions: exit 130, cancelled before the run started, no run and no run folder" \
+    eval '[ "$RC" -eq 130 ] && grep -qx "ds-worker: cancelled before the run started" "$TMP/stderr" && ! grep -q "^run " "$TMP/opencode.calls" && [ -z "$(ls -A "$DS_STATE_DIR/runs")" ]'
+done
+
+piped() {
+  local late="$1" reader filler guard t0
+  export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-pipe-$late"
+  rm -f "$TMP/pipe" "$TMP/piped" "$TMP/release"; mkfifo "$TMP/pipe"
+  ( exec 3<"$TMP/pipe"; until [ -e "$TMP/release" ]; do sleep 0.05; done; cat <&3 >"$TMP/piped" ) & reader=$!
+  perl -e 'print STDERR "x" x 200000' 2>"$TMP/pipe" & filler=$!
+  STUB_CHECK="$HANG" "$SKILL/bin/ds-worker" worker --quiet x 2>"$TMP/pipe" & pid=$!
+  if ! f="$(first 150 "$DS_STATE_DIR/runs/*/tmp/check.1")" || ! ready "$f"; then
+    kill -9 "$pid" 2>/dev/null; : >"$TMP/release"; wait "$pid" "$filler" "$reader" 2>/dev/null; return 1
+  fi
+  kill -TERM "$pid"
+  perl -e 'sleep 20; kill 9, $ARGV[0]' "$pid" & guard=$!
+  for _ in $(seq 1 100); do [ -z "$(ls -A "$DS_STATE_DIR/runs")" ] && break; sleep 0.1; done
+  t0="$(now)"
+  if [ "$late" = soon ]; then sleep 0.3; : >"$TMP/release"; fi
+  wait "$pid"; RC=$?; ELAPSED="$(since "$t0")"
+  : >"$TMP/release"; kill "$guard" 2>/dev/null; wait "$guard" "$filler" "$reader" 2>/dev/null
+}
+if piped soon; then
+  check "the cancellation line reaches a stderr pipe that was full when ds-worker wrote it (exit $RC)" \
+    eval '[ "$RC" -eq 130 ] && grep -q "ds-worker: cancelled before the run started" "$TMP/piped"'
+else check "the check started, with a full stderr pipe" false; fi
+if piped never; then
+  check "a stderr pipe that nobody reads does not hold ds-worker: exit 130 within 3.5 s of the cancellation (took ${ELAPSED}s)" \
+    eval '[ "$RC" -eq 130 ] && under "$ELAPSED" 3.5'
+else check "the check started, with a stderr pipe nobody reads" false; fi
 finish

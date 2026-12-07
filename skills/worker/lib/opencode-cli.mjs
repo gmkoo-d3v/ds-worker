@@ -50,9 +50,8 @@ export function opencode(args, cwd) {
         rmSync(dir, { recursive: true, force: true });
     }
 }
-const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 const OUTPUT_MAX = 16 * 1024 * 1024;
-async function listAgents(dir, wrap, env, scratch) {
+async function listAgents(dir, cancel, wrap, env, scratch) {
     const failed = { status: null, givenUp: "", stdout: "", stderr: "" };
     let tmp;
     try {
@@ -66,7 +65,7 @@ async function listAgents(dir, wrap, env, scratch) {
         const stdout = join(tmp, "stdout");
         const stderr = join(tmp, "stderr");
         const command = ["opencode", "debug", "agents", "--standalone"];
-        const run = await runWithWatchdog(wrap === undefined ? command : wrap(command), { cwd: dir, stdout, stderr, ...(env === undefined ? {} : { env }) }, { idle: 0, max: 30, progress: 0 });
+        const run = await runWithWatchdog(wrap === undefined ? command : wrap(command), { cwd: dir, stdout, stderr, ...(env === undefined ? {} : { env }) }, { idle: 0, max: 30, progress: 0 }, cancel);
         givenUp = run.givenUp;
         if (givenUp !== "")
             return { ...failed, status: run.code, givenUp };
@@ -95,36 +94,27 @@ function agents(json) {
         return null;
     }
 }
-export async function checkAgent(agent, dir, access, wrap, env, scratch) {
-    let interrupted = false;
-    const interrupt = () => { interrupted = true; };
-    for (const signal of SIGNALS)
-        process.on(signal, interrupt);
-    try {
-        let found = [];
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-            await settle();
-            if (interrupted)
-                throw new Interrupted("the agent check was interrupted");
-            const run = await listAgents(dir, wrap, env, scratch);
-            if (run.givenUp === "interrupted")
-                throw new Interrupted("the agent check was interrupted");
-            const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
-            if (refused !== null)
-                throw new LaunchRefused(refused);
-            found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
-            if (found.length > 0)
-                break;
-        }
+export async function checkAgent(agent, dir, access, cancel, wrap, env, scratch) {
+    let found = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
         await settle();
-        if (interrupted)
+        if (cancel.aborted)
             throw new Interrupted("the agent check was interrupted");
-        return verdict(found, access);
+        const run = await listAgents(dir, cancel, wrap, env, scratch);
+        if (run.givenUp === "interrupted")
+            throw new Interrupted("the agent check was interrupted");
+        const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
+        if (refused !== null)
+            throw new LaunchRefused(refused);
+        found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
+        if (found.length > 0)
+            break;
     }
-    finally {
-        for (const signal of SIGNALS)
-            process.off(signal, interrupt);
-    }
+    const answer = verdict(found, access);
+    await settle();
+    if (cancel.aborted)
+        throw new Interrupted("the agent check was interrupted");
+    return answer;
 }
 function verdict(found, access) {
     const tools = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];

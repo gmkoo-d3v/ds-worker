@@ -9,7 +9,7 @@ import { callerDir, headLines, insideFolder, onPath, readIfFile, settle, tailLin
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mjs";
 import { heading, outcomeOf, reportComplete } from "./outcome.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
-import { Interrupted, LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mjs";
+import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mjs";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
@@ -288,7 +288,7 @@ async function runDirect(options, logs) {
         writeFileSync(logs.raw, "", { flag: "wx", mode: 0o600 });
         const httpFile = `${logs.log}.http`;
         await start();
-        const run = await runWithWatchdog(["curl", "-q", "-gsS", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, `${endpoint.replace(/\/$/, "")}/chat/completions`], { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+        const run = await runWithWatchdog(["curl", "-q", "-gsS", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, `${endpoint.replace(/\/$/, "")}/chat/completions`], { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress }, cancel.signal);
         const http = readFileSync(httpFile, "utf8").replace(/\n+$/, "");
         rmSync(httpFile, { force: true });
         let code = run.code;
@@ -305,21 +305,16 @@ function sandboxRefusal(problem) {
     return new Refusal(`the worker sandbox could not be applied (${problem}). Run ds-worker outside your own sandbox. DS_WORKER_SANDBOX=off removes every boundary: the worker could then write the user's folder, private.git and result.json. Ask the user before you turn it off`, 3);
 }
 async function checkBeforeRun(options, cwd, sandbox) {
-    lifecycle.checking = true;
     try {
-        return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
+        const answer = await checkAgent(options.agent, cwd, options.access, cancel.signal, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
+        stopIfCancelled();
+        return answer;
     }
     catch (error) {
-        if (error instanceof Interrupted)
-            lifecycle.cancelled = true;
+        stopIfCancelled();
         if (error instanceof LaunchRefused)
             throw sandboxRefusal(error.message);
         throw error;
-    }
-    finally {
-        lifecycle.checking = false;
-        if (lifecycle.cancelled)
-            cancelBeforeStart();
     }
 }
 async function runOpenCode(options, cwd, logs, sandbox) {
@@ -341,7 +336,7 @@ async function runOpenCode(options, cwd, logs, sandbox) {
     }
     const command = ["opencode", ...args];
     await start();
-    const run = await runWithWatchdog(sandbox?.wrap ? sandbox.wrap(command) : command, { cwd, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandbox.env }) }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+    const run = await runWithWatchdog(sandbox?.wrap ? sandbox.wrap(command) : command, { cwd, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandbox.env }) }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress }, cancel.signal);
     let code = run.code;
     let givenUp = run.givenUp;
     if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
@@ -361,7 +356,7 @@ async function runVerify(options, cwd, logs, sandbox, run) {
         process.stderr.write(`ds-worker: verify: ${options.verify}\n`);
     const command = ["bash", "-c", `exec 2>&1; ${options.verify}`];
     const launcherLog = `${logs.verify}.stderr`;
-    const verify = await runWithWatchdog(sandbox?.wrap ? sandbox.wrap(command) : command, { cwd, stdout: logs.verify, stderr: launcherLog, ...(sandbox === null ? {} : { env: sandbox.env }) }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+    const verify = await runWithWatchdog(sandbox?.wrap ? sandbox.wrap(command) : command, { cwd, stdout: logs.verify, stderr: launcherLog, ...(sandbox === null ? {} : { env: sandbox.env }) }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress }, cancel.signal);
     const launcher = readIfFile(launcherLog);
     if (launcher !== null && launcher.length > 0)
         appendFileSync(logs.verify, launcher);
@@ -414,20 +409,18 @@ function report(options, run, logs, sandboxed, copy) {
         sandbox: sandboxed ? "seatbelt" : "none",
     };
 }
-const lifecycle = { run: "", started: false, checking: false, cancelled: false };
-function cancelBeforeStart() {
-    if (lifecycle.run !== "")
-        removeRun(lifecycle.run);
-    process.stderr.write("ds-worker: cancelled before the run started\n");
-    process.exit(130);
+const lifecycle = { run: "", started: false };
+const cancel = new AbortController();
+function stopIfCancelled() {
+    if (cancel.signal.aborted && !lifecycle.started)
+        throw new Refusal("cancelled before the run started", 130);
 }
 function onSignal() {
-    lifecycle.cancelled = true;
-    if (!lifecycle.started && !lifecycle.checking)
-        cancelBeforeStart();
+    cancel.abort();
 }
 async function start() {
     await settle();
+    stopIfCancelled();
     lifecycle.started = true;
 }
 async function runWorker(options, stateDir, profile) {
@@ -474,12 +467,14 @@ async function runWorker(options, stateDir, profile) {
     }
     catch (error) {
         if (!lifecycle.started) {
-            removeRun(prepared.run);
+            const left = removeRun(prepared.run);
+            if (left.length > 0)
+                process.stderr.write(`ds-worker: could not remove ${left.join(", ")}\n`);
             lifecycle.run = "";
         }
         throw error;
     }
-    if (options.verify !== "" && run.code === 0 && !lifecycle.cancelled)
+    if (options.verify !== "" && run.code === 0 && !cancel.signal.aborted)
         await runVerify(options, prepared.cwd, logs, sandbox, run);
     let captured = null;
     let failure = "";
@@ -490,7 +485,7 @@ async function runWorker(options, stateDir, profile) {
         failure = `capture failed: ${error instanceof Error ? error.message : String(error)}`;
     }
     await settle();
-    if (lifecycle.cancelled && run.givenUp === "")
+    if (cancel.signal.aborted && run.givenUp === "")
         run.givenUp = "interrupted";
     const result = report(options, run, logs, sandbox.wrap !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured, failure });
     const record = { ...result, target: prepared.target, prefix: prepared.prefix, base_tree: captured?.baseTree ?? null, work_tree: captured?.workTree ?? null };
@@ -505,7 +500,7 @@ async function runReader(options, stateDir) {
     const logs = { raw: options.role === "direct" ? `${log}.json` : `${log}.ndjson`, err: `${log}.stderr`, verify: `${log}.verify` };
     const run = options.role === "direct" ? await runDirect(options, { log, raw: logs.raw, err: logs.err }) : await runOpenCode(options, options.dir, logs, null);
     await settle();
-    if (lifecycle.cancelled && run.givenUp === "")
+    if (cancel.signal.aborted && run.givenUp === "")
         run.givenUp = "interrupted";
     return { result: report(options, run, logs, false, null), logs };
 }
@@ -544,6 +539,7 @@ async function main() {
     delete process.env.CDPATH;
     delete process.env.OPENCODE_CONFIG_CONTENT;
     const options = await parseArgs(process.argv.slice(2));
+    stopIfCancelled();
     const profile = options.role === "worker" ? loadProfile() : "";
     const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -598,6 +594,8 @@ main().catch(async (error) => {
         if (error.message !== "")
             process.stderr.write(`ds-worker: ${error.message}\n`);
         process.exitCode = error.code;
+        if (error.code === 130)
+            setTimeout(() => process.exit(), 2000).unref();
     }
     else {
         const message = error instanceof Error ? error.message : String(error);

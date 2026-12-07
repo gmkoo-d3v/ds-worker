@@ -7,7 +7,8 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 command -v opencode >/dev/null || { echo "SKIP opencode is not on PATH"; exit 0; }
 oc_check_agent() { node --input-type=module -e 'const c = await import(process.argv[1]);
-  process.stdout.write(await c.checkAgent(...process.argv.slice(2)))' "$SKILL/lib/opencode-cli.mjs" "$@"; }
+  const [agent, dir, access, ...rest] = process.argv.slice(2);
+  process.stdout.write(await c.checkAgent(agent, dir, access, new AbortController().signal, ...rest))' "$SKILL/lib/opencode-cli.mjs" "$@"; }
 
 for agent in ds-explorer ds-reviewer doc-critic ds-worker; do
   access=read-only; [ "$agent" != ds-worker ] || access="write"

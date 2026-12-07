@@ -13,7 +13,7 @@ import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { heading, outcomeOf, reportComplete } from "./outcome.mts";
 import type { Reason } from "./outcome.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
-import { Interrupted, LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
+import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
@@ -311,6 +311,7 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
       ["curl", "-q", "-gsS", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, `${endpoint.replace(/\/$/, "")}/chat/completions`],
       { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` },
       { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress },
+      cancel.signal,
     );
     const http = readFileSync(httpFile, "utf8").replace(/\n+$/, "");
     rmSync(httpFile, { force: true });
@@ -328,16 +329,14 @@ function sandboxRefusal(problem: string): Refusal {
 }
 
 async function checkBeforeRun(options: Options, cwd: string, sandbox: Sandbox | null): Promise<string> {
-  lifecycle.checking = true;
   try {
-    return await checkAgent(options.agent, cwd, options.access, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
+    const answer = await checkAgent(options.agent, cwd, options.access, cancel.signal, sandbox?.wrap ?? undefined, sandbox?.env, lifecycle.run === "" ? undefined : lifecycle.run);
+    stopIfCancelled();
+    return answer;
   } catch (error) {
-    if (error instanceof Interrupted) lifecycle.cancelled = true;
+    stopIfCancelled();
     if (error instanceof LaunchRefused) throw sandboxRefusal(error.message);
     throw error;
-  } finally {
-    lifecycle.checking = false;
-    if (lifecycle.cancelled) cancelBeforeStart();
   }
 }
 
@@ -358,7 +357,8 @@ async function runOpenCode(options: Options, cwd: string, logs: { raw: string; e
   const run = await runWithWatchdog(
     sandbox?.wrap ? sandbox.wrap(command) : command,
     { cwd, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandbox.env }) },
-    { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+    { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress },
+    cancel.signal);
   let code = run.code;
   let givenUp: Reason = run.givenUp;
   if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
@@ -380,7 +380,8 @@ async function runVerify(options: Options, cwd: string, logs: Logs, sandbox: San
   const verify = await runWithWatchdog(
     sandbox?.wrap ? sandbox.wrap(command) : command,
     { cwd, stdout: logs.verify, stderr: launcherLog, ...(sandbox === null ? {} : { env: sandbox.env }) },
-    { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress });
+    { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress },
+    cancel.signal);
   const launcher = readIfFile(launcherLog);
   if (launcher !== null && launcher.length > 0) appendFileSync(logs.verify, launcher);
   const refused = Boolean(sandbox?.wrap) && sandboxRefused(verify.code, launcherLog);
@@ -435,21 +436,20 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
   };
 }
 
-const lifecycle: { run: string; started: boolean; checking: boolean; cancelled: boolean } = { run: "", started: false, checking: false, cancelled: false };
+const lifecycle: { run: string; started: boolean } = { run: "", started: false };
+const cancel = new AbortController();
 
-function cancelBeforeStart(): never {
-  if (lifecycle.run !== "") removeRun(lifecycle.run);
-  process.stderr.write("ds-worker: cancelled before the run started\n");
-  process.exit(130);
+function stopIfCancelled(): void {
+  if (cancel.signal.aborted && !lifecycle.started) throw new Refusal("cancelled before the run started", 130);
 }
 
 function onSignal(): void {
-  lifecycle.cancelled = true;
-  if (!lifecycle.started && !lifecycle.checking) cancelBeforeStart();
+  cancel.abort();
 }
 
 async function start(): Promise<void> {
   await settle();
+  stopIfCancelled();
   lifecycle.started = true;
 }
 
@@ -492,12 +492,13 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
     run = await runOpenCode(options, prepared.cwd, logs, sandbox);
   } catch (error) {
     if (!lifecycle.started) {
-      removeRun(prepared.run);
+      const left = removeRun(prepared.run);
+      if (left.length > 0) process.stderr.write(`ds-worker: could not remove ${left.join(", ")}\n`);
       lifecycle.run = "";
     }
     throw error;
   }
-  if (options.verify !== "" && run.code === 0 && !lifecycle.cancelled) await runVerify(options, prepared.cwd, logs, sandbox, run);
+  if (options.verify !== "" && run.code === 0 && !cancel.signal.aborted) await runVerify(options, prepared.cwd, logs, sandbox, run);
   let captured: Capture | null = null;
   let failure = "";
   try {
@@ -506,7 +507,7 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
     failure = `capture failed: ${error instanceof Error ? error.message : String(error)}`;
   }
   await settle();
-  if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
+  if (cancel.signal.aborted && run.givenUp === "") run.givenUp = "interrupted";
   const result = report(options, run, logs, sandbox.wrap !== null, { name: basename(prepared.run), cwd: prepared.cwd, captured, failure });
   const record = { ...result, target: prepared.target, prefix: prepared.prefix, base_tree: captured?.baseTree ?? null, work_tree: captured?.workTree ?? null };
   writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
@@ -521,7 +522,7 @@ async function runReader(options: Options, stateDir: string): Promise<{ result: 
   const logs: Logs = { raw: options.role === "direct" ? `${log}.json` : `${log}.ndjson`, err: `${log}.stderr`, verify: `${log}.verify` };
   const run = options.role === "direct" ? await runDirect(options, { log, raw: logs.raw, err: logs.err }) : await runOpenCode(options, options.dir, logs, null);
   await settle();
-  if (lifecycle.cancelled && run.givenUp === "") run.givenUp = "interrupted";
+  if (cancel.signal.aborted && run.givenUp === "") run.givenUp = "interrupted";
   return { result: report(options, run, logs, false, null), logs };
 }
 
@@ -551,6 +552,7 @@ async function main(): Promise<void> {
   delete process.env.CDPATH;
   delete process.env.OPENCODE_CONFIG_CONTENT;
   const options = await parseArgs(process.argv.slice(2));
+  stopIfCancelled();
   const profile = options.role === "worker" ? loadProfile() : "";
   const stateDir = resolve(callerDir(), options.config.DS_STATE_DIR);
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -598,6 +600,7 @@ main().catch(async (error: unknown) => {
   if (error instanceof Refusal) {
     if (error.message !== "") process.stderr.write(`ds-worker: ${error.message}\n`);
     process.exitCode = error.code;
+    if (error.code === 130) setTimeout(() => process.exit(), 2000).unref();
   } else {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`ds-worker: ${message}\n`);
