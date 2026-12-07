@@ -141,11 +141,15 @@ const { parseTable } = await import(`${LIB}/process-sweep.mjs`);
 const T1 = "Mon Dec  8 01:21:33 2026";
 const partial = parseTable([`10 1 10 10 S ${T1}`, "garbage", `11 1 11 -1 S ${T1}`, "12 1 12 12 S yesterday", ""].join("\n"));
 const clean = parseTable([`10 1 10 10 Ss ${T1}`, `11 10 11 10 S ${T1}`].join("\n"));
+const only = (extra) => parseTable([`10 1 10 10 S ${T1}`, extra].join("\n"))?.degraded === true;
 const shape = (t) => JSON.stringify(t?.rows.map((r) => [r.pid, r.sid, r.started]));
 report([
   partial?.degraded === true ? "" : "a listing with a malformed line, an unknown session and a bad start time is not marked partial",
   shape(partial) === JSON.stringify([[10, 10, T1], [11, -1, T1], [12, 12, ""]]) ? "" : `rows: ${shape(partial)}`,
   clean?.degraded === false ? "" : "a clean listing is marked partial",
+  only("garbage") ? "" : "a malformed line alone does not mark it partial",
+  only(`11 1 11 -1 S ${T1}`) ? "" : "an unknown session alone does not mark it partial",
+  only("12 1 12 12 S yesterday") ? "" : "a start time that cannot be read alone does not mark it partial",
 ]);
 JS
 expect parse "a listing with a malformed line, a failed session lookup or a start time that cannot be read is marked partial, and those fields are unknown"
@@ -179,12 +183,13 @@ JS
 
 case_js slow <<'JS'
 import { LIB, report } from "./h.mjs";
-import { fake, line, sent } from "./fake.mjs";
+import { errors, fake, line, sent } from "./fake.mjs";
 const me = process.pid;
 fake([{ wait: 2100, lines: [line(me, 1, 7, 7), line(4242, me, 4242, 4242), line(4243, 4242, 4243, 4242)] }, { lines: [line(me, 1, 7, 7)] }]);
 const { sweep } = await import(`${LIB}/process-sweep.mjs`);
 await sweep(4242, new Map(), false);
-report([sent.includes("4243:SIGKILL") ? "" : `no SIGKILL for the child after a first listing slower than the 2 s budget: ${sent.join(",") || "nothing sent"}`]);
+report([sent.includes("4243:SIGKILL") ? "" : `no SIGKILL for the child after a first listing slower than the 2 s budget: ${sent.join(",") || "nothing sent"}`,
+  errors.some((text) => text.includes("could not confirm that these stopped")) ? "" : "it did not say that it could not confirm the kill"]);
 JS
 expect slow "a first listing slower than the 2 s budget still gets one kill pass over what it found (no real signal: recorded)"
 

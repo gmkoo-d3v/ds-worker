@@ -30,7 +30,7 @@ export function parseTable(text: string): Table | null {
     const sid = Number(match[4]);
     const started = STARTED.test(match[6] ?? "") ? match[6] ?? "" : "";
     if (sid < 0 || started === "") degraded = true;
-    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), sid: sid < 0 ? -1 : sid, state: match[5] ?? "", started });
+    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), sid, state: match[5] ?? "", started });
   }
   return rows.length > 0 ? { rows, degraded } : null;
 }
@@ -100,8 +100,7 @@ export function snapshotOf(leader: number): Snapshot {
   const table = look(LIST_TIMEOUT);
   if (table === null) return new Map();
   const byPid = new Map(table.rows.map((row) => [row.pid, row]));
-  const entries = targets(table.rows, leader, new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""] as const);
-  return new Map(entries.filter(([, started]) => started !== ""));
+  return new Map(targets(table.rows, leader, new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""]));
 }
 
 export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boolean): Promise<void> {
