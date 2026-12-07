@@ -88,7 +88,7 @@ export function tailLines(file: string, count: number): string {
   }
 }
 
-export function readRegular(path: string, max: number): string | null {
+function readOpen(path: string, limit: number): Buffer | null {
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); } catch { return null; }
   try {
@@ -96,18 +96,28 @@ export function readRegular(path: string, max: number): string | null {
     const parts: Buffer[] = [];
     const buffer = Buffer.alloc(CHUNK);
     let total = 0;
-    while (total < max) {
-      const read = readSync(fd, buffer, 0, Math.min(CHUNK, max - total), null);
+    while (total < limit) {
+      const read = readSync(fd, buffer, 0, Math.min(CHUNK, limit - total), null);
       if (read === 0) break;
       parts.push(Buffer.from(buffer.subarray(0, read)));
       total += read;
     }
-    return Buffer.concat(parts).toString("utf8");
+    return Buffer.concat(parts);
   } catch {
     return null;
   } finally {
     closeSync(fd);
   }
+}
+
+export function readHead(path: string, max: number): string | null {
+  return readOpen(path, max)?.toString("utf8") ?? null;
+}
+
+export function readWhole(path: string, max: number): { text: string; oversized: boolean } | null {
+  const bytes = readOpen(path, max + 1);
+  if (bytes === null) return null;
+  return bytes.length > max ? { text: "", oversized: true } : { text: bytes.toString("utf8"), oversized: false };
 }
 
 export async function settle(): Promise<void> {

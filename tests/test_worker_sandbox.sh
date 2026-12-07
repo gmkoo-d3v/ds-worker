@@ -31,6 +31,16 @@ check "a launcher refusal during the agent check is exit 3, the sandbox not appl
   '[ "$RC" -eq 3 ] && grep -qF "the worker sandbox could not be applied (sandbox-exec: fixture launch refusal)" "$TMP/stderr" && ! grep -q "not listed" "$TMP/stderr"'
 check "and nothing ran, and no run folder is left" eval \
   '! grep -q "^run " "$TMP/opencode.calls" && [ "$(find "$DS_STATE_DIR/runs" -maxdepth 1 -name "*-worker" | wc -l | tr -d " ")" = "$runs_before" ]'
+cat >"$TMP/noisy-launcher" <<'SH'
+#!/bin/bash
+while [ "$1" = -D ] || [ "$1" = -p ]; do shift 2; done
+if [ "$2 $3" = "debug agents" ]; then echo "sandbox-exec: fixture launch refusal" >&2; perl -e 'print STDERR "x" x 100000, "\n"'; exit 71; fi
+exec "$@"
+SH
+chmod +x "$TMP/noisy-launcher"
+NODE_OPTIONS="--require $HOOK" FAKE_LAUNCHER="$TMP/noisy-launcher" DS_WORKER_SANDBOX=on ds worker --dir "$G3" --json --quiet x
+check "a launcher refusal whose stderr runs on past 64 KiB is still exit 3, the sandbox not applied" eval \
+  '[ "$RC" -eq 3 ] && grep -qF "the worker sandbox could not be applied (sandbox-exec: fixture launch refusal)" "$TMP/stderr"'
 
 sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || { echo "SKIP sandbox-exec cannot run here (inside another sandbox?)"; finish; }
 

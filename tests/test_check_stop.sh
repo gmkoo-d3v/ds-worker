@@ -220,6 +220,19 @@ for sig in TERM HUP; do
     eval '[ "$RC" -eq 130 ] && grep -qx "ds-worker: cancelled before the run started" "$TMP/stderr" && ! grep -q "^run " "$TMP/opencode.calls" && [ -z "$(ls -A "$DS_STATE_DIR/runs")" ]'
 done
 
+export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-big"; rm -f "$TMP/opencode.calls"
+perl -e 'local $/; open my $f, "<", $ARGV[0]; my $j = <$f>; print $j, " " x (16 * 1024 * 1024 - length $j), "garbage"' "$TMP/agents.json" >"$TMP/big.json"
+STUB_CHECK='cat "$TMP/big.json"; exit 0' ds worker --quiet x
+check "an answer larger than 16 MiB is refused, not read in part, and the check is not repeated" \
+  eval '[ "$RC" -eq 2 ] && grep -q "answered with more than 16 MiB" "$TMP/stderr" && [ "$(grep -c "^debug agents" "$TMP/opencode.calls")" -eq 1 ] && ! grep -q "^run " "$TMP/opencode.calls"'
+rm -f "$TMP/big.json"
+
+mkdir -p "$TMP/ztmp"; export DS_STATE_DIR="$TMP/state-locked"
+STUB_CHECK='for d in "$TMPDIR"/oc-*; do rm -f "$d/stdout"; mkdir -p "$d/stdout/in"; chmod 000 "$d/stdout"; done' TMPDIR="$TMP/ztmp" ds explorer --quiet x
+check "a check that puts a folder it locked in place of its answer is refused as not listed, and its temporary folder is still removed" \
+  eval '[ "$RC" -eq 2 ] && grep -q "is not listed" "$TMP/stderr" && no_temp "$TMP/ztmp"'
+chmod -R u+rwx "$TMP/ztmp" 2>/dev/null
+
 piped() {
   local late="$1" reader filler guard t0
   export DS_WORKER_SANDBOX=off DS_STATE_DIR="$TMP/state-pipe-$late"

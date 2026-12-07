@@ -2,7 +2,8 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { asObject, at, headLines, jqString, parseJson, readRegular, settle } from "./io.mjs";
+import { asObject, at, headLines, jqString, parseJson, readHead, readWhole, settle } from "./io.mjs";
+import { removeRun } from "./isolated-copy.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
 export class LaunchRefused extends Error {
 }
@@ -51,8 +52,9 @@ export function opencode(args, cwd) {
     }
 }
 const OUTPUT_MAX = 16 * 1024 * 1024;
+const OVERSIZED = "could not be checked: `opencode debug agents` answered with more than 16 MiB, which ds-worker does not read";
 async function listAgents(dir, cancel, wrap, env, scratch) {
-    const failed = { status: null, givenUp: "", stdout: "", stderr: "" };
+    const failed = { status: null, givenUp: "", stdout: "", stderr: "", oversized: false };
     let tmp;
     try {
         tmp = mkdtempSync(join(scratch ?? tmpdir(), "oc-"));
@@ -69,19 +71,17 @@ async function listAgents(dir, cancel, wrap, env, scratch) {
         givenUp = run.givenUp;
         if (givenUp !== "")
             return { ...failed, status: run.code, givenUp };
-        const head = (readRegular(stderr, 64 * 1024) ?? "").split("\n").slice(0, 5).join("\n");
-        return { status: run.code, givenUp, stdout: readRegular(stdout, OUTPUT_MAX) ?? "", stderr: head };
+        const head = (readHead(stderr, 64 * 1024) ?? "").split("\n").slice(0, 5).join("\n");
+        const answer = readWhole(stdout, OUTPUT_MAX);
+        return { status: run.code, givenUp, stdout: answer?.text ?? "", stderr: head, oversized: answer?.oversized ?? false };
     }
     catch {
         return { ...failed, givenUp };
     }
     finally {
-        try {
-            rmSync(tmp, { recursive: true, force: true });
-        }
-        catch {
-            process.stderr.write(`ds-worker: could not remove ${tmp}\n`);
-        }
+        const left = removeRun(tmp);
+        if (left.length > 0)
+            process.stderr.write(`ds-worker: could not remove ${left.join(", ")}\n`);
     }
 }
 function agents(json) {
@@ -96,6 +96,7 @@ function agents(json) {
 }
 export async function checkAgent(agent, dir, access, cancel, wrap, env, scratch) {
     let found = [];
+    let oversized = false;
     for (let attempt = 0; attempt < 4; attempt += 1) {
         await settle();
         if (cancel.aborted)
@@ -106,11 +107,14 @@ export async function checkAgent(agent, dir, access, cancel, wrap, env, scratch)
         const refused = wrap === undefined ? null : launchRefusal(run.status, run.stderr);
         if (refused !== null)
             throw new LaunchRefused(refused);
+        oversized = run.oversized;
+        if (oversized)
+            break;
         found = (run.status === 0 && agents(run.stdout)?.filter((item) => item?.name === agent)) || [];
         if (found.length > 0)
             break;
     }
-    const answer = verdict(found, access);
+    const answer = oversized ? OVERSIZED : verdict(found, access);
     await settle();
     if (cancel.aborted)
         throw new Interrupted("the agent check was interrupted");
