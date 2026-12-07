@@ -104,13 +104,33 @@ leads a session of its own whose id is its pid.
 However a step ends (by itself, a time limit, a signal, or an error in ds-worker after
 the start), ds-worker lists the processes and kills, with `SIGKILL`:
 - the processes in the step's session or process group, and their descendants;
-- the pids it listed before `SIGTERM`, but only while each one's start time is
-  unchanged, so a pid the system gave to another program meanwhile is left alone.
+- the pids it listed before `SIGTERM`, but only while each one's start time (`lstart`,
+  to the second) is the same as before.
 
-It lists again until none is left, for at most 2 s, and names any that are. A step
-that is given up first gets `SIGTERM` and up to 3 s to close down. ds-worker then
+The first listing always gets one kill pass. Later listings run only within a 2 s
+budget, each bounded by what is left of it, until none is left. ds-worker names what
+is still listed after the budget, or what it killed but could not confirm stopped. A
+step that is given up first gets `SIGTERM` and up to 3 s to close down. ds-worker then
 waits at most 2 s for the step's end and says so if the system never reports it. Time
 limits use a monotonic clock.
+
+ds-worker never targets these:
+- itself, its own process group or session, a leader that is not an integer above 1,
+  or a zombie;
+- a session, when its own session is unknown;
+- the step's session or group, when the step's pid shows a different or unknown start
+  time.
+
+A listing in which some line could not be read, or some session or start time was
+unknown, is said once on stderr, and those processes can be missed.
+
+Known limit, pid reuse: ds-worker kills by pid number after a listing. Between the
+listing and the kill, a process can end and its pid can go to another program. A start
+time to the second cannot tell two programs apart that got the same pid within one
+second. macOS has no process handle that would close this; Linux has pidfd, which
+ds-worker does not use. The kernel does not reuse a pid while a process group or
+session with that id still exists, which covers the step's own session and group while
+any member is alive, but not a pid listed alone.
 
 How the session id is read differs by system:
 - macOS: `ps` prints 0 for every session, so ds-worker asks `getsid` through perl
@@ -121,9 +141,12 @@ How the session id is read differs by system:
 Where processes cannot be listed (no `ps` or perl, or inside another sandbox),
 ds-worker says so once and kills the step's process group only.
 
-What is not found: a process that starts a session of its own (`setsid`, a daemon)
-and whose parent has ended by the time ds-worker lists. A process that keeps its
-session, or whose parent is still listed, is found.
+What is not found:
+- a process that starts a session of its own (`setsid`, a daemon) and whose parent has
+  ended by the time ds-worker lists;
+- a process the budget did not reach (named, above).
+
+A process that keeps its session, or whose parent is still listed, is found.
 
 A signal during the agent check: ds-worker and `ds-doctor` each own `SIGINT`, `SIGTERM`
 and `SIGHUP` for their whole life; the check and the watchdog only read that a signal
@@ -134,14 +157,28 @@ Then the two programs differ:
   exits 130 through its exit code, so the line still reaches a stderr pipe that was
   full. If nobody reads that pipe, it exits after 2 s anyway and the line can be lost.
   The removal is best effort; what it could not remove is printed.
-- **ds-doctor** exits 130, also for a signal while it judges an agent or between two
-  checks.
+- **ds-doctor** exits 130, also for a signal while it judges an agent, between two
+  checks, or while it prints (`--config`, its usage). A finalizer turns every return
+  into 130 once a signal came.
 
 The time ds-worker takes is about 3 s plus the time to remove the run folder, which
 grows with the copy of the user's folder; `tests/test_check_stop.sh` holds it to 5 s
-with a small folder. `ds-doctor`'s own `opencode models`, provider lookup, curl and
-sandbox probe stay synchronous. A signal during one of them takes effect when it ends:
-at most 30 s, or at once for Ctrl-C in a terminal, which reaches the child too.
+with a small folder.
+
+`ds-doctor`'s steps after the agent checks are synchronous, and it tests for a signal
+before each one:
+- the provider lookup;
+- curl, with `-m 5`;
+- the worker's endpoint lookup;
+- the sandbox paths, with the service status;
+- the sandbox probe, which stops after 10 s.
+
+A signal during one of them takes effect when that step ends. Each OpenCode call there
+has a 30 s limit, but the sandbox-paths step holds one: the service status. The
+worker's endpoint lookup is its own step. So the delay is at most about 30 s. For
+Ctrl-C in a terminal the signal also reaches the child, so the step ends at once.
+`ds-doctor`'s `opencode models` call, before the agent checks, also stays
+synchronous.
 
 Where the check's answer goes:
 - for a `worker`, to a folder in the run folder, which the sandboxed check cannot

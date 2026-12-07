@@ -105,9 +105,16 @@ during a failing agent check gave exit 2.
 
 ## Capture
 
-Capture runs after the run and `--verify` have ended and what they started was
-stopped (their sessions, groups and descendants), so nothing changes `work/` while it
-reads, except a daemon (below).
+Capture runs after the run and `--verify` have ended and ds-worker has stopped what
+they started: their sessions, groups and descendants (`opencode-cli.md`, "Stopping a
+run ds-worker gave up on").
+
+Two kinds of process can still write `work/` while capture reads:
+- a daemon (below);
+- a process ds-worker named as still running, or as killed but not confirmed stopped,
+  when its 2 s budget ran out.
+
+What is applied is still the patch, read from `private.git`.
 
 1. Candidates: `work/` is scanned again and compared with the scan taken right after
    the copy (type, inode, ctime, size, mode of every entry). This does not ask git, so
