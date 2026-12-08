@@ -38,8 +38,10 @@ cd "$TMP" || exit 1; CDPATH=. OPENCODE_CONFIG_CONTENT='{}' STUB_RUN='printf %s "
 check "settings the agent check cannot see are dropped, CDPATH does no harm" [ "$RC" -eq 0 -a "$(cat "$TMP/env")" = unset ]
 STUB_COLD="$TMP/cold" ds explorer x; check "a cold start of OpenCode is tried again" [ "$RC" -eq 0 -a -e "$TMP/cold" ]
 
-ds explorer --raw --continue --no-serve --recover-readonly --progress-interval 5 x
-check "options of earlier versions still work" eval '[ "$RC" -eq 0 ] && arg --continue && jq -e .part.text <<<"$OUT" >/dev/null'
+ds explorer --raw --continue --progress-interval 5 x
+check "--raw, --continue and --progress-interval work" eval '[ "$RC" -eq 0 ] && arg --continue && jq -e .part.text <<<"$OUT" >/dev/null'
+ds explorer --no-serve x; check "--no-serve is refused as unknown" [ "$RC" -eq 2 ]
+ds explorer --recover-readonly x; check "--recover-readonly is refused as unknown" [ "$RC" -eq 2 ]
 ds explorer --json x; check "the summary is not mixed into --raw" [ -z "$(ds explorer --raw x; grep outcome= "$TMP/stderr")" ]
 check "the status field of earlier versions is there" [ "$(field '.status + (.wrapper_exit | tostring)')" = completed0 ]
 

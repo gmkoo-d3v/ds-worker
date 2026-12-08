@@ -219,9 +219,6 @@ async function parseArgs(argv: string[]): Promise<Options> {
       case "--continue": cont = true; break;
       case "--raw": raw = true; json = false; break;
       case "--progress-interval": progress = value; index += 1; break;
-      case "--no-serve":
-      case "--recover-readonly":
-      case "--no-recover-readonly": break;
       case "--json": json = true; raw = false; break;
       case "--quiet": quiet = true; break;
       case "-h":

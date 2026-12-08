@@ -185,9 +185,6 @@ async function parseArgs(argv) {
                 progress = value;
                 index += 1;
                 break;
-            case "--no-serve":
-            case "--recover-readonly":
-            case "--no-recover-readonly": break;
             case "--json":
                 json = true;
                 raw = false;
