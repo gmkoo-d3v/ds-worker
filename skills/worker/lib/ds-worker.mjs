@@ -28,7 +28,7 @@ roles:
 options:
   --file <path>         attach a file (repeatable)
   --model <prov/model>  use this model for this call
-  --max-runtime <sec>   give the run up after this long (--timeout is the same)
+  --max-runtime <sec>   give the run up after this long
   --json                print the result as one JSON object
   --quiet               no notices on stderr, only errors
   --progress-interval <sec>  say that it is still running this often (default 300, 0 = never)
@@ -128,7 +128,7 @@ async function parseArgs(argv) {
         if (role === "worker" && (arg === "--session" || arg === "--continue")) {
             throw new Refusal(`worker: ${arg} does not apply: each run has its own copy and OpenCode state`);
         }
-        if (value === "" && ["--file", "--model", "--max-runtime", "--timeout", "--dir", "--variant", "--session", "--idle-timeout", "--verify", "--progress-interval"].includes(arg)) {
+        if (value === "" && ["--file", "--model", "--max-runtime", "--dir", "--variant", "--session", "--idle-timeout", "--verify", "--progress-interval"].includes(arg)) {
             throw new Refusal(`${arg} needs a value`);
         }
         switch (arg) {
@@ -150,7 +150,6 @@ async function parseArgs(argv) {
                 index += 1;
                 break;
             case "--max-runtime":
-            case "--timeout":
                 maxRuntime = value;
                 index += 1;
                 break;

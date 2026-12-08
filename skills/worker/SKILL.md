@@ -45,7 +45,7 @@ sends one chat completion to the model endpoint with `--file` contents inlined; 
 has no tools, so hand it everything it needs.
 
 Options: `--file` attach (repeatable) · `--model` override · `--max-runtime <sec>`
-(alias `--timeout`) · `--json` one result object · `--quiet` errors only. Not for
+· `--json` one result object · `--quiet` errors only. Not for
 `direct`: `--dir`, `--variant`, `--session`, `--idle-timeout`. `worker` only:
 `--verify <command>`. Not for `worker`: `--session`, `--continue`. `-` reads stdin;
 `--` ends options; full list: `ds-worker --help`. Every call is one attempt: one
