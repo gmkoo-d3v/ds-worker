@@ -40,9 +40,12 @@ STUB_COLD="$TMP/cold" ds explorer x; check "a cold start of OpenCode is tried ag
 
 ds explorer --raw --continue --progress-interval 5 x
 check "--raw, --continue and --progress-interval work" eval '[ "$RC" -eq 0 ] && arg --continue && jq -e .part.text <<<"$OUT" >/dev/null'
-ds explorer --no-serve x; check "--no-serve is refused as unknown" [ "$RC" -eq 2 ]
-ds explorer --recover-readonly x; check "--recover-readonly is refused as unknown" [ "$RC" -eq 2 ]
-ds explorer --timeout 5 x; check "--timeout is refused as unknown" [ "$RC" -eq 2 ]
+for opt in --no-serve --recover-readonly --no-recover-readonly --timeout; do
+  want="ds-worker: unknown option '$opt'"
+  ds explorer "$opt" x; check "$opt is refused as unknown" eval '[ "$RC" -eq 2 ] && grep -qxF -- "$want" "$TMP/stderr"'
+done
+want="ds-worker: unknown option '--timeout'"
+ds explorer --timeout; check "--timeout without a value is refused as unknown, not as needing a value" eval '[ "$RC" -eq 2 ] && grep -qxF -- "$want" "$TMP/stderr"'
 ds explorer --json x; check "the summary is not mixed into --raw" [ -z "$(ds explorer --raw x; grep outcome= "$TMP/stderr")" ]
 check "the status field of earlier versions is there" [ "$(field .status)" = completed ]
 

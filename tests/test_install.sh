@@ -73,6 +73,9 @@ git init -q; commit one; export HOME="$TMP/new" XDG_CONFIG_HOME="$TMP/new/.confi
 echo newer >>skills/worker/agents/ds-worker.md; commit two
 ./install.sh >/dev/null 2>&1
 check "an update replaces our old agent without a backup" eval 'grep -q newer "$XDG_CONFIG_HOME/opencode/agent/ds-worker.md" && [ -z "$(find "$HOME" -name "*.bak.*")" ]'
+mkdir -p "$XDG_CONFIG_HOME/opencode/skill/worker"; cp skills/worker/SKILL.md "$XDG_CONFIG_HOME/opencode/skill/worker/SKILL.md"
+./install.sh >/dev/null 2>&1
+check "install leaves an old singular skill copy alone" cmp -s skills/worker/SKILL.md "$XDG_CONFIG_HOME/opencode/skill/worker/SKILL.md"
 
 install --model nonsense; check "a bad model name is refused" [ $? -eq 2 ]
 NODE_OPTIONS="--require $(old_node)" install
