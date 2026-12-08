@@ -20,11 +20,11 @@ mkdir -p "$TMP/proj"
 for role in explorer worker; do
   rm -f "$TMP/opencode.calls"
   STUB_TEXT="$WORKER_REPORT" ds "$role" --dir "$TMP/proj" --json --quiet --max-runtime 1 x
-  check "$role: a run given up sends nothing to the shared service, and session_stop is null" \
-    eval '[ "$RC" -eq 124 ] && [ "$(field .session_stop)" = null ] && ! grep -qE "^(service status|api )" "$TMP/opencode.calls"'
+  check "$role: a run given up sends nothing to the shared service" \
+    eval '[ "$RC" -eq 124 ] && ! grep -qE "^(service status|api )" "$TMP/opencode.calls"'
 done
 unset STUB_SERVICE STUB_ACTIVE
 STUB_RUN=""; STUB_TEXT="$EXPLORER_REPORT"
 ds explorer --json --quiet x
-check "a run that ended by itself has no session_stop" [ "$RC" -eq 0 -a "$(field .session_stop)" = null ]
+check "a result has no session_stop or wrapper_exit field" [ "$RC" -eq 0 -a "$(field 'has("session_stop") or has("wrapper_exit")')" = false ]
 finish

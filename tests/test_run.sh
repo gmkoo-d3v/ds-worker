@@ -44,7 +44,7 @@ ds explorer --no-serve x; check "--no-serve is refused as unknown" [ "$RC" -eq 2
 ds explorer --recover-readonly x; check "--recover-readonly is refused as unknown" [ "$RC" -eq 2 ]
 ds explorer --timeout 5 x; check "--timeout is refused as unknown" [ "$RC" -eq 2 ]
 ds explorer --json x; check "the summary is not mixed into --raw" [ -z "$(ds explorer --raw x; grep outcome= "$TMP/stderr")" ]
-check "the status field of earlier versions is there" [ "$(field '.status + (.wrapper_exit | tostring)')" = completed0 ]
+check "the status field of earlier versions is there" [ "$(field .status)" = completed ]
 
 export STUB_TEXT="" STUB_RUN='echo run >>"$TMP/runs"; echo "{\"type\":\"error\",\"error\":{\"message\":\"boom\"}}"; exit 7'
 ds worker --json --dir "$TMP/work" x

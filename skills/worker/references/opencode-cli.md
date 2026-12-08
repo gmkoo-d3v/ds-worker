@@ -191,8 +191,8 @@ ds-worker reads the answer only from regular files. An answer over 16 MiB is ref
 when the watchdog has already marked the attempt interrupted or timed out. A signal
 that comes during the read is acted on when the read ends.
 
-ds-worker no longer asks OpenCode's shared background service to interrupt the
-session, and `session_stop` is always null. Every run uses `--standalone`, so its
+ds-worker does not ask OpenCode's shared background service to interrupt the session.
+Every run uses `--standalone`, so its
 session lives in its private server, which dies with the run. The session id comes
 from the event stream, which the model and the worker control, and sending it to the
 shared service, outside any sandbox, could interrupt someone else's session (found in

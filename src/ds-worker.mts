@@ -104,7 +104,6 @@ type Result = {
   role: string;
   outcome: string;
   exit: number;
-  wrapper_exit: number;
   status: string;
   agent: string | null;
   model: string | null;
@@ -122,7 +121,6 @@ type Result = {
   ignored: string[] | null;
   patch: string | null;
   patch_sha256: string | null;
-  session_stop: string | null;
   raw_log: string;
   stderr_log: string;
   verify: { command: string; exit: number; log: string } | null;
@@ -412,7 +410,6 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
     role: options.role,
     outcome,
     exit,
-    wrapper_exit: exit,
     status,
     agent: options.agent === "" ? null : options.agent,
     model: options.model === "" ? null : options.model,
@@ -430,7 +427,6 @@ function report(options: Options, run: Run, logs: Logs, sandboxed: boolean, copy
     ignored: captured === null ? null : captured.ignored,
     patch: captured === null ? null : captured.patch,
     patch_sha256: captured === null ? null : captured.sha256,
-    session_stop: null,
     raw_log: logs.raw,
     stderr_log: logs.err,
     verify: run.verifyRc === null ? null : { command: options.verify, exit: run.verifyRc, log: logs.verify },

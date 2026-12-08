@@ -5,7 +5,7 @@ stub_opencode
 export HOME="$TMP/home"; mkdir -p "$HOME"
 
 STUB_RUN='sleep 20'; start=$SECONDS; ds explorer --json --quiet --idle-timeout 1 x
-check "an idle run gives up with IDLE_TIMEOUT, in time" [ "$RC" -eq 124 -a "$(field .outcome)$(field .session_stop)" = IDLE_TIMEOUTnull -a $((SECONDS - start)) -lt 10 ]
+check "an idle run gives up with IDLE_TIMEOUT, in time" [ "$RC" -eq 124 -a "$(field .outcome)" = IDLE_TIMEOUT -a $((SECONDS - start)) -lt 10 ]
 
 STUB_RUN='while :; do echo "{}"; sleep 0.2; done'
 ds explorer --json --quiet --idle-timeout 0 --max-runtime 2 x
