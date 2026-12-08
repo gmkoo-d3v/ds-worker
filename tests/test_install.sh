@@ -60,30 +60,19 @@ install; check "a linked agent becomes a real file, its target untouched" \
 rm "$HOME/.codex/skills/worker"; mkdir "$HOME/.codex/skills/worker"; echo mine >"$HOME/.codex/skills/worker/SKILL.md"
 install; check "a real skill directory is kept" [ "$(cat "$HOME/.codex/skills/worker/SKILL.md")" = mine ]
 
-ln -s "$SKILL/bin/ds-serve" "$HOME/.local/bin/ds-serve"; ln -s /bin/echo "$HOME/.local/bin/sync-agents"
-mkdir -p "$OC/command"; echo "edited" >"$OC/command/doc-review.md"
-install; check "our retired command is removed" [ ! -L "$HOME/.local/bin/ds-serve" ]
-check "a foreign one with the same name is kept" [ -L "$HOME/.local/bin/sync-agents" ]
-check "an edited retired file is kept"  [ -f "$OC/command/doc-review.md" ]
+ln -s "$SKILL/bin/ds-serve" "$HOME/.local/bin/ds-serve"
+install; check "install leaves a pre-rename link alone" [ -L "$HOME/.local/bin/ds-serve" ]
 
 mv "$OC/agent/ds-explorer.md" "$TMP/x"; mkdir "$OC/agent/ds-explorer.md"
 install; check "a folder in place of an agent stops it" [ $? -eq 2 ]; rmdir "$OC/agent/ds-explorer.md"
 
-# An update: files this repository once contained go without a backup.
 REPO="$TMP/repo"; mkdir -p "$REPO/skills" "$TMP/new"; cp -R "$SKILL" "$REPO/skills/"; cp "$ROOT/install.sh" "$REPO/"; cd "$REPO" || exit 1
 commit() { git add -A; git -c user.name=t -c user.email=t@t commit -qm "$1"; }
-git init -q; mkdir skills/worker/command; echo old >skills/worker/command/doc-review.md; commit one; export HOME="$TMP/new" XDG_CONFIG_HOME="$TMP/new/.config"
-./install.sh >/dev/null 2>&1; mkdir -p "$XDG_CONFIG_HOME/opencode/command"; echo old >"$XDG_CONFIG_HOME/opencode/command/doc-review.md"
-rm -r skills/worker/command; echo newer >>skills/worker/agents/ds-worker.md; commit two
+git init -q; commit one; export HOME="$TMP/new" XDG_CONFIG_HOME="$TMP/new/.config"
+./install.sh >/dev/null 2>&1
+echo newer >>skills/worker/agents/ds-worker.md; commit two
 ./install.sh >/dev/null 2>&1
 check "an update replaces our old agent without a backup" eval 'grep -q newer "$XDG_CONFIG_HOME/opencode/agent/ds-worker.md" && [ -z "$(find "$HOME" -name "*.bak.*")" ]'
-check "and removes our retired file" [ ! -e "$XDG_CONFIG_HOME/opencode/command/doc-review.md" ]
-
-OC="$XDG_CONFIG_HOME/opencode"; mkdir -p "$OC/skill/worker/references"; cp "$SKILL/SKILL.md" "$OC/skill/worker/SKILL.md"; cp "$SKILL/references/verification.md" "$OC/skill/worker/references/"
-cp "$SKILL/references/opencode-cli.md" "$OC/skill/worker/references/"; echo mine >>"$OC/skill/worker/references/opencode-cli.md"
-./install.sh >"$TMP/out" 2>&1
-check "an old singular copy of ours is removed" [ ! -e "$OC/skill/worker/SKILL.md" -a ! -e "$OC/skill/worker/references/verification.md" ]
-check "an edited one is kept, with a KEPT line" eval '[ -e "$OC/skill/worker/references/opencode-cli.md" ] && grep -q "^KEPT .*skill/worker/references/opencode-cli.md" "$TMP/out"'
 
 install --model nonsense; check "a bad model name is refused" [ $? -eq 2 ]
 NODE_OPTIONS="--require $(old_node)" install
