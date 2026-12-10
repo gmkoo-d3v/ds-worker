@@ -110,16 +110,17 @@ the start), ds-worker lists the processes and kills, with `SIGKILL`:
 The first listing always gets one kill pass. Later listings run only within a 2 s
 budget, each bounded by what is left of it, until none is left. ds-worker names what
 is still listed after the budget, or what it killed but could not confirm stopped. A
-step that is given up first gets `SIGTERM` and up to 3 s to close down. ds-worker then
-waits at most 2 s for the step's end and says so if the system never reports it. Time
-limits use a monotonic clock.
+step that is given up first gets `SIGTERM` to its process group and up to 3 s to close
+down (the grace ends immediately when the leader exits). ds-worker then waits at most
+2 s for the step's end and says so if the system never reports it. Time limits use a
+monotonic clock.
 
 ds-worker never targets these:
 - itself, its own process group or session, a leader that is not an integer above 1,
   or a zombie;
 - a session, when its own session is unknown;
 - the step's session or group, when the step's pid shows a different or unknown start
-  time.
+  time, or when the leader has already exited and its pid is listed again (reused).
 
 A listing in which some line could not be read, or some session or start time was
 unknown, is said once on stderr, and those processes can be missed.
@@ -130,7 +131,9 @@ time to the second cannot tell two programs apart that got the same pid within o
 second. macOS has no process handle that would close this; Linux has pidfd, which
 ds-worker does not use. The kernel does not reuse a pid while a process group or
 session with that id still exists, which covers the step's own session and group while
-any member is alive, but not a pid listed alone.
+any member is alive, but not a pid listed alone. When processes cannot be listed at all
+(`ps` or perl fails after the leader already exited), ds-worker still sends one blind
+`SIGKILL` to `-leader` to avoid leaking orphan group members (residual risk A6).
 
 How the session id is read differs by system:
 - macOS: `ps` prints 0 for every session, so ds-worker asks `getsid` through perl
@@ -302,8 +305,9 @@ Why these places:
   run waiting for `apply` must not change either.
 
 Network: outbound allows localhost on any port (OpenCode's private server needs it, on
-a port that cannot be chosen), the model port on any host (Seatbelt accepts only `*` or
-`localhost` as a host), and the name resolver. Denied after that: the port of
+a port that cannot be chosen), `REMOTE` (`localhost:<port>` for `localhost`, `127.0.0.1`
+or `[::1]` model endpoints, and `*:<port>` for remote endpoints; Seatbelt accepts only
+`*` or `localhost` as a host), and the name resolver. Denied after that: the port of
 OpenCode's background service, as `opencode service status` names it when the run
 starts, and 49374, its managed port, whatever that command says. The service runs
 outside any sandbox and runs agents for whoever asks on localhost; `GET /session`

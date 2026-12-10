@@ -59,11 +59,18 @@ check "and names the missing model" grep -q '^FAIL  opencode models lists missin
 export DS_MODEL=local/model
 
 healthy
-export DS_MODEL_ENDPOINT=http://127.0.0.1:1/v1
+export DS_MODEL_ENDPOINT="http://127.0.0.1:1/v1?token=sekret"
 touch "$TMP/curl-down"
 run
 check "an unreachable endpoint fails" [ "$RC" -eq 1 ]
-check "and names the endpoint" grep -q '^FAIL  the model server answers at http://127.0.0.1:1/v1' "$TMP/out"
+check "and describes the endpoint without printing the raw URL" \
+  eval 'grep -q "^FAIL  the model server answers (http (loopback, port 1))" "$TMP/out" && ! grep -qF "sekret" "$TMP/out" && ! grep -qF "127.0.0.1:1" "$TMP/out"'
+run --config
+check "--config redacts DS_MODEL_ENDPOINT" \
+  eval 'grep -q "DS_MODEL_ENDPOINT .*(set) .*config file\|DS_MODEL_ENDPOINT .*(set) .*environment" "$TMP/out" && ! grep -qF "sekret" "$TMP/out" && ! grep -qF "127.0.0.1:1" "$TMP/out"'
+DS_MODEL_ENDPOINT="localhost:8000/v1" run
+check "a scheme-less DS_MODEL_ENDPOINT fails URL check without printing it" \
+  eval '[ "$RC" -eq 1 ] && grep -q "^FAIL  the model server endpoint is a valid http:// or https:// URL" "$TMP/out" && ! grep -qF "localhost:8000" "$TMP/out"'
 rm -f "$TMP/curl-down"; unset DS_MODEL_ENDPOINT
 
 run; check "with the sandbox off it says so" grep -qx -- '--    worker sandbox: off' "$TMP/out"

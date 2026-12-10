@@ -45,18 +45,18 @@ function selfOf(rows) {
 function validLeader(leader, self) {
     return Number.isSafeInteger(leader) && leader > 1 && leader !== process.pid && leader !== self?.pgid && leader !== self?.sid;
 }
-export function targets(rows, leader, snapshot) {
+export function targets(rows, leader, snapshot, leaderReused = false) {
     const self = selfOf(rows);
     if (!validLeader(leader, self))
         return [];
     const byPid = new Map(rows.map((row) => [row.pid, row]));
     const first = snapshot.get(leader);
     const current = byPid.get(leader);
-    const reused = first !== undefined && current !== undefined && (current.started === "" || current.started !== first);
+    const reused = leaderReused || (first !== undefined && current !== undefined && (current.started === "" || current.started !== first));
     const bySession = self !== null && self.sid > 0 && !reused;
     const marked = new Set();
     for (const row of rows) {
-        const known = row.started !== "" && snapshot.get(row.pid) === row.started;
+        const known = (!reused || row.pid !== leader) && row.started !== "" && snapshot.get(row.pid) === row.started;
         if ((bySession && row.sid === leader) || (!reused && row.pgid === leader) || known)
             marked.add(row.pid);
     }
@@ -101,8 +101,10 @@ export async function sweep(leader, snapshot, leaderAlive) {
         process.stderr.write(`ds-worker: not stopping anything for ${leader}: not a process ds-worker started\n`);
         return;
     }
+    const isAlive = () => (typeof leaderAlive === "function" ? leaderAlive() : leaderAlive);
     const deadline = performance.now() + 2000;
     let killed = [];
+    let reused = false;
     for (let round = 0;; round += 1) {
         const remaining = deadline - performance.now();
         if (round > 0 && remaining <= 0) {
@@ -122,7 +124,7 @@ export async function sweep(leader, snapshot, leaderAlive) {
                 process.kill(-leader, "SIGKILL");
             }
             catch { }
-            if (leaderAlive) {
+            if (isAlive()) {
                 try {
                     process.kill(leader, "SIGKILL");
                 }
@@ -130,7 +132,11 @@ export async function sweep(leader, snapshot, leaderAlive) {
             }
             return;
         }
-        const left = targets(table.rows, leader, snapshot);
+        if (!isAlive() && table.rows.some((row) => row.pid === leader)) {
+            reused = true;
+            snapshot.delete(leader);
+        }
+        const left = targets(table.rows, leader, snapshot, reused);
         if (left.length === 0)
             return;
         if (round > 0 && performance.now() >= deadline) {

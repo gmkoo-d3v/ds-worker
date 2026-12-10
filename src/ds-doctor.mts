@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KEYS, configPath, loadConfig, setting } from "./config.mts";
-import { authConfig, providerBaseUrl } from "./direct-call.mts";
+import { authConfig, describeEndpoint, endpointPath, parseEndpoint, providerBaseUrl } from "./direct-call.mts";
 import { callerDir, insideFolder, onPath, readIfFile, settle } from "./io.mts";
 import { Interrupted, checkAgent, opencode } from "./opencode-cli.mts";
 import { loadProfile, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
@@ -29,7 +29,8 @@ async function doctor(args: string[]): Promise<number> {
   console.log(`config: ${configPath}`);
   for (const key of KEYS) {
     const { value, source } = setting(key);
-    console.log(`  ${key.padEnd(20)} ${value.padEnd(32)} ${source}`);
+    const shown = key === "DS_MODEL_ENDPOINT" ? (value === "" ? "(unset)" : "(set)") : value;
+    console.log(`  ${key.padEnd(20)} ${shown.padEnd(32)} ${source}`);
   }
   const configText = readIfFile(configPath);
   if (configText !== null) {
@@ -109,12 +110,17 @@ async function doctor(args: string[]): Promise<number> {
         console.log("--    direct: no endpoint configured");
         return;
       }
+      const parsed = parseEndpoint(endpoint);
+      if (parsed === null) {
+        report("the model server endpoint is a valid http:// or https:// URL", false);
+        return;
+      }
       const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
-      const ok = auth !== null && spawnSync("curl", ["-q", "-sSf", "-m", "5", "-K", "-", `${endpoint.replace(/\/$/, "")}/models`], {
+      const ok = auth !== null && spawnSync("curl", ["-q", "--globoff", "-sSf", "-m", "5", "--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "--url", endpointPath(parsed, "models")], {
         input: auth === "" ? "" : `${auth}\n`,
         stdio: ["pipe", "ignore", "ignore"],
       }).status === 0;
-      report(`the model server answers at ${endpoint}`, ok);
+      report(`the model server answers (${describeEndpoint(parsed)})`, ok);
     },
   ];
   if (config.DS_WORKER_SANDBOX === "off") {

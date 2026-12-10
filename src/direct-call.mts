@@ -35,6 +35,33 @@ function fromGlobalFile(provider: string): string {
   return baseUrlIn(doc, provider) ?? "";
 }
 
+export type ParsedEndpoint = { url: URL; scheme: "http" | "https"; loopback: boolean; port: number };
+
+export function parseEndpoint(raw: string): ParsedEndpoint | null {
+  if (raw === "" || /[\r\n\0]/.test(raw)) return null;
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.hostname === "" || url.port === "0") return null;
+  const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  url.hash = "";
+  const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+  return { url, scheme: url.protocol === "https:" ? "https" : "http", loopback, port };
+}
+
+export function endpointPath(parsed: ParsedEndpoint, suffix: string): string {
+  const target = new URL(parsed.url.href);
+  target.hash = "";
+  const base = target.pathname.replace(/\/+$/, "");
+  target.pathname = `${base}/${suffix.replace(/^\/+/, "")}`;
+  return target.href;
+}
+
+export function describeEndpoint(parsed: ParsedEndpoint): string {
+  return `${parsed.scheme} (${parsed.loopback ? "loopback" : "remote"}, port ${parsed.port})`;
+}
+
 export function providerBaseUrl(provider: string, cwd: string): string {
   const config = opencode(["debug", "config", "--standalone"], cwd);
   const chosen = (config.ok ? fromSources(config.stdout, provider) : null) ?? fromGlobalFile(provider);

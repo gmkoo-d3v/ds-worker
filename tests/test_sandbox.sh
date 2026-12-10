@@ -154,6 +154,8 @@ check "and so does one that names no URL" jqe '.servicePort == 49374' "$TMP/path
 if ! curl -s -m 5 -o /dev/null https://example.com; then echo "SKIP no internet for the network checks"; else
   node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://example.com/v1 curl -skf -m 8 -o /dev/null https://example.com >/dev/null 2>&1
   check "the model server's port is reachable, by name" [ $? -eq 0 ]
+  node "$TMP/in.mjs" "$RUN" "$FIX/proj" https://127.0.0.1:443/v1 curl -skf -m 8 -o /dev/null https://example.com >/dev/null 2>&1
+  check "a loopback model endpoint on port 443 does not open external hosts on port 443" [ $? -ne 0 ]
   inside curl -skf -m 8 -o /dev/null https://example.com
   check "another port is not" [ $? -ne 0 ]
   if ! /usr/bin/curl -q -sf -m 8 -o /dev/null https://example.com; then echo "SKIP Apple's curl does not verify example.com here outside the sandbox"; else

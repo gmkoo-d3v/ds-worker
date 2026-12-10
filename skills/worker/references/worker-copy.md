@@ -189,6 +189,11 @@ without `--allow-flagged`:
   code would be applied and run by `node index.js` or `./build.sh` (found in review).
   Decode such a hunk before approving it: `git --git-dir=<run>/private.git cat-file -p
   <work_tree>:<path> | od -c | less`.
+- any new or edited symbolic link (`mode 120000`) whose target text is absolute, escapes
+  the copied root after normalizing with its parent folder, names a `.git*` component, or
+  is not valid UTF-8 (a target whose folded path components include exact `.git`, such as
+  `x/../.Git/hooks/...`, is never applied even with `--allow-flagged`). This inspects
+  the link target text, not a chain of existing symlinks on disk.
 
 Capture puts the path rule and the content rule together in `flagged`. `apply` does not
 trust that list: it recomputes both rules from the trees in `private.git`.
@@ -242,7 +247,7 @@ written:
 - no flagged path, unless `--allow-flagged`;
 - no two paths that fold to the same name, and no file and folder that swap places
   ("apply these by hand");
-- no link with an empty target or a NUL byte;
+- no link with an empty target, a NUL byte, or a target naming `.git`;
 - no parent folder in the user's folder that became a link or a file;
 - no parent folder inside the target that now holds a `.git` entry ("now inside a
   repository of its own"): the copy leaves nested repositories out, so apply must not
@@ -305,7 +310,7 @@ darwin notifications (`com.apple.system.notification_center`) and
 - `(allow file-write* (regex #"^/dev/fd/"))` — `/dev/fd/N` reopens a descriptor the program already holds (`/dev/stdout`, a shell's `>(...)`); the kernel keeps its mode.
 - `(allow network-bind network-inbound (local ip "localhost:*"))` — OpenCode's own server, and servers that tests start, listen on this computer.
 - `(allow network-outbound (remote ip "localhost:*"))` — OpenCode talks to its own server, on a port that cannot be chosen.
-- `(allow network-outbound (remote ip (string-append "*:" (param "PORT"))))` — the model server; Seatbelt accepts only `*` or `localhost` as a host, so this is the port alone.
+- `(allow network-outbound (remote ip (param "REMOTE")))` — the model server (`localhost:<port>` when the configured endpoint is `localhost`, `127.0.0.1` or `[::1]`, and `*:<port>` otherwise); Seatbelt accepts only `*` or `localhost` as a host.
 - `(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))` — name resolution, for an endpoint given by name; the port rule above still decides.
 - `(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))) (with message "ds-worker"))` — OpenCode's background service runs outside any sandbox and runs agents for whoever asks it.
 - `(deny network-outbound (remote ip "localhost:49374") (with message "ds-worker"))` — its managed port, whatever `opencode service status` says.

@@ -53,17 +53,17 @@ function validLeader(leader: number, self: Self | null): boolean {
   return Number.isSafeInteger(leader) && leader > 1 && leader !== process.pid && leader !== self?.pgid && leader !== self?.sid;
 }
 
-export function targets(rows: Row[], leader: number, snapshot: Snapshot): number[] {
+export function targets(rows: Row[], leader: number, snapshot: Snapshot, leaderReused = false): number[] {
   const self = selfOf(rows);
   if (!validLeader(leader, self)) return [];
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const first = snapshot.get(leader);
   const current = byPid.get(leader);
-  const reused = first !== undefined && current !== undefined && (current.started === "" || current.started !== first);
+  const reused = leaderReused || (first !== undefined && current !== undefined && (current.started === "" || current.started !== first));
   const bySession = self !== null && self.sid > 0 && !reused;
   const marked = new Set<number>();
   for (const row of rows) {
-    const known = row.started !== "" && snapshot.get(row.pid) === row.started;
+    const known = (!reused || row.pid !== leader) && row.started !== "" && snapshot.get(row.pid) === row.started;
     if ((bySession && row.sid === leader) || (!reused && row.pgid === leader) || known) marked.add(row.pid);
   }
   const found: number[] = [];
@@ -103,13 +103,15 @@ export function snapshotOf(leader: number): Snapshot {
   return new Map(targets(table.rows, leader, new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""]));
 }
 
-export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boolean): Promise<void> {
+export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boolean | (() => boolean)): Promise<void> {
   if (!validLeader(leader, known)) {
     process.stderr.write(`ds-worker: not stopping anything for ${leader}: not a process ds-worker started\n`);
     return;
   }
+  const isAlive = (): boolean => (typeof leaderAlive === "function" ? leaderAlive() : leaderAlive);
   const deadline = performance.now() + 2000;
   let killed: number[] = [];
+  let reused = false;
   for (let round = 0; ; round += 1) {
     const remaining = deadline - performance.now();
     if (round > 0 && remaining <= 0) {
@@ -125,10 +127,14 @@ export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boo
       if (!warnedList) process.stderr.write("ds-worker: cannot list processes here: check that OpenCode has really stopped\n");
       warnedList = true;
       try { process.kill(-leader, "SIGKILL"); } catch {}
-      if (leaderAlive) { try { process.kill(leader, "SIGKILL"); } catch {} }
+      if (isAlive()) { try { process.kill(leader, "SIGKILL"); } catch {} }
       return;
     }
-    const left = targets(table.rows, leader, snapshot);
+    if (!isAlive() && table.rows.some((row) => row.pid === leader)) {
+      reused = true;
+      snapshot.delete(leader);
+    }
+    const left = targets(table.rows, leader, snapshot, reused);
     if (left.length === 0) return;
     if (round > 0 && performance.now() >= deadline) {
       process.stderr.write(`ds-worker: still running after the stop: ${left.join(" ")}\n`);

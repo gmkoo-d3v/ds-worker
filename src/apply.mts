@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fold, gitRaw, hasExactName, isFlagged, readBlobs, unreadable } from "./capture.mts";
+import { fold, gitRaw, hasExactName, isFlagged, linkRisk, readBlobs, unreadable } from "./capture.mts";
 import { absent, realPath } from "./io.mts";
 import { hasGitEntry, removeRun } from "./isolated-copy.mts";
 
@@ -180,9 +180,12 @@ function preflight(run: string, target: string, allowFlagged: boolean): Plan {
 
   const writes = all.filter((change) => change.after !== null);
   const blobs = readBlobs(gitDir, writes.map((change) => change.after?.oid ?? ""), hash);
-  refuse("links with an empty target or a NUL byte", writes.filter((c) => c.after?.mode === "120000" && ((blobs.get(c.after.oid)?.length ?? 0) === 0 || blobs.get(c.after.oid)?.includes(0))).map((c) => c.path));
+  const links = writes.filter((c) => c.after?.mode === "120000").map((c) => [c.path, blobs.get(c.after?.oid ?? "") ?? Buffer.alloc(0)] as const);
+  refuse("links with an empty target or a NUL byte", links.filter(([, bytes]) => bytes.length === 0 || bytes.includes(0)).map(([path]) => path));
+  const linkRisks = new Map(links.map(([path, bytes]) => [path, linkRisk(path, bytes)] as const));
+  refuse("links targeting .git are never applied", [...linkRisks].filter(([, risk]) => risk === "refuse").map(([path]) => path));
   const hidden = new Set(unreadable(gitDir, base, work, new Map(writes.map((c) => [c.path, blobs.get(c.after?.oid ?? "") ?? Buffer.alloc(0)] as const))));
-  if (!allowFlagged) refuse("flagged paths, applied only with --allow-flagged", paths.filter((path) => isFlagged(path) || hidden.has(path)));
+  if (!allowFlagged) refuse("flagged paths, applied only with --allow-flagged", paths.filter((path) => isFlagged(path) || hidden.has(path) || (linkRisks.get(path) ?? "ok") !== "ok"));
   return { writes, deletes: all.filter((change) => change.after === null), blobs };
 }
 

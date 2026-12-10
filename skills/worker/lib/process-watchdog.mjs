@@ -60,11 +60,17 @@ async function watch(child, outFd, at, limits, cancel) {
     });
     let givenUp = "";
     let failure = null;
+    let stdinError = null;
     try {
         if (at.input !== undefined && child.stdin) {
             child.stdin.on("error", (error) => {
-                if (error.code !== "EPIPE")
-                    throw error;
+                if (error.code !== "EPIPE") {
+                    stdinError = error;
+                    try {
+                        appendFileSync(at.stderr, `${error.message}\n`);
+                    }
+                    catch { }
+                }
             });
             child.stdin.end(at.input);
         }
@@ -73,6 +79,8 @@ async function watch(child, outFd, at, limits, cancel) {
         let beat = start;
         let last = "";
         while (!exit.exited) {
+            if (stdinError !== null)
+                break;
             const size = String(fstatSync(outFd).size);
             const now = performance.now();
             if (size !== last) {
@@ -98,7 +106,7 @@ async function watch(child, outFd, at, limits, cancel) {
         failure = { error };
     }
     if (child.pid !== undefined)
-        await end(child.pid, exit, givenUp !== "" || failure !== null);
+        await end(child.pid, exit, givenUp !== "" || failure !== null || stdinError !== null);
     if (failure !== null)
         throw failure.error;
     if (cancel.aborted)
@@ -107,6 +115,8 @@ async function watch(child, outFd, at, limits, cancel) {
         return { code: 130, givenUp };
     if (givenUp !== "")
         return { code: 124, givenUp };
+    if (stdinError !== null)
+        return { code: 1, givenUp };
     if (exit.failed)
         return { code: 127, givenUp };
     if (exit.signal !== null)
@@ -118,13 +128,17 @@ async function end(pid, exit, forced) {
     if (forced && !exit.exited) {
         snapshot = snapshotOf(pid);
         try {
-            process.kill(pid, "SIGTERM");
+            process.kill(-pid, "SIGTERM");
         }
-        catch { }
+        catch (error) {
+            if (error.code === "EPERM") {
+                process.stderr.write(`ds-worker: could not send SIGTERM to process group ${pid}: EPERM\n`);
+            }
+        }
         for (let i = 0; i < 30 && !exit.exited; i += 1)
             await sleep(100);
     }
-    await sweep(pid, snapshot, !exit.exited);
+    await sweep(pid, snapshot, () => !exit.exited);
     if (!exit.exited)
         await waitAtMost(exit.done, 2000);
     if (!exit.exited)

@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { opencode as runOpencode } from "./opencode-cli.mjs";
-import { providerBaseUrl } from "./direct-call.mjs";
+import { parseEndpoint, providerBaseUrl } from "./direct-call.mjs";
 const LAUNCHER = "/usr/bin/sandbox-exec";
 const PROBE_TIMEOUT = 10000;
 const MANAGED_SERVICE_PORT = 49374;
@@ -58,19 +58,22 @@ function servicePort() {
     return status.ok && Number.isInteger(port) && port > 0 && port < 65536 ? port : MANAGED_SERVICE_PORT;
 }
 export function sandboxPaths(run, endpoint) {
-    const url = new URL(endpoint);
+    const parsed = parseEndpoint(endpoint);
+    if (parsed === null)
+        throw new Error("model endpoint must be an http:// or https:// URL with a valid host and port");
     return {
         work: realpathSync.native(join(run, "work")),
         tmp: realpathSync.native(join(run, "tmp")),
         opencode: realpathSync.native(join(run, "opencode")),
         shims: shims(run),
         run: realpathSync.native(run),
-        modelPort: Number(url.port) || (url.protocol === "https:" ? 443 : 80),
+        modelPort: parsed.port,
+        remote: `${parsed.loopback ? "localhost" : "*"}:${parsed.port}`,
         servicePort: servicePort(),
     };
 }
 export function sandboxCommand(command, paths, profile) {
-    const params = { WORK: paths.work, TMP: paths.tmp, OPENCODE: paths.opencode, PORT: String(paths.modelPort),
+    const params = { WORK: paths.work, TMP: paths.tmp, OPENCODE: paths.opencode, REMOTE: paths.remote,
         SERVICEPORT: String(paths.servicePort) };
     return [LAUNCHER, ...Object.entries(params).flatMap(([key, value]) => ["-D", `${key}=${value}`]), "-p", profile, ...command];
 }

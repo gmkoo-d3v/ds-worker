@@ -129,4 +129,26 @@ else
   echo "NOTE no chflags uchg here: the removal of a temporary file after a failed rename is not tested"
 fi
 
+work 'mkdir -p links && ln -s ../a links/safe && ln -s a inside'
+ds apply "$RUN"
+check "relative symlinks staying inside the folder apply without --allow-flagged" eval '[ "$RC" -eq 0 ] && [ -L links/safe ] && [ -L inside ]'
+
+work 'mkdir -p hooks && ln -s x/../.Git/hooks/post-checkout hooks/h'
+before="$(untouched)"
+ds apply "$RUN" --allow-flagged
+check "a symlink targeting .git (even via .. or mixed case) is refused even with --allow-flagged" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "links targeting .git are never applied: hooks/h;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+work 'ln -s /etc/passwd abslink'
+before="$(untouched)"
+ds apply "$RUN"
+check "an absolute symlink target is flagged and refused without --allow-flagged" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "flagged paths, applied only with --allow-flagged: abslink;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+work 'ln -s ../.github/workflows/ci.yml ghlink'
+before="$(untouched)"
+ds apply "$RUN"
+check "a symlink targeting .github is flagged and refused without --allow-flagged" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "flagged paths, applied only with --allow-flagged: ghlink;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
 finish

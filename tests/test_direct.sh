@@ -24,6 +24,15 @@ export DS_MODEL_ENDPOINT=http://stub/v1 STUB_BODY='{"choices":[{"message":{"cont
 ds direct "say hi"
 check "a normal reply is printed and the exit is 0" [ "$OUT" = hello -a "$RC" -eq 0 ]
 check "the request holds the instruction" grep -q 'say hi' "$TMP/request"
+check "curl restricts protocols and passes URL via --url" \
+  eval 'grep -qx -- "--proto" "$TMP/curl.args" && grep -qx -- "=http,https" "$TMP/curl.args" && grep -qx -- "--proto-redir" "$TMP/curl.args" && grep -qx -- "--url" "$TMP/curl.args"'
+DS_MODEL_ENDPOINT="http://127.0.0.1:8080/v1?k=secret_tok#frag" "$SKILL/bin/ds-worker" direct "hi" >/dev/null 2>"$TMP/d.err"
+check "direct preserves query, strips fragment, and hides raw endpoint on stderr" \
+  eval '[ "$(tail -n1 "$TMP/curl.args")" = "http://127.0.0.1:8080/v1/chat/completions?k=secret_tok" ] && grep -q "endpoint=http (loopback, port 8080)" "$TMP/d.err" && ! grep -qF "secret_tok" "$TMP/d.err"'
+for bad_ep in "file:///etc/passwd" "localhost:8000/v1" "http://localhost:0/v1" "--option"; do
+  DS_MODEL_ENDPOINT="$bad_ep" ds direct "hi"
+  check "invalid endpoint $bad_ep is refused with exit 2" eval '[ "$RC" -eq 2 ] && ! grep -qF "$bad_ep" "$TMP/stderr"'
+done
 mkdir "$TMP/t"; TMPDIR="$TMP/t" ds direct "hi"; check "no copy of the request stays in the temp folder" [ -z "$(ls "$TMP/t")" ]
 check "OpenCode was never run" [ ! -e "$TMP/opencode.calls" ]
 check "the request model is model" [ "$(jq -r .model "$TMP/request")" = model ]

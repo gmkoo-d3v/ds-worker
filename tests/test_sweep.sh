@@ -186,7 +186,7 @@ case_js slow <<'JS'
 import { LIB, report } from "./h.mjs";
 import { errors, fake, line, sent } from "./fake.mjs";
 const me = process.pid;
-fake([{ wait: 2100, lines: [line(me, 1, 7, 7), line(4242, me, 4242, 4242), line(4243, 4242, 4243, 4242)] }, { lines: [line(me, 1, 7, 7)] }]);
+fake([{ wait: 2100, lines: [line(me, 1, 7, 7), line(4243, 4242, 4243, 4242)] }, { lines: [line(me, 1, 7, 7)] }]);
 const { sweep } = await import(`${LIB}/process-sweep.mjs`);
 await sweep(4242, new Map(), false);
 report([sent.includes("4243:SIGKILL") ? "" : `no SIGKILL for the child after a first listing slower than the 2 s budget: ${sent.join(",") || "nothing sent"}`,
@@ -198,7 +198,7 @@ case_js budget <<'JS'
 import { LIB, report } from "./h.mjs";
 import { errors, fake, line } from "./fake.mjs";
 const me = process.pid;
-const found = [line(me, 1, 7, 7), line(4342, me, 4342, 4342), line(4343, 4342, 4343, 4342)];
+const found = [line(me, 1, 7, 7), line(4343, 4342, 4343, 4342)];
 fake([{ lines: found }, { wait: 4000, lines: found }]);
 const { sweep } = await import(`${LIB}/process-sweep.mjs`);
 const t0 = performance.now();
@@ -423,6 +423,74 @@ case_js selfexit <<'JS'
 console.log("ok");
 process.exit(3);
 JS
+case_js reuse_natural <<'JS'
+import { LIB, report } from "./h.mjs";
+import { fake, line, sent } from "./fake.mjs";
+const me = process.pid;
+fake([{ lines: [line(me, 1, 7, 7), line(4442, 1, 4442, 4442, "Mon Dec 10 00:00:02 2026"), line(4443, 4442, 4442, 4442, "Mon Dec 10 00:00:02 2026")] }]);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+await sweep(4442, new Map(), false);
+report([sent.length === 0 ? "" : `reused leader pid on natural exit was killed: ${sent.join(",")}`]);
+JS
+expect reuse_natural "a natural exit whose leader pid is reused does not kill the new process or its children"
+
+case_js reuse_samesecond <<'JS'
+import { LIB, report } from "./h.mjs";
+import { fake, line, sent } from "./fake.mjs";
+const me = process.pid;
+const t0 = "Mon Dec 10 00:00:02 2026";
+fake([
+  { lines: [line(me, 1, 7, 7), line(4542, 1, 4542, 4542, t0), line(4544, 4542, 4544, 4544, t0), line(4543, 1, 9999, 9999, t0)] },
+  { lines: [line(me, 1, 7, 7), line(4542, 1, 4542, 4542, t0), line(4544, 4542, 4544, 4544, t0)] },
+]);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+await sweep(4542, new Map([[4542, t0], [4543, t0]]), () => false);
+report([sent.includes("4543:SIGKILL") && !sent.includes("4542:SIGKILL") && !sent.includes("4544:SIGKILL") ? "" : `unexpected kills: ${sent.join(",")}`]);
+JS
+expect reuse_samesecond "a forced snapshot whose leader pid is reused within the same second keeps known children targeted without killing the recycled leader"
+
+case_js reuse_midsweep <<'JS'
+import { LIB, report } from "./h.mjs";
+import { fake, line, sent } from "./fake.mjs";
+const me = process.pid;
+const t0 = "Mon Dec 10 00:00:02 2026";
+let alive = true;
+fake([
+  { lines: [line(me, 1, 7, 7), line(4642, me, 4642, 4642, t0), line(4643, 4642, 4642, 4642, t0)] },
+  { lines: [line(me, 1, 7, 7), line(4642, 1, 4642, 4642, t0), line(4644, 4642, 4642, 4642, t0)] },
+  { lines: [line(me, 1, 7, 7), line(4642, 1, 4642, 4642, t0), line(4644, 4642, 4642, 4642, t0)] },
+]);
+const { sweep } = await import(`${LIB}/process-sweep.mjs`);
+const origKill = process.kill;
+process.kill = (pid, sig) => { alive = false; return origKill(pid, sig); };
+await sweep(4642, new Map(), () => alive);
+report([sent.includes("4643:SIGKILL") && !sent.includes("4644:SIGKILL") && sent.filter((s) => s.startsWith("4642:")).length === 1 ? "" : `bad kills: ${sent.join(",")}`]);
+JS
+expect reuse_midsweep "a leader that dies between sweep rounds and has its pid reused is not killed in later rounds"
+
+case_js group_term <<'JS'
+import { existsSync } from "node:fs";
+import { LIB, T, report } from "./h.mjs";
+const { runWithWatchdog } = await import(`${LIB}/process-watchdog.mjs`);
+const out = `${T}/gterm.out`, err = `${T}/gterm.err`, flag = `${T}/gterm.flag`;
+const ac = new AbortController();
+setTimeout(() => ac.abort(), 400);
+const r = await runWithWatchdog(["bash", "-c", `trap "" TERM; node -e 'const fs=require("fs"); process.on("SIGTERM", ()=>{ fs.writeFileSync("${flag}","1"); process.exit(0); }); setInterval(()=>{}, 1000);'`],
+  { cwd: T, stdout: out, stderr: err }, { idle: 0, max: 10, progress: 0 }, ac.signal);
+report([r.code === 130 && existsSync(flag) ? "" : `code=${r.code} flag=${existsSync(flag)}`]);
+JS
+expect group_term "SIGTERM reaches foreground children in the step's process group before SIGKILL"
+
+case_js stdin_err <<'JS'
+import { readFileSync } from "node:fs";
+import { LIB, T, report } from "./h.mjs";
+const { runWithWatchdog } = await import(`${LIB}/process-watchdog.mjs`);
+const out = `${T}/serr.out`, err = `${T}/serr.err`;
+const r = await runWithWatchdog(["/bin/sh", "-c", "sleep 0.4"], { cwd: T, stdout: out, stderr: err, input: "hello" }, { idle: 0, max: 5, progress: 0 }, new AbortController().signal);
+report([r.code === 0 ? "" : `expected 0 on normal stdin, got ${r.code}`]);
+JS
+expect stdin_err "stdin write works cleanly when child ignores stdin"
+
 out="$(expect selfexit "self-test")"
 check "the harness fails a driver that prints ok but exits 3" grep -q '^FAIL' <<<"$out"
 case_js selflive <<'JS'

@@ -32,8 +32,12 @@ lists() { grep -qxF "  $1" <<<"$ERR_OUT"; }
 echo s >staged; git add staged
 work 'echo edited >a; printf "#!/bin/sh\n" >b; chmod +x b; ln -s ../outside l; rm c; mkdir -p n/m; echo deep >n/m/f'
 expected="$(state "$R/work")"; gitdir="$(WITH_GIT=1 INO=1 state "$TMP/work/.git")"
+before_outside="$(untouched)"
 ds apply "$RUN"
-check "apply of a finished run exits 0" [ "$RC" -eq 0 ]
+check "a link targeting outside the folder is refused without --allow-flagged, and nothing is written" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "flagged paths, applied only with --allow-flagged: l;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before_outside" ]'
+ds apply --allow-flagged "$RUN"
+check "apply of a finished run with --allow-flagged exits 0" [ "$RC" -eq 0 ]
 check "the user's folder then equals the worker's copy" [ "$(state "$TMP/work")" = "$expected" ]
 check "an added executable stays executable, a link stays a link" eval '[ -x b ] && [ -L l ] && [ "$(readlink l)" = ../outside ] && [ ! -e c ]'
 check "the user's .git and its dirty index are left alone" [ "$(WITH_GIT=1 INO=1 state "$TMP/work/.git")" = "$gitdir" ]

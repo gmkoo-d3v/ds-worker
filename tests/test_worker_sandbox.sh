@@ -103,14 +103,19 @@ check "for --verify too, and its log keeps the reason" \
 
 # The model's port: from OpenCode's own view of its settings, read in the user's folder before the worker runs.
 rm -f "$TMP/sandbox-args"; NODE_OPTIONS="--require $HOOK" ds worker --quiet x
-check "the worker's port is the provider's, not DS_MODEL_ENDPOINT's" jqe -s 'any(.[]; index("PORT=8888") != null)' "$TMP/sandbox-args"
+check "the worker's REMOTE uses localhost for loopback endpoint, not DS_MODEL_ENDPOINT" \
+  jqe -s 'any(.[]; index("REMOTE=localhost:8888") != null) and all(.[]; index("REMOTE=*:8888") == null)' "$TMP/sandbox-args"
 export STUB_CONFIG='[{"type": "document", "path": "/g/opencode.jsonc", "info": {"providers": {"local": {"settings": {"baseURL": "http://127.0.0.1:7777/v1"}}}}},
   {"type": "document", "path": "/p/opencode.json", "info": {"provider": {"local": {"options": {"baseURL": "{env:LLM_URL}"}}}}}]'
 rm -f "$TMP/sandbox-args" "$TMP/config.cwd"; LLM_URL=http://127.0.0.1:9999/v1 NODE_OPTIONS="--require $HOOK" ds worker --json --quiet x
-check "the port comes from opencode debug config, {env:...} expanded" jqe -s \
-  'any(.[]; index("PORT=9999") != null) and all(.[]; index("PORT=7777") == null and index("PORT=8888") == null)' "$TMP/sandbox-args"
+check "REMOTE comes from opencode debug config, {env:...} expanded" jqe -s \
+  'any(.[]; index("REMOTE=localhost:9999") != null) and all(.[]; index("REMOTE=localhost:7777") == null and index("REMOTE=localhost:8888") == null)' "$TMP/sandbox-args"
 check "which ran in the user's own folder, outside the sandbox" eval \
   '[ "$(cat "$TMP/config.cwd")" = "$BOX/work" ] && ! jq -se "any(.[]; index(\"config\") != null)" "$TMP/sandbox-args" >/dev/null'
+export STUB_CONFIG='[{"type": "document", "path": "/p/opencode.json", "info": {"providers": {"local": {"settings": {"baseURL": "localhost:8000/v1"}}}}}]'
+ds worker --json --quiet x
+check "a scheme-less model URL fails closed with exit 3 (sandbox cannot be applied)" \
+  eval '[ "$RC" -eq 3 ] && grep -qF "the worker sandbox could not be applied" "$TMP/stderr"'
 unset STUB_CONFIG
 
 # OpenCode's background service: when `opencode service status` fails, its managed port 49374 is the one closed.

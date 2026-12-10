@@ -58,6 +58,28 @@ export function fold(name: string): string {
   throw new Error(`a name does not settle under case folding: ${JSON.stringify(name)}`);
 }
 
+export type LinkRisk = "refuse" | "flag" | "ok";
+
+export function linkRisk(path: string, target: Buffer): LinkRisk {
+  const text = target.toString("utf8");
+  const validUtf8 = Buffer.from(text, "utf8").equals(target);
+  const rawParts = text.split("/");
+  if (rawParts.some((part) => fold(part) === ".git")) return "refuse";
+  if (!validUtf8 || text.startsWith("/")) return "flag";
+  if (rawParts.some((part) => fold(part).startsWith(".git"))) return "flag";
+  const stack = path.includes("/") ? path.split("/").slice(0, -1) : [];
+  for (const part of rawParts) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (stack.length === 0) return "flag";
+      stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack.some((part) => fold(part).startsWith(".git")) ? "flag" : "ok";
+}
+
 export function isFlagged(path: string): boolean {
   const parts = path.split("/").map(fold);
   if (FLAGGED_NAMES.has(parts[parts.length - 1] ?? "")) return true;
@@ -235,13 +257,19 @@ export function capture(run: string, before: Scan, excludedAtCopy: Excluded[], i
   const blobs = readBlobs(gitDir, [...oids.values()]);
   const written = new Map([...oids].map(([path, oid]) => [path, blobs.get(oid) ?? Buffer.alloc(0)] as const));
   const hidden = new Set(unreadable(gitDir, baseSide.tree, workSide.tree, written));
+  const riskyLink = (path: string): boolean => {
+    const entry = workEntries.get(path);
+    if (entry === undefined || !entry.startsWith("120000 ")) return false;
+    const bytes = written.get(path);
+    return bytes === undefined || linkRisk(path, bytes) !== "ok";
+  };
   const patchBytes = must(gitDir, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", baseSide.tree, workSide.tree]);
   const patch = join(root, "change.patch");
   writeFileSync(patch, patchBytes, { mode: 0o600 });
   return {
     changed,
     excluded,
-    flagged: changed.filter((path) => isFlagged(path) || hidden.has(path)),
+    flagged: changed.filter((path) => isFlagged(path) || hidden.has(path) || riskyLink(path)),
     ignored,
     patch,
     sha256: createHash("sha256").update(patchBytes).digest("hex"),

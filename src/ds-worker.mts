@@ -6,7 +6,7 @@ import { capture, fold } from "./capture.mts";
 import type { Capture } from "./capture.mts";
 import { configPath, loadConfig } from "./config.mts";
 import type { Key } from "./config.mts";
-import { authConfig, directRequest, parseReply, providerBaseUrl } from "./direct-call.mts";
+import { authConfig, describeEndpoint, directRequest, endpointPath, parseEndpoint, parseReply, providerBaseUrl } from "./direct-call.mts";
 import { callerDir, headLines, insideFolder, onPath, readIfFile, settle, tailLines } from "./io.mts";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mts";
 import type { Excluded, PreparedRun } from "./isolated-copy.mts";
@@ -295,6 +295,10 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
   if (endpoint === "") {
     throw new Refusal(`direct: set DS_MODEL_ENDPOINT, or a baseURL for provider '${provider}' in opencode.jsonc`);
   }
+  const parsedEndpoint = parseEndpoint(endpoint);
+  if (parsedEndpoint === null) {
+    throw new Refusal("direct: model endpoint must be an http:// or https:// URL with a valid host and port");
+  }
   const auth = authConfig(options.config.DS_MODEL_API_KEY_ENV);
   if (auth === null) {
     throw new Refusal(`direct: DS_MODEL_API_KEY_ENV names '${options.config.DS_MODEL_API_KEY_ENV}', which is unset or not a variable name`);
@@ -306,12 +310,12 @@ async function runDirect(options: Options, logs: { log: string; raw: string; err
     }
     const request = join(dir, "request");
     writeFileSync(request, directRequest(modelId, options.prompt, options.files), { mode: 0o600 });
-    if (!options.quiet) process.stderr.write(`ds-worker: role=direct model=${model} endpoint=${endpoint} raw_log=${logs.raw}\n`);
+    if (!options.quiet) process.stderr.write(`ds-worker: role=direct model=${model} endpoint=${describeEndpoint(parsedEndpoint)} raw_log=${logs.raw}\n`);
     writeFileSync(logs.raw, "", { flag: "wx", mode: 0o600 });
     const httpFile = `${logs.log}.http`;
     await start();
     const run = await runWithWatchdog(
-      ["curl", "-q", "-gsS", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, `${endpoint.replace(/\/$/, "")}/chat/completions`],
+      ["curl", "-q", "--globoff", "-sS", "--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, "--url", endpointPath(parsedEndpoint, "chat/completions")],
       { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` },
       { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress },
       cancel.signal,
