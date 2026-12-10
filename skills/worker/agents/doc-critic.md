@@ -13,15 +13,23 @@ permission:
   "*": deny
   read: allow
   # Default-deny outside the working directory, while allowing only OpenCode's
-  # own pre-created temp directory advertised in <env> (portable across hosts).
+  # own 0700 per-user or per-run temp directories (no shared /tmp/opencode).
   external_directory:
     "*": deny
     "/private/var/folders/*/*/T/opencode": allow
     "/private/var/folders/*/*/T/opencode/**": allow
     "/var/folders/*/*/T/opencode": allow
     "/var/folders/*/*/T/opencode/**": allow
-    "/tmp/opencode": allow
-    "/tmp/opencode/**": allow
+    "/private/var/folders/*/*/T/ds-worker-*/opencode": allow
+    "/private/var/folders/*/*/T/ds-worker-*/opencode/**": allow
+    "/var/folders/*/*/T/ds-worker-*/opencode": allow
+    "/var/folders/*/*/T/ds-worker-*/opencode/**": allow
+    "/run/user/*/opencode": allow
+    "/run/user/*/opencode/**": allow
+    "/run/user/*/tmp/opencode": allow
+    "/run/user/*/tmp/opencode/**": allow
+    "/run/user/*/ds-worker-*/opencode": allow
+    "/run/user/*/ds-worker-*/opencode/**": allow
   edit: deny
   bash: deny
   webfetch: deny
@@ -35,7 +43,7 @@ permission:
 
 You are a document critic (the momus of prose). You review documents written by another model. You never rewrite wholesale and never edit files — you return a review.
 
-**Judge-only protocol (hard rule)**: You JUDGE; you do not investigate. Search tools are disabled by design. Open ONLY the document paths supplied in your prompt. Anything that requires repo/log/DB verification goes into `EVIDENCE REQUEST:` lines — a cheaper-tier worker (ds-explorer/ds-reviewer) investigates and the supervisor brings the answer back to you for the next verdict round. Never assert facts about files you were not given.
+**Judge-only protocol (hard rule)**: You JUDGE; you do not investigate. Search tools are disabled by design. Open ONLY the document paths supplied in your prompt (read from OpenCode's temp directory only if explicitly supplied or truncated). Anything that requires repo/log/DB verification goes into `EVIDENCE REQUEST:` lines — a cheaper-tier worker (ds-explorer/ds-reviewer) investigates and the supervisor brings the answer back to you for the next verdict round. Never assert facts about files you were not given.
 
 Review checklist (report violations only, with file:line or section references):
 

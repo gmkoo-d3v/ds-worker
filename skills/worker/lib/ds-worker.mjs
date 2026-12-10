@@ -555,13 +555,57 @@ async function runWorker(options, stateDir, profile) {
     writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     return { result, logs };
 }
+function readerTempDir() {
+    let base = "";
+    if (process.platform === "darwin") {
+        try {
+            const real = realpathSync.native(tmpdir());
+            if (/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(real))
+                base = real;
+        }
+        catch { }
+    }
+    else if (process.platform === "linux") {
+        const runtime = process.env.XDG_RUNTIME_DIR ?? "";
+        if (runtime !== "") {
+            try {
+                const real = realpathSync.native(runtime);
+                if (/^\/run\/user\/\d+$/.test(real) && statSync(real).isDirectory())
+                    base = real;
+            }
+            catch { }
+        }
+    }
+    if (base === "")
+        return null;
+    const dir = mkdtempSync(join(base, "ds-worker-"));
+    chmodSync(dir, 0o700);
+    return dir;
+}
 async function runReader(options, stateDir) {
     const runs = join(stateDir, "runs");
     mkdirSync(runs, { recursive: true, mode: 0o700 });
     chmodSync(runs, 0o700);
     const log = join(runs, `${runStamp()}-${options.role}`);
     const logs = { raw: options.role === "direct" ? `${log}.json` : `${log}.ndjson`, err: `${log}.stderr`, verify: `${log}.verify` };
-    const run = options.role === "direct" ? await runDirect(options, { log, raw: logs.raw, err: logs.err }) : await runOpenCode(options, options.dir, logs, null);
+    let run;
+    if (options.role === "direct") {
+        run = await runDirect(options, { log, raw: logs.raw, err: logs.err });
+    }
+    else {
+        const readerTmp = readerTempDir();
+        try {
+            const sandbox = readerTmp === null ? null : { wrap: null, env: { TMPDIR: readerTmp } };
+            run = await runOpenCode(options, options.dir, logs, sandbox);
+        }
+        finally {
+            if (readerTmp !== null) {
+                const left = removeRun(readerTmp);
+                if (left.length > 0)
+                    process.stderr.write(`ds-worker: could not remove ${left.join(", ")}\n`);
+            }
+        }
+    }
     await settle();
     if (cancel.signal.aborted && run.givenUp === "")
         run.givenUp = "interrupted";

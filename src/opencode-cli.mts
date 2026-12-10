@@ -122,21 +122,22 @@ export async function checkAgent(agent: string, dir: string, access: "read-only"
   return oversized ? OVERSIZED : verdict(found, access);
 }
 
-const ALLOWED_EXTERNAL_DIRS = new Set<unknown>([
+export const ALLOWED_EXTERNAL_DIRS = new Set<string>([
   "/private/var/folders/*/*/T/opencode",
   "/private/var/folders/*/*/T/opencode/**",
   "/var/folders/*/*/T/opencode",
   "/var/folders/*/*/T/opencode/**",
-  "/tmp/opencode",
-  "/tmp/opencode/**",
+  "/private/var/folders/*/*/T/ds-worker-*/opencode",
+  "/private/var/folders/*/*/T/ds-worker-*/opencode/**",
+  "/var/folders/*/*/T/ds-worker-*/opencode",
+  "/var/folders/*/*/T/ds-worker-*/opencode/**",
+  "/run/user/*/opencode",
+  "/run/user/*/opencode/**",
+  "/run/user/*/tmp/opencode",
+  "/run/user/*/tmp/opencode/**",
+  "/run/user/*/ds-worker-*/opencode",
+  "/run/user/*/ds-worker-*/opencode/**",
 ]);
-
-function allowedRule(rule: unknown, tools: unknown[]): boolean {
-  if (at(rule, "effect") === "deny") return true;
-  const action = at(rule, "action");
-  if (tools.includes(action)) return true;
-  return action === "external_directory" && ALLOWED_EXTERNAL_DIRS.has(at(rule, "resource"));
-}
 
 export function verdict(found: Agent[], access: "read-only" | "write"): string {
   const tools: unknown[] = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
@@ -154,7 +155,23 @@ export function verdict(found: Agent[], access: "read-only" | "write"): string {
     return "has malformed permissions in `opencode debug agents` (run install.sh)";
   }
   const deny = rules.map((rule) => at(rule, "action") === "*" && at(rule, "resource") === "*" && at(rule, "effect") === "deny").lastIndexOf(true);
-  const extra = rules.slice(deny + 1).filter((rule) => !allowedRule(rule, tools));
+  let extDenied = false;
+  const extra: (Permission | null)[] = [];
+  for (const rule of rules.slice(deny + 1)) {
+    const effect = at(rule, "effect");
+    const action = at(rule, "action");
+    const resource = at(rule, "resource");
+    if (effect === "deny") {
+      if (action === "external_directory" && resource === "*") extDenied = true;
+      continue;
+    }
+    if (tools.includes(action)) continue;
+    if (access === "read-only" && extDenied && action === "external_directory" && effect === "allow"
+      && typeof resource === "string" && ALLOWED_EXTERNAL_DIRS.has(resource)) {
+      continue;
+    }
+    extra.push(rule);
+  }
   return deny >= 0 && extra.length === 0
     ? "ok"
     : "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)";

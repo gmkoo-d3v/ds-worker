@@ -11,24 +11,40 @@ permission:
   edit: deny
   bash: deny
   read: allow
-  glob: allow
+  glob:
+    "*": allow
+    "/private/var/folders/**": deny
+    "/var/folders/**": deny
+    "/run/user/**": deny
   grep: allow
-  list: allow
+  list:
+    "*": allow
+    "/private/var/folders/**": deny
+    "/var/folders/**": deny
+    "/run/user/**": deny
   lsp: allow
   task: deny
   skill: deny
   webfetch: deny
   websearch: deny
   # Default-deny outside the working directory, while allowing only OpenCode's
-  # own pre-created temp directory advertised in <env> (portable across hosts).
+  # own 0700 per-user or per-run temp directories (no shared /tmp/opencode).
   external_directory:
     "*": deny
     "/private/var/folders/*/*/T/opencode": allow
     "/private/var/folders/*/*/T/opencode/**": allow
     "/var/folders/*/*/T/opencode": allow
     "/var/folders/*/*/T/opencode/**": allow
-    "/tmp/opencode": allow
-    "/tmp/opencode/**": allow
+    "/private/var/folders/*/*/T/ds-worker-*/opencode": allow
+    "/private/var/folders/*/*/T/ds-worker-*/opencode/**": allow
+    "/var/folders/*/*/T/ds-worker-*/opencode": allow
+    "/var/folders/*/*/T/ds-worker-*/opencode/**": allow
+    "/run/user/*/opencode": allow
+    "/run/user/*/opencode/**": allow
+    "/run/user/*/tmp/opencode": allow
+    "/run/user/*/tmp/opencode/**": allow
+    "/run/user/*/ds-worker-*/opencode": allow
+    "/run/user/*/ds-worker-*/opencode/**": allow
   # MCP tools sit outside every native permission above. `bash: deny` does not
   # stop serena_execute_shell_command and `edit: deny` does not stop
   # serena_replace_symbol_body — measured on opencode 1.18.18, where an
@@ -64,6 +80,8 @@ and you do not approve. The supervisor decides what happens next.
 6. Answer in the language the request was written in.
 7. Your steps are limited. Stop searching in time to write the report, and list what
    you did not cover under INSUFFICIENT. Never end on a tool call.
+8. Prefer the working directory; read from OpenCode's temp directory only when a
+   truncated tool output or the delegating supervisor explicitly points you there.
 
 ## Required output format
 

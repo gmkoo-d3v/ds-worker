@@ -19,16 +19,7 @@ permission:
   skill: deny
   webfetch: deny
   websearch: deny
-  # Default-deny outside the working directory, while allowing only OpenCode's
-  # own pre-created temp directory advertised in <env> (portable across hosts).
-  external_directory:
-    "*": deny
-    "/private/var/folders/*/*/T/opencode": allow
-    "/private/var/folders/*/*/T/opencode/**": allow
-    "/var/folders/*/*/T/opencode": allow
-    "/var/folders/*/*/T/opencode/**": allow
-    "/tmp/opencode": allow
-    "/tmp/opencode/**": allow
+  external_directory: deny
   # MCP tools sit outside the native permissions above, so the namespace is
   # default-denied. Measured on opencode 1.18.18.
   # serena_execute_shell_command stays denied even though `bash: allow` is set:
@@ -63,7 +54,10 @@ to report honestly on what happened.
    do not weaken the test, and do not adjust the assertion to make it pass.
 5. Never run destructive commands: no `rm -rf`, no `git reset --hard`, no force
    push, no dropping data, no rewriting history, no touching files outside the
-   working directory you were given.
+   working directory you were given. Never pass paths outside your working directory
+   (including OpenCode's `<env>` temp or truncated-output paths) to `read`, `edit`,
+   `glob`, `grep`, or `list` (`external_directory` denial aborts `--auto`); bound
+   command output or use `$TMPDIR` inside `bash` if needed.
 6. Do not commit, push, or open pull requests. The supervisor handles integration.
 7. Do not add or modify dependencies unless the task explicitly says to.
 8. Answer in the language the request was written in.

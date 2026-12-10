@@ -79,15 +79,21 @@ applied", not exit 2 "is not listed": the sandbox, not the agent, is what failed
 
 The agent is usable only when, after the last deny-everything rule
 (`action:"*"`, `resource:"*"`, `effect:"deny"`), the allowed actions are within the
-role's set: `read`, `glob`, `grep`, `list`, `lsp` (plus `edit`, `shell` for the
-writing role), or `external_directory` limited strictly to OpenCode's 6 portable
-temp-dir patterns (`/private/var/folders/*/*/T/opencode`,
-`/private/var/folders/*/*/T/opencode/**`, `/var/folders/*/*/T/opencode`,
-`/var/folders/*/*/T/opencode/**`, `/tmp/opencode`, `/tmp/opencode/**`). Any other
-`external_directory` allow (such as `*` or `/tmp/**`) or extra action is refused.
-Otherwise ds-worker refuses to start. OpenCode can silently replace an unusable
-agent with the unrestricted default one, and a project can redefine an agent of the
-same name.
+role's set: `read`, `glob`, `grep`, `list`, `lsp` (plus `edit`, `shell` for `ds-worker`).
+`ds-worker` (`write`) requires `external_directory: deny` with zero external allows.
+Read-only roles (`ds-explorer`, `ds-reviewer`, `doc-critic`) allow `external_directory`
+after `"*": deny` **only** for `0700` per-UID / per-run OpenCode temp-dir patterns
+(`/private/var/folders/*/*/T/opencode{,/**}`, `/var/folders/*/*/T/opencode{,/**}`,
+`/private/var/folders/*/*/T/ds-worker-*/opencode{,/**}`,
+`/var/folders/*/*/T/ds-worker-*/opencode{,/**}`, `/run/user/*/opencode{,/**}`,
+`/run/user/*/tmp/opencode{,/**}`, `/run/user/*/ds-worker-*/opencode{,/**}` — never
+world-writable `/tmp/opencode`), while `ds-explorer` and `ds-reviewer` deny
+external `list`/`glob` enumeration on those prefixes and `ds-worker` CLI injects an
+isolated per-run `0700` `TMPDIR` for read-only runs when running under a standard
+`0700` temp parent. Any other `external_directory` allow (such as `*` or `/tmp/**`)
+or extra action is refused. Otherwise ds-worker refuses to start. OpenCode can
+silently replace an unusable agent with the unrestricted default one, and a project
+can redefine an agent of the same name.
 
 `mode: subagent` cannot be used with `run --agent`; it falls back to the default
 agent. ds-worker refuses such an agent, because the persona and its permissions
