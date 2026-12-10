@@ -76,7 +76,7 @@ function insideGit(path) {
     return path.split("/").some((part) => fold(part) === ".git");
 }
 function readNoFollow(abs) {
-    const fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const fd = openSync(abs, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
         if (!fstatSync(fd).isFile())
             throw new Refused(`${abs} is no longer a regular file`);
@@ -164,7 +164,22 @@ function preflight(run, target, allowFlagged) {
     const folded = new Map();
     for (const path of paths)
         folded.set(fold(path), [...(folded.get(fold(path)) ?? []), path]);
-    refuse("names that differ only in case or Unicode form, apply these by hand", [...folded.values()].filter((same) => same.length > 1).flat());
+    const dirSpellings = new Map();
+    for (const path of paths) {
+        const parts = path.split("/").slice(0, -1);
+        for (let i = 0; i < parts.length; i += 1) {
+            const rawPrefix = parts.slice(0, i + 1).join("/");
+            const key = fold(rawPrefix);
+            const set = dirSpellings.get(key) ?? new Set();
+            set.add(rawPrefix);
+            dirSpellings.set(key, set);
+        }
+    }
+    const dirCollisions = [...dirSpellings.values()].filter((same) => same.size > 1).flatMap((same) => [...same]);
+    refuse("names that differ only in case or Unicode form, apply these by hand", [
+        ...[...folded.values()].filter((same) => same.length > 1).flat(),
+        ...dirCollisions,
+    ]);
     const format = must(gitDir, ["rev-parse", "--show-object-format"]).toString("utf8").trim() === "sha256" ? "sha256" : "sha1";
     const hash = (bytes) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     const changed = [];
@@ -260,7 +275,7 @@ function remove(target, path, written) {
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
-function claim(locks, at, token) {
+function claim(locks, at, token, warnings) {
     const fresh = mkdtempSync(join(locks, ".new-"));
     chmodSync(fresh, 0o700);
     writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
@@ -270,7 +285,9 @@ function claim(locks, at, token) {
         return true;
     }
     catch (error) {
-        removeRun(fresh);
+        const left = removeRun(fresh);
+        if (left.length > 0)
+            warnings.push(`could not remove ${left.join(", ")}`);
         const code = error.code;
         if (code !== "EEXIST" && code !== "ENOTEMPTY")
             throw error;
@@ -287,35 +304,44 @@ function holder(path) {
         throw error;
     }
 }
-function lock(stateDir, key, what) {
+function lock(stateDir, key, what, warnings) {
     const locks = join(stateDir, "locks");
     mkdirSync(locks, { recursive: true, mode: 0o700 });
     chmodSync(locks, 0o700);
     const path = join(locks, createHash("sha256").update(key).digest("hex"));
     const breaker = `${path}.break`;
-    const held = (at) => new Refused(`another apply is running for ${what} (its lock is ${at})`);
+    const held = (at, isBreaker = false) => new Refused(`another apply is running for ${what} (its lock is ${at})${isBreaker ? "; if no apply is running, remove the .break lock by hand" : ""}`);
     const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-        if (claim(locks, path, token))
-            return () => { if (holder(path) === token)
-                removeRun(path); };
+        if (claim(locks, path, token, warnings))
+            return () => {
+                if (holder(path) === token) {
+                    const left = removeRun(path);
+                    if (left.length > 0)
+                        throw new Error(`could not remove ${left.join(", ")}`);
+                }
+            };
         const seen = holder(path);
         if (seen === null)
             continue;
         const pid = Number(seen.split(" ")[0]);
         if (!Number.isInteger(pid) || pid <= 0 || alive(pid))
             throw held(path);
-        if (!claim(locks, breaker, token))
-            throw held(breaker);
+        if (!claim(locks, breaker, token, warnings))
+            throw held(breaker, true);
         try {
             if (holder(path) === seen) {
                 const stale = join(locks, `.stale-${randomBytes(8).toString("hex")}`);
                 renameSync(path, stale);
-                removeRun(stale);
+                const left = removeRun(stale);
+                if (left.length > 0)
+                    warnings.push(`could not remove ${left.join(", ")}`);
             }
         }
         finally {
-            removeRun(breaker);
+            const left = removeRun(breaker);
+            if (left.length > 0)
+                warnings.push(`could not remove ${left.join(", ")}`);
         }
     }
     throw held(path);
@@ -331,11 +357,12 @@ function alive(pid) {
 }
 export function applyRun(run, target, allowFlagged, stateDir) {
     const releases = [];
+    const warnings = [];
     let result;
     try {
         if (stateDir !== undefined) {
-            releases.push(lock(stateDir, realPath(target) ?? target, target));
-            releases.push(lock(stateDir, realPath(run) ?? run, run));
+            releases.push(lock(stateDir, realPath(target) ?? target, target, warnings));
+            releases.push(lock(stateDir, realPath(run) ?? run, run, warnings));
         }
         result = applyLocked(run, target, allowFlagged);
     }
@@ -351,7 +378,11 @@ export function applyRun(run, target, allowFlagged, stateDir) {
             stuck.push(text(error));
         }
     }
-    return stuck.length === 0 ? result : { ...result, message: `${result.message}\nwarning: a lock could not be released: ${stuck.join("; ")}` };
+    const notes = [
+        ...(stuck.length === 0 ? [] : [`warning: a lock could not be released: ${stuck.join("; ")}`]),
+        ...(warnings.length === 0 ? [] : [`warning: lock cleanup left files behind: ${warnings.join("; ")}`]),
+    ];
+    return notes.length === 0 ? result : { ...result, message: `${result.message}\n${notes.join("\n")}` };
 }
 function skipped(run) {
     let ignored;

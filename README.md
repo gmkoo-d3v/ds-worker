@@ -191,7 +191,7 @@ less ~/.local/state/ds-worker/runs/20261206-141502-4242-worker/change.patch
 
 패치 전체를 읽으세요. 요약은 두 종류의 파일도 표시합니다:
 
-- `flagged=`는 더 주의해야 할 파일을 표시합니다. ds-worker는 이름으로 표시합니다. 이런 이름의 파일은 나중에 어떤 도구가 코드를 실행하게 만들 수 있기 때문입니다. 예를 들면 `package.json`, `.github/`, `.vscode/`, `.idea/`, `.claude/`, `CLAUDE.md`, `AGENTS.md`, `.cursor/`, `.devcontainer/`, `.envrc`, `.npmrc`, `opencode.json` 같은 것입니다. 새로 쓰거나 수정한 파일 중 git이 바이너리로 보는 파일도 모두 표시됩니다. 패치가 그 내용을 글자로 보여 주지 못하기 때문입니다. 바이너리 파일은 승인하기 전에 풀어서 확인하세요. 이 목록은 완전하지 않습니다. 평범한 스크립트도 코드를 실행할 수 있습니다.
+- `flagged=`는 더 주의해야 할 파일을 표시합니다. ds-worker는 이름이나 바로가기 대상 경로로 표시합니다. 이런 이름의 파일(`package.json`, `.github/`, `.vscode/`, `.idea/`, `.claude/`, `.codex/`, `.gemini/`, `.agents/`, `CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.cursor/`, `.cursorrules`, `.devcontainer/`, `.devcontainer.json`, `.envrc`, `.npmrc`, `opencode.json`, `opencode.jsonc`, `.yarn/plugins/`, `.cargo/config.toml`, `lefthook*`, `mise*` 등)은 나중에 어떤 도구가 코드를 실행하게 만들 수 있기 때문입니다. 바깥을 가리키는 바로가기와 새로 쓰거나 수정한 파일 중 git이 바이너리로 보는 파일도 모두 표시됩니다. 패치가 그 내용을 글자로 보여 주지 못하기 때문입니다. 바이너리 파일은 승인하기 전에 풀어서 확인하세요. 이 목록은 완전하지 않습니다. 평범한 스크립트도 코드를 실행할 수 있습니다.
 - `ignored (not in the patch, not applied)=`는 내 무시 규칙에 걸리는 파일, 예를 들어 `node_modules/`나 `__pycache__/`를 표시합니다. `--dir`이 git 저장소 안에 있을 때만 이렇게 됩니다. ds-worker는 실행을 시작할 때의 `.gitignore` 파일과 `.git/info/exclude`를 쓰고, 전역 제외 파일(global excludes)은 쓰지 않습니다. 무시된 파일은 절대 반영되지 않습니다.
 
 테스트가 쓴 파일은 무시된 파일이 아니면 패치의 일부입니다. 나머지와 함께 반영됩니다.

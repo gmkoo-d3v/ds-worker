@@ -102,10 +102,14 @@ reason; run it yourself after `apply`.
      outside git has no ignore rules.
    - `flagged`: changed files that make a tool run code later (`package.json`,
      `.git*` such as `.github/` and `.gitattributes`, `.opencode/`, `opencode.json`,
-     `.envrc`, `.vscode/`, `.idea/`, `.claude/`, `.mcp.json`, `.husky/`,
+     `opencode.jsonc`, `.envrc`, `.vscode/`, `.idea/`, `.claude/`, `.codex/`,
+     `.gemini/`, `.agents/`, `.mcp.json`, `.husky/`, `.lefthook*`,
      `.pre-commit-config.yaml`, `.npmrc`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
-     `.cursor/`, `.yarnrc.yml`, `.pnpmfile.cjs`, `mise.toml`, `.mise.toml`,
-     `.devcontainer/`, at any depth), and every file whose new content git shows as
+     `AGENTS.override.md`, `GEMINI.md`, `.cursor/`, `.cursorrules`, `.yarnrc*`,
+     `.yarn/plugins/`, `.yarn/releases/`, `.pnp.*`, `.pnpmfile.*`, `pnpmfile.js`,
+     `pnpm-workspace.yaml`, `.cargo/config*`, `rust-toolchain*`, `bunfig.toml`,
+     `mise*`, `.mise*`, `.config/mise*`, `.devcontainer*`, at any depth), escaping
+     or `.git*` symlink targets, and every written file whose new content git shows as
      binary (a NUL byte): its hunk is a `GIT binary patch` you cannot read. Read each
      one in the patch; decode a binary hunk before you approve it.
    - `excluded`: what was not copied or not captured, with the reason (`.git`,

@@ -85,6 +85,22 @@ ds apply "$RUN"
 check "a run with two names that differ only in case is refused, on any file system" \
   eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand: A, a;" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
 
+work ''; one="$(printf 'one\n' | git --git-dir="$R/private.git" hash-object -w --stdin)"
+tree_dir="$(printf '040000 tree %s\tDir\n040000 tree %s\tdir\n' \
+  "$(printf '100644 blob %s\ta\n' "$one" | git --git-dir="$R/private.git" mktree)" \
+  "$(printf '100644 blob %s\tb\n' "$one" | git --git-dir="$R/private.git" mktree)" \
+  | git --git-dir="$R/private.git" mktree)"
+forge "$tree_dir"; before="$(untouched)"
+ds apply "$RUN"
+check "two new files under folders differing only in case (Dir/a and dir/b) are refused" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "apply these by hand:" <<<"$ERR_OUT" && grep -qF "Dir" <<<"$ERR_OUT" && grep -qF "dir" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+
+work 'mkdir -p Dir && echo a >Dir/a && echo b >Dir/b'
+ds apply "$RUN"
+check "two new files under the same folder spelling (Dir/a and Dir/b) apply cleanly" \
+  eval '[ "$RC" -eq 0 ] && [ -f Dir/a ] && [ -f Dir/b ]'
+rm -rf Dir && git checkout -q -- . 2>/dev/null || true
+
 echo D >Docs
 work 'rm Docs; mkdir docs; echo x >docs/x'; before="$(untouched)"
 ds apply "$RUN"

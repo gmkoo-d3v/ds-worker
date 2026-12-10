@@ -79,8 +79,44 @@ work 'echo breaker >>a'; before="$(untouched)"
 hold "$(lockdir "$TMP/work")" "$dead"; hold "$(lockdir "$TMP/work").break" "$dead"
 ds apply "$RUN"
 check "a stale lock while another apply clears it (its breaker is held): exit 2, nothing written, the breaker named" \
-  eval '[ "$RC" -eq 2 ] && grep -qF "(its lock is $(lockdir "$TMP/work").break)" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+  eval '[ "$RC" -eq 2 ] && grep -qF "(its lock is $(lockdir "$TMP/work").break)" <<<"$ERR_OUT" && grep -qF "remove the .break lock by hand" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
 rm -rf "$(lockdir "$TMP/work")" "$(lockdir "$TMP/work").break"
+
+cat >"$TMP/fail-rmdir.cjs" <<'JS'
+const fs = require("fs"), rmdir = fs.rmdirSync;
+let hit = false;
+fs.rmdirSync = function (p) {
+  if (!hit && String(p).startsWith(process.env.LOCK_DIR)) { hit = true; const e = new Error("EACCES"); e.code = "EACCES"; throw e; }
+  return rmdir.apply(this, arguments);
+};
+require("module").syncBuiltinESMExports();
+JS
+work 'echo leak >>a'
+LOCK_DIR="$(lockdir "$TMP/work")" NODE_OPTIONS="--require $TMP/fail-rmdir.cjs" ds apply "$RUN"
+check "a lock that cannot be removed still exits 0 and warns on stdout" \
+  eval '[ "$RC" -eq 0 ] && grep -qF "warning: a lock could not be released:" <<<"$OUT" && [ "$(tail -1 a)" = leak ]'
+rm -rf "$(lockdir "$TMP/work")"
+git checkout -q -- a
+
+cat >"$TMP/fifo-swap.cjs" <<'JS'
+const fs = require("fs"), { execFileSync } = require("child_process"), lstat = fs.lstatSync;
+let swapped = false;
+fs.lstatSync = function (p) {
+  const st = lstat.apply(this, arguments);
+  if (!swapped && String(p) === process.env.FIFO_TARGET) {
+    swapped = true;
+    fs.unlinkSync(p);
+    execFileSync("mkfifo", [p]);
+  }
+  return st;
+};
+require("module").syncBuiltinESMExports();
+JS
+work 'echo fifo >>a'; before="$(untouched)"
+FIFO_TARGET="$(cd "$TMP/work" && pwd -P)/a" NODE_OPTIONS="--require $TMP/fifo-swap.cjs" ds apply "$RUN"
+check "a file swapped to a FIFO between lstat and open does not hang and is refused with exit 2" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "is no longer a regular file" <<<"$ERR_OUT"'
+rm -f "$TMP/work/a" && git checkout -q -- a
 for n in $(seq 1 256); do printf 'base\n' >"note-$n"; done
 work 'for f in note-*; do echo one >"$f"; done'; one="$RUN"
 work 'for f in note-*; do echo two >"$f"; done'; two="$RUN"

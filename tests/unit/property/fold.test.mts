@@ -17,7 +17,14 @@ test("isFlagged depends only on the folded parts", () => {
 });
 
 test("a name that folds to a flagged name is flagged", () => {
-  const names = ["package.json", ".envrc", "claude.md", "agents.md", ".npmrc", "opencode.json"];
+  const names = [
+    "package.json", ".envrc", "claude.md", "agents.md", "agents.override.md", "gemini.md",
+    ".npmrc", "opencode.json", "opencode.jsonc", ".cursorrules", ".devcontainer.json",
+    ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js",
+    ".pnp.cjs", ".pnp.loader.mjs", "mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml",
+    "rust-toolchain", "rust-toolchain.toml", "bunfig.toml", "pnpm-workspace.yaml",
+    "lefthook.yml", ".lefthook-local.jsonc", "mise.prod.toml",
+  ];
   const variant = fc.tuple(fc.constantFrom(...names), fc.array(fc.boolean(), { maxLength: 16 }), fc.nat(16), fc.constantFrom("", "​", "‌", "﻿", "⁠"))
     .map(([n, upper, at, junk]) => {
       const cased = [...n].map((c, i) => (upper[i] ? c.toUpperCase() : c)).join("");
@@ -62,4 +69,36 @@ test("fold is idempotent on a letter whose case mapping expands, followed by any
 test("sharp s with an accent: the case Astra found", () => {
   const once = fold("ẞ́");
   assert.equal(fold(once), once);
+});
+
+test("expanded flagged directories, multi-segment tool configs, and negative exclusions", () => {
+  const positive = [
+    ".codex/config.toml", "sub/.Codex/hooks.json",
+    ".gemini/settings.json", "nested/.GEMINI/x.md",
+    ".agents/hooks.json", "a/.Agents/rules/r.md",
+    ".lefthook/pre-commit/run.sh", ".lefthook-local/post-merge/x",
+    "mise-tasks/build", ".mise-tasks/deploy",
+    ".yarn/plugins/p.cjs", "web/.Yarn/Releases/yarn.cjs",
+    ".cargo/config", ".cargo/config.toml", "crates/.CARGO/config.toml",
+    ".mise/config.toml", ".mise/config.local.toml",
+    "mise/config.toml", "mise/config.local.toml",
+    ".config/mise/config.toml", ".config/mise/config.local.toml",
+    ".config/mise.toml", ".config/mise.local.toml",
+    "mise/tasks/deploy", ".mise/tasks/test/run.sh", ".config/mise/tasks/lint",
+    ".mise/conf.d/dev.toml", "sub/mise/conf.d/ci.toml", ".config/mise/conf.d/prod.toml",
+    "lefthook.yaml", ".lefthook.toml", "lefthook-local.json", ".mise.staging.toml",
+  ];
+  for (const p of positive) assert.equal(isFlagged(p), true, `expected flagged: ${p}`);
+
+  const negative = [
+    ".yarn/cache/pkg.zip",
+    ".yarn/install-state.gz",
+    ".cargo/registry/index",
+    "docs/plugins/example",
+    "config.toml",
+    "src/tasks/run.ts",
+    ".mise/readme.md",
+    ".mise/conf.d/readme.md",
+  ];
+  for (const p of negative) assert.equal(isFlagged(p), false, `expected NOT flagged: ${p}`);
 });

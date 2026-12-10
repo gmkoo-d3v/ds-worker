@@ -11,9 +11,35 @@ export type Capture = { changed: string[]; excluded: Excluded[]; flagged: string
 type GitOptions = { input?: string | Buffer; env?: Record<string, string>; cwd?: string };
 type Entry = { kind: "file"; mode: string; abs: string } | { kind: "link"; target: Buffer } | { kind: "none" };
 
-const FLAGGED_NAMES = new Set(["opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc",
-  "claude.md", "claude.local.md", "agents.md", ".yarnrc.yml", ".pnpmfile.cjs", "mise.toml", ".mise.toml"]);
-const FLAGGED_DIRS = new Set([".opencode", ".vscode", ".idea", ".claude", ".husky", ".cursor", ".devcontainer"]);
+const FLAGGED_NAMES = new Set([
+  "opencode.json", "opencode.jsonc", ".envrc", "package.json", ".mcp.json", ".pre-commit-config.yaml", ".npmrc",
+  "claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", ".cursorrules", ".devcontainer.json",
+  ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js", ".pnp.cjs", ".pnp.loader.mjs",
+  "mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml", "rust-toolchain", "rust-toolchain.toml",
+  "bunfig.toml", "pnpm-workspace.yaml",
+]);
+const FLAGGED_DIRS = new Set([
+  ".opencode", ".vscode", ".idea", ".claude", ".husky", ".cursor", ".devcontainer",
+  ".codex", ".gemini", ".agents", ".lefthook", ".lefthook-local", "mise-tasks", ".mise-tasks",
+]);
+const FLAGGED_NAME_PATTERNS = [
+  /^\.?lefthook(-local)?\.(yml|yaml|toml|json|jsonc)$/,
+  /^\.?mise\.[a-z0-9._-]+\.toml$/,
+];
+const FLAGGED_DIR_SEQS = [
+  [".yarn", "plugins"], [".yarn", "releases"],
+  [".mise", "tasks"], ["mise", "tasks"], [".config", "mise", "tasks"],
+];
+const FLAGGED_FILE_SEQS = [
+  [".cargo", "config"], [".cargo", "config.toml"],
+  [".mise", "config.toml"], [".mise", "config.local.toml"],
+  ["mise", "config.toml"], ["mise", "config.local.toml"],
+  [".config", "mise", "config.toml"], [".config", "mise", "config.local.toml"],
+  [".config", "mise.toml"], [".config", "mise.local.toml"],
+];
+const FLAGGED_CONFD_SEQS = [
+  [".mise", "conf.d"], ["mise", "conf.d"], [".config", "mise", "conf.d"],
+];
 const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 const ARGS_PER_CALL = 64 * 1024;
 
@@ -80,10 +106,23 @@ export function linkRisk(path: string, target: Buffer): LinkRisk {
   return stack.some((part) => fold(part).startsWith(".git")) ? "flag" : "ok";
 }
 
+function hasSeq(parts: string[], seq: string[]): boolean {
+  return parts.some((_, i) => i + seq.length <= parts.length && seq.every((s, j) => parts[i + j] === s));
+}
+
+function endsWithSeq(parts: string[], seq: string[]): boolean {
+  return parts.length >= seq.length && seq.every((s, i) => parts[parts.length - seq.length + i] === s);
+}
+
 export function isFlagged(path: string): boolean {
   const parts = path.split("/").map(fold);
-  if (FLAGGED_NAMES.has(parts[parts.length - 1] ?? "")) return true;
-  return parts.some((part) => part.startsWith(".git") || FLAGGED_DIRS.has(part));
+  const last = parts[parts.length - 1] ?? "";
+  if (FLAGGED_NAMES.has(last) || FLAGGED_NAME_PATTERNS.some((pattern) => pattern.test(last))) return true;
+  if (parts.some((part) => part.startsWith(".git") || FLAGGED_DIRS.has(part))) return true;
+  if (FLAGGED_DIR_SEQS.some((seq) => hasSeq(parts, seq))) return true;
+  if (FLAGGED_FILE_SEQS.some((seq) => endsWithSeq(parts, seq))) return true;
+  const parents = parts.slice(0, -1);
+  return last.endsWith(".toml") && FLAGGED_CONFD_SEQS.some((seq) => endsWithSeq(parents, seq));
 }
 
 export function hasExactName(names: Map<string, Set<string>>, dir: string, name: string): boolean {

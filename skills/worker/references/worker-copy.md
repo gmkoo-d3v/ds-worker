@@ -176,12 +176,22 @@ fields are null, and `result.json` is still written. Such a run cannot be applie
 without `--allow-flagged`:
 
 - any path component starting with `.git`: `.gitattributes`, `.gitmodules`, `.github/**`;
-- any component named `.opencode`, `.vscode`, `.idea`, `.claude`, `.husky`, `.cursor`
-  or `.devcontainer`;
+- any component named `.opencode`, `.vscode`, `.idea`, `.claude`, `.husky`, `.cursor`,
+  `.devcontainer`, `.codex`, `.gemini`, `.agents`, `.lefthook`, `.lefthook-local`,
+  `mise-tasks` or `.mise-tasks`;
 - a file named `opencode.json`, `opencode.jsonc`, `.envrc`, `.mcp.json`,
   `.pre-commit-config.yaml`, `.npmrc`, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`,
-  `AGENTS.md`, `.yarnrc.yml`, `.pnpmfile.cjs`, `mise.toml` or `.mise.toml`, at any
-  depth (agent instructions, package-manager hooks, tool-version managers and dev
+  `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.cursorrules`, `.devcontainer.json`,
+  `.yarnrc`, `.yarnrc.yml`, `.pnpmfile.cjs`, `.pnpmfile.mjs`, `pnpmfile.js`, `.pnp.cjs`,
+  `.pnp.loader.mjs`, `mise.toml`, `.mise.toml`, `mise.local.toml`, `.mise.local.toml`,
+  `mise.<env>.toml`, `.mise.<env>.toml`, `rust-toolchain`, `rust-toolchain.toml`,
+  `bunfig.toml`, `pnpm-workspace.yaml`, or `lefthook`/`lefthook-local` (with optional
+  leading `.` and `.yml`/`.yaml`/`.toml`/`.json`/`.jsonc`), at any depth;
+- multi-segment tool paths at any depth: `.yarn/plugins/**`, `.yarn/releases/**`,
+  `.cargo/config`, `.cargo/config.toml`, `.mise/config.toml`, `.mise/config.local.toml`,
+  `.mise/tasks/**`, `.mise/conf.d/*.toml` (and the `mise/` and `.config/mise/`
+  equivalents, plus `.config/mise.toml` and `.config/mise.local.toml`);
+  (agent instructions, package-manager hooks, tool-version managers and dev
   containers all make a tool act on their content later);
 - any changed path whose new content contains a NUL byte or that git shows as binary
   (`git diff --numstat` prints `-`), new files included (Ruling 27). One NUL byte turns
@@ -226,8 +236,9 @@ just taken, and two applies then held one target. TLC finds that run in
 state (`tests/test_tla.sh`). The token matters because a pid can be reused: a new apply
 with the dead holder's pid must not lose its lock (`models/ApplyLockPid.cfg` shows how it
 would). Release removes the lock only while it still holds this apply's token. An apply
-that finds the breaker held exits 2 and names it.
-If an apply died while holding the breaker, remove `<lock>.break` by hand. The preflight
+that finds the breaker held exits 2 and names it; a leftover `<lock>.break` blocks
+only stale-lock recovery for that lock (fresh claims proceed without reading it).
+Remove `<lock>.break` by hand only after confirming no `apply` is active. The preflight
 runs while both locks are held, and they are released when apply ends.
 
 Before it writes anything, apply checks the following. Any failure is exit 2 with nothing
