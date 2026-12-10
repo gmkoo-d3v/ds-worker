@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, fileValue } from "./config.mts";
@@ -113,6 +113,7 @@ try {
       die(`unknown option ${arg}`);
     }
   }
+  if (HOME === "") die("HOME is not set");
   for (const tool of ["curl", "git"]) {
     if (!onPath(tool)) die(`${tool} not found on PATH`);
   }
@@ -131,10 +132,11 @@ try {
     copy(source, join(OPENCODE, "skills", "worker", relative(SKILL, source)));
   }
 
-  if (existsSync(configPath) && readIfFile(configPath) === null) die(`${configPath} is not a regular file`);
-  if (!existsSync(configPath)) {
+  const configLstat = lstatSync(configPath, { throwIfNoEntry: false });
+  if (configLstat !== undefined && readIfFile(configPath) === null) die(`${configPath} is not a regular file`);
+  if (configLstat === undefined) {
     mkdirSync(dirname(configPath), { recursive: true });
-    copyFileSync(join(SKILL, "config.example"), configPath);
+    writeFileSync(configPath, readFileSync(join(SKILL, "config.example")), { flag: "wx", mode: 0o600 });
     console.log(`created ${configPath}`);
   }
   for (const key of ["DS_MODEL", "DS_MODEL_CRITIC"] as const) {

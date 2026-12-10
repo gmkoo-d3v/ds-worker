@@ -8,6 +8,7 @@
 # after editing them. A file this repository never contained is backed up first.
 # Afterwards `ds-doctor` checks the result.
 set -euo pipefail
+unset CDPATH
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$(node -p 'parseInt(process.versions.node) >= 18' 2>/dev/null)" = true ] \
   || { printf 'install.sh: Node.js 18 or newer is needed\n' >&2; exit 2; }

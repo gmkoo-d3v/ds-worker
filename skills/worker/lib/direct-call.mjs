@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { asObject, at, jqString, parseJson, readIfFile } from "./io.mjs";
 import { opencode } from "./opencode-cli.mjs";
 function baseUrlIn(doc, provider) {
@@ -90,7 +89,7 @@ const SYSTEM = "You are a read-only analyst working for a supervisor. You have n
 export function directRequest(model, prompt, files) {
     let user = `[supervisor task | role=direct | no tools]\n\n${prompt}`;
     for (const file of files) {
-        user += `\n\n--- attached file: ${file} ---\n\`\`\`\n${readFileSync(file, "utf8")}\n\`\`\``;
+        user += `\n\n--- attached file: ${file.path} ---\n\`\`\`\n${file.content}\n\`\`\``;
     }
     return JSON.stringify({
         model,
@@ -103,7 +102,7 @@ export function directRequest(model, prompt, files) {
 }
 function firstTruthy(...values) {
     for (const value of values) {
-        if (value !== null && value !== undefined && value !== false)
+        if (value !== null && value !== undefined && value !== false && value !== "")
             return value;
     }
     return values[values.length - 1];
@@ -126,11 +125,11 @@ export function parseReply(body, http, curlError) {
     const error = $body.error;
     let errors;
     if (!http.startsWith("2")) {
-        const reason = firstTruthy(asObject(error)?.message, $body.detail, body + curlError);
-        errors = [`HTTP ${http}: ${[...jqString(reason)].slice(0, 500).join("")}`];
+        const reason = firstTruthy(asObject(error)?.message, $body.detail, body + curlError, "error");
+        errors = [`HTTP ${http}: ${[...jqString(reason).slice(0, 1002)].slice(0, 500).join("")}`];
     }
     else if (error !== null && error !== undefined && error !== false) {
-        errors = [jqString(firstTruthy(asObject(error)?.message, error))];
+        errors = [jqString(firstTruthy(asObject(error)?.message, error, "error"))];
     }
     else if (text === "" || finishReason === "length" || finishReason === "content_filter") {
         const shown = finishReason === null || finishReason === undefined || finishReason === false ? "none" : jqString(finishReason);

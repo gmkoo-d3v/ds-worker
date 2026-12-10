@@ -19,7 +19,16 @@ permission:
   skill: deny
   webfetch: deny
   websearch: deny
-  external_directory: deny
+  # Default-deny outside the working directory, while allowing only OpenCode's
+  # own pre-created temp directory advertised in <env> (portable across hosts).
+  external_directory:
+    "*": deny
+    "/private/var/folders/*/*/T/opencode": allow
+    "/private/var/folders/*/*/T/opencode/**": allow
+    "/var/folders/*/*/T/opencode": allow
+    "/var/folders/*/*/T/opencode/**": allow
+    "/tmp/opencode": allow
+    "/tmp/opencode/**": allow
   # MCP tools sit outside the native permissions above, so the namespace is
   # default-denied. Measured on opencode 1.18.18.
   # serena_execute_shell_command stays denied even though `bash: allow` is set:

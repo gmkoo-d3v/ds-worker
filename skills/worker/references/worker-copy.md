@@ -220,9 +220,9 @@ The fold is lowercase, uppercase, lowercase, so that folding twice gives the sam
 a folder (anything with a `/` is taken as a path). The target is the copied root that
 `result.json` names.
 
-First it takes two locks: one for the target folder and one for the run, each an atomic
-`mkdir` of `$DS_STATE_DIR/locks/<sha256 of the realpath>` holding the holder's pid and a
-random token. Only applies that share one `DS_STATE_DIR` and one process-id namespace
+First it takes two locks: one for the target folder and one for the run, each created
+via an atomic `mkdtemp` and `rename` into `$DS_STATE_DIR/locks/<sha256 of the realpath>`
+holding the holder's pid and a random token. Only applies that share one `DS_STATE_DIR` and one process-id namespace
 exclude each other: a stale holder is found by asking the kernel about its pid.
 A second apply on the same folder or run exits 2, "another apply is running for
 <target>", and writes nothing. Reason: two overlapping applies both passed the base

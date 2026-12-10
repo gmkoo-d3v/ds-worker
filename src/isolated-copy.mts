@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { type BigIntStats, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { cleanGitEnv, git } from "./capture.mts";
 import { absent, realPath } from "./io.mts";
@@ -119,40 +120,61 @@ export function runStamp(now: Date = new Date()): string {
 
 function writerRefusal(path: string): boolean {
   const here = normalize(path);
-  const home = process.env.HOME ? realPath(process.env.HOME) ?? "" : "";
+  const rawHome = process.env.HOME || homedir();
+  const home = rawHome ? realPath(rawHome) ?? "" : "";
   return here === "/" || (home !== "" && (home === here || home.startsWith(`${here}/`)));
 }
 
-export function removeRun(path: string): string[] {
+function entryName(entry: string | Buffer): string {
+  return Buffer.isBuffer(entry) ? entry.toString("utf8") : entry;
+}
+
+function joinEntry(dir: string | Buffer, name: Buffer): Buffer {
+  const prefix = Buffer.isBuffer(dir) ? dir : Buffer.from(dir);
+  const sep = prefix.length > 0 && prefix[prefix.length - 1] === 0x2f ? Buffer.alloc(0) : Buffer.from("/");
+  return Buffer.concat([prefix, sep, name]);
+}
+
+function removeEntry(path: string | Buffer): string[] {
   let stat;
   try {
     stat = lstatSync(path);
   } catch (error) {
-    return absent(error) ? [] : [path];
+    return absent(error) ? [] : [entryName(path)];
   }
   if (!stat.isDirectory()) {
     try {
       unlinkSync(path);
       return [];
     } catch (error) {
-      return absent(error) ? [] : [path];
+      return absent(error) ? [] : [entryName(path)];
     }
   }
   try { chmodSync(path, 0o700); } catch {}
-  let names: string[];
+  let names: Buffer[];
   try {
-    names = readdirSync(path);
+    names = readdirSync(path, { encoding: "buffer" });
   } catch {
-    return [path];
+    return [entryName(path)];
   }
-  const left = names.flatMap((name) => removeRun(join(path, name)));
+  const left = names.flatMap((name) => {
+    if (typeof path === "string") {
+      const s = name.toString("utf8");
+      if (Buffer.from(s, "utf8").equals(name)) return removeEntry(join(path, s));
+    }
+    return removeEntry(joinEntry(path, name));
+  });
   if (left.length > 0) return left;
   try {
     rmdirSync(path);
     return [];
   } catch (error) {
-    return absent(error) ? [] : [path];
+    return absent(error) ? [] : [entryName(path)];
   }
+}
+
+export function removeRun(path: string): string[] {
+  return removeEntry(path);
 }
 
 function sourceTop(dir: string): string | null {

@@ -39,7 +39,7 @@ export function processTable(timeout = LIST_TIMEOUT): Table | null {
   const options = { encoding: "utf8" as const, timeout: Math.max(1, Math.min(LIST_TIMEOUT, Math.floor(timeout))), maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } };
   const run = process.platform === "darwin"
     ? spawnSync("perl", ["-e", DARWIN], options)
-    : spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,sid=,stat=,lstart="], options);
+    : spawnSync("ps", ["-e", "-o", "pid=,ppid=,pgid=,sid=,stat=,lstart="], options);
   if (run.status !== 0 || typeof run.stdout !== "string") return null;
   return parseTable(run.stdout);
 }

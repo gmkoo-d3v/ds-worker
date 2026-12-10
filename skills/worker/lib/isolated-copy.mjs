@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { cleanGitEnv, git } from "./capture.mjs";
 import { absent, realPath } from "./io.mjs";
@@ -110,16 +111,25 @@ export function runStamp(now = new Date()) {
 }
 function writerRefusal(path) {
     const here = normalize(path);
-    const home = process.env.HOME ? realPath(process.env.HOME) ?? "" : "";
+    const rawHome = process.env.HOME || homedir();
+    const home = rawHome ? realPath(rawHome) ?? "" : "";
     return here === "/" || (home !== "" && (home === here || home.startsWith(`${here}/`)));
 }
-export function removeRun(path) {
+function entryName(entry) {
+    return Buffer.isBuffer(entry) ? entry.toString("utf8") : entry;
+}
+function joinEntry(dir, name) {
+    const prefix = Buffer.isBuffer(dir) ? dir : Buffer.from(dir);
+    const sep = prefix.length > 0 && prefix[prefix.length - 1] === 0x2f ? Buffer.alloc(0) : Buffer.from("/");
+    return Buffer.concat([prefix, sep, name]);
+}
+function removeEntry(path) {
     let stat;
     try {
         stat = lstatSync(path);
     }
     catch (error) {
-        return absent(error) ? [] : [path];
+        return absent(error) ? [] : [entryName(path)];
     }
     if (!stat.isDirectory()) {
         try {
@@ -127,7 +137,7 @@ export function removeRun(path) {
             return [];
         }
         catch (error) {
-            return absent(error) ? [] : [path];
+            return absent(error) ? [] : [entryName(path)];
         }
     }
     try {
@@ -136,12 +146,19 @@ export function removeRun(path) {
     catch { }
     let names;
     try {
-        names = readdirSync(path);
+        names = readdirSync(path, { encoding: "buffer" });
     }
     catch {
-        return [path];
+        return [entryName(path)];
     }
-    const left = names.flatMap((name) => removeRun(join(path, name)));
+    const left = names.flatMap((name) => {
+        if (typeof path === "string") {
+            const s = name.toString("utf8");
+            if (Buffer.from(s, "utf8").equals(name))
+                return removeEntry(join(path, s));
+        }
+        return removeEntry(joinEntry(path, name));
+    });
     if (left.length > 0)
         return left;
     try {
@@ -149,8 +166,11 @@ export function removeRun(path) {
         return [];
     }
     catch (error) {
-        return absent(error) ? [] : [path];
+        return absent(error) ? [] : [entryName(path)];
     }
+}
+export function removeRun(path) {
+    return removeEntry(path);
 }
 function sourceTop(dir) {
     const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {

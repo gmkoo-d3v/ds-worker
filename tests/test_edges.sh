@@ -74,6 +74,11 @@ check "a long failing --verify log: exit 5 and its last line" [ "$RC" -eq 5 -a "
 export STUB_TEXT="$EXPLORER_REPORT"
 printf abc | "$SKILL/bin/ds-worker" explorer --quiet - - >/dev/null 2>"$TMP/err"; rc=$?
 check "a second - reads nothing, so there is no prompt" [ "$rc" -eq 2 -a "$(cat "$TMP/err")" = "ds-worker: no prompt given" ]
+rm -f "$TMP/argv"
+printf 'suffix\n' | "$SKILL/bin/ds-worker" explorer --quiet "prefix" - >/dev/null 2>"$TMP/err"; rc=$?
+check '"prefix" - passes both prefix and stdin' eval '[ "$rc" -eq 0 ] && grep -q "prefix suffix" "$TMP/argv"'
+printf 'ignored\n' | "$SKILL/bin/ds-worker" explorer --quiet - - "trailing" >/dev/null 2>"$TMP/err"; rc=$?
+check '- - trailing is refused immediately' [ "$rc" -eq 2 -a "$(cat "$TMP/err")" = "ds-worker: no prompt given" ]
 ds explorer --max-runtime 999999999999999999999 x
 check "a time limit beyond 64 bits is refused" [ "$RC" -eq 2 ]
 printf 'DS_MODEL=local/model\n' >"$TMP/config"; chmod 000 "$TMP/config"
@@ -87,6 +92,17 @@ check "a null rule before the deny-all rule does not hide the agent" [ "$RC" -eq
 export STUB_TEXT="" STUB_RUN='echo "{\"sessionID\":123,\"type\":\"tool\",\"part\":{\"tool\":{\"name\":\"read\"}}}"'
 ds explorer --json --quiet x
 check "a session id and a tool that are not strings are kept, as jq keeps them" [ "$(field '{session, tools} | tojson')" = '{"session":123,"tools":[{"name":"read"}]}' ]
+export STUB_TEXT="" STUB_RUN='echo "{\"sessionID\":\"\",\"type\":\"tool\",\"part\":{\"tool\":{\"name\":\"read\"}}}"'
+ds explorer --json --quiet x
+check "an empty sessionID string is ignored" [ "$RC" -eq 4 -a "$(field '{session, tools} | tojson')" = '{"session":null,"tools":[{"name":"read"}]}' ]
+STUB_AGENTS="$(jq -c 'map(.mode = "")' "$TMP/agents.json")" ds explorer x
+check "an empty agent mode is refused" [ "$RC" -eq 2 ]
+STUB_TEXT="$EXPLORER_REPORT" STUB_AGENTS="$(jq -c 'map(.permissions += [{"action":"external_directory","resource":"*","effect":"deny"},{"action":"external_directory","resource":"/private/var/folders/*/*/T/opencode","effect":"allow"},{"action":"external_directory","resource":"/private/var/folders/*/*/T/opencode/**","effect":"allow"},{"action":"external_directory","resource":"/var/folders/*/*/T/opencode","effect":"allow"},{"action":"external_directory","resource":"/var/folders/*/*/T/opencode/**","effect":"allow"},{"action":"external_directory","resource":"/tmp/opencode","effect":"allow"},{"action":"external_directory","resource":"/tmp/opencode/**","effect":"allow"}])' "$TMP/agents.json")" ds explorer x
+check "scoped OpenCode temp external_directory patterns are allowed" [ "$RC" -eq 0 ]
+STUB_TEXT="$EXPLORER_REPORT" STUB_AGENTS="$(jq -c 'map(.permissions += [{"action":"external_directory","resource":"/tmp/**","effect":"allow"}])' "$TMP/agents.json")" ds explorer x
+check "broad /tmp/** external_directory allow is refused" eval '[ "$RC" -eq 2 ] && grep -q "has more permissions" "$TMP/stderr"'
+STUB_TEXT="$EXPLORER_REPORT" STUB_AGENTS="$(jq -c 'map(.permissions += [{"action":"external_directory","resource":"*","effect":"allow"}])' "$TMP/agents.json")" ds explorer x
+check "wildcard external_directory allow is refused" eval '[ "$RC" -eq 2 ] && grep -q "has more permissions" "$TMP/stderr"'
 export STUB_RUN="" DS_MODEL_ENDPOINT=http://stub/v1
 STUB_BODY=$'\357\273\277{"choices":[{"message":{"content":"ok"}}]}' ds direct --json x
 check "a reply that starts with a byte order mark is read" [ "$RC" -eq 0 -a "$(field .text)" = ok ]

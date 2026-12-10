@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-ps -axo pid= >/dev/null 2>&1 || { echo "SKIP ps cannot run here (inside another sandbox?): what the watchdog finds is not tested"; exit 0; }
+if [ "$(uname -s)" = "Darwin" ]; then ps -axo pid=; else ps -e -o pid=; fi >/dev/null 2>&1 || { echo "SKIP ps cannot run here (inside another sandbox?): what the watchdog finds is not tested"; exit 0; }
 TOKEN="dsfix$$r$RANDOM$RANDOM"
 export TMP TOKEN LIB="$SKILL/lib"
 mine() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *"$TOKEN"*|*"$TMP/"*) return 0 ;; esac; return 1; }
@@ -166,7 +166,7 @@ export const errors = [];
 export function fake(listings) {
   let calls = 0;
   cp.spawnSync = function (file, args, ...rest) {
-    const listing = (file === "perl" && args?.[0] === "-e") || (file === "ps" && args?.[0] === "-axo");
+    const listing = (file === "perl" && args?.[0] === "-e") || (file === "ps" && (args?.[0] === "-axo" || args?.[0] === "-e"));
     if (!listing) return real.call(this, file, args, ...rest);
     const next = listings[Math.min(calls, listings.length - 1)];
     calls += 1;

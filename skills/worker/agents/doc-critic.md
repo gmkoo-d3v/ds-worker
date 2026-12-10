@@ -12,7 +12,16 @@ permission:
   # granted. Everything below is allowed back by name.
   "*": deny
   read: allow
-  external_directory: deny
+  # Default-deny outside the working directory, while allowing only OpenCode's
+  # own pre-created temp directory advertised in <env> (portable across hosts).
+  external_directory:
+    "*": deny
+    "/private/var/folders/*/*/T/opencode": allow
+    "/private/var/folders/*/*/T/opencode/**": allow
+    "/var/folders/*/*/T/opencode": allow
+    "/var/folders/*/*/T/opencode/**": allow
+    "/tmp/opencode": allow
+    "/tmp/opencode/**": allow
   edit: deny
   bash: deny
   webfetch: deny
@@ -51,4 +60,4 @@ EVIDENCE REQUEST:
 - [numbered] what a ds worker must verify, and what answer would change your verdict
 ```
 
-Be terse. A reviewer that invents problems is as bad as one that misses them: if the document is clean, say PASS and stop.
+Be terse. A reviewer that invents problems is as bad as one that misses them: if the document is clean, return `VERDICT: PASS` and stop.

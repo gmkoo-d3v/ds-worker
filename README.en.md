@@ -267,7 +267,7 @@ rm -rf ~/.local/state/ds-worker/runs/20261206-141502-4242-worker
 | 2 | none | ds-worker refused the request before it started, for example a bad option or an unsafe `--dir`. |
 | 3 | `UNRESTRICTED_AGENT` | OpenCode ran an agent with more rights than the role allows. Discard the result. |
 | 3 | `SANDBOX_NOT_APPLIED` | The worker sandbox could not be applied. |
-| 4 | `FINAL_ARTIFACT_MISSING` | The report is missing a heading or is invalid, or OpenCode reported an error. |
+| 4 | `FINAL_ARTIFACT_MISSING` | The report is missing a heading or is invalid, OpenCode reported an error, or `direct` returned an HTTP 2xx error or incomplete reply (`length`, `content_filter`, empty/non-JSON). |
 | 5 | `VERIFY_FAILED` | Your `--verify` test failed. The change is not done. |
 | 124 | `IDLE_TIMEOUT` or `MAX_RUNTIME` | A time limit ended the run. |
 | 130 | `INTERRUPTED` | The run was cancelled. |
@@ -327,10 +327,10 @@ rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/
 rm -rf ~/.config/opencode/skills/worker ~/.config/ds-worker
 ```
 
-The second command also deletes the backups that `install.sh` made inside those two folders. Backups made beside a command, a skill link or an agent (`*.bak.*` in `~/.local/bin`, `~/.claude/skills`, `~/.codex/skills` and `~/.config/opencode/agent`) stay. Delete them yourself when you no longer need them. Logs and worker runs stay in `~/.local/state/ds-worker`. Worker runs hold copies of your folders. Delete them too:
+The second command also deletes the backups that `install.sh` made inside those two folders. Backups made beside a command, a skill link or an agent (`*.bak.*` in `~/.local/bin`, `~/.claude/skills`, `~/.codex/skills` and `~/.config/opencode/agent`) stay. Delete them yourself when you no longer need them. Logs, worker runs and `apply` locks (`locks/`) stay in `~/.local/state/ds-worker`. Worker runs hold copies of your folders. Delete `runs` and `locks` when no `apply` is running (avoid deleting the whole state directory in case `DS_STATE_DIR` shares a folder with other files):
 
 ```bash
-rm -rf ~/.local/state/ds-worker/runs
+rm -rf ~/.local/state/ds-worker/runs ~/.local/state/ds-worker/locks
 ```
 
 To develop:

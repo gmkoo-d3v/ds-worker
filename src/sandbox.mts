@@ -92,7 +92,9 @@ export function sandboxProblem(paths: SandboxPaths, profile: string): string | n
   const probe = sandboxCommand(["/usr/bin/true"], paths, profile);
   const check = spawnSync(probe[0] ?? "", probe.slice(1), { ...{ detached: true }, encoding: "utf8", maxBuffer: Infinity, timeout: PROBE_TIMEOUT, killSignal: "SIGKILL" });
   if (check.status === 0) return null;
-  if ((check.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
+  const code = (check.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
+  if (code === "ENOENT" && process.platform !== "darwin") return "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)";
   const first = (check.stderr ?? "").split("\n")[0] ?? "";
   return first !== "" ? first : `exit ${check.status ?? 127}`;
 }

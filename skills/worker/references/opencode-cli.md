@@ -9,8 +9,8 @@ ds-worker builds:
 
 ```bash
 opencode run --agent <name> --format json --standalone --auto \
-  [--model <provider/model>[#variant]] [--session <id>] [--file <path>]... \
-  -- "<prompt>"
+  [--model <provider/model>[#variant]] [--session <id>] [--continue] \
+  [--file <path>]... -- "<prompt>"
 ```
 
 - `--agent <name>` — the persona. The role's permission boundary comes from the
@@ -23,9 +23,9 @@ opencode run --agent <name> --format json --standalone --auto \
   unattended; the agent's `deny` rules still win.
 - `--model <provider/model>#<variant>` — model, with reasoning effort as a `#`
   suffix. `--variant` is appended this way.
-- `--session <id>` — continue an earlier session. The supervisor reuses a session
-  for a follow-up or to ask for a missing final report. Read-only roles only:
-  `worker` refuses it, because each worker run has its own OpenCode data.
+- `--session <id>` / `--continue` — continue an earlier session. The supervisor
+  reuses a session for a follow-up or to ask for a missing final report. Read-only
+  roles only: `worker` refuses both, because each worker run has its own OpenCode data.
 - `--file <path>` (repeatable) — attach a file.
 - `--` before the prompt — ends option parsing, so the prompt is not read as the
   value of `--file`.
@@ -80,9 +80,14 @@ applied", not exit 2 "is not listed": the sandbox, not the agent, is what failed
 The agent is usable only when, after the last deny-everything rule
 (`action:"*"`, `resource:"*"`, `effect:"deny"`), the allowed actions are within the
 role's set: `read`, `glob`, `grep`, `list`, `lsp` (plus `edit`, `shell` for the
-writing role). Otherwise ds-worker refuses to start. OpenCode can silently replace
-an unusable agent with the unrestricted default one, and a project can redefine an
-agent of the same name.
+writing role), or `external_directory` limited strictly to OpenCode's 6 portable
+temp-dir patterns (`/private/var/folders/*/*/T/opencode`,
+`/private/var/folders/*/*/T/opencode/**`, `/var/folders/*/*/T/opencode`,
+`/var/folders/*/*/T/opencode/**`, `/tmp/opencode`, `/tmp/opencode/**`). Any other
+`external_directory` allow (such as `*` or `/tmp/**`) or extra action is refused.
+Otherwise ds-worker refuses to start. OpenCode can silently replace an unusable
+agent with the unrestricted default one, and a project can redefine an agent of the
+same name.
 
 `mode: subagent` cannot be used with `run --agent`; it falls back to the default
 agent. ds-worker refuses such an agent, because the persona and its permissions
@@ -387,6 +392,8 @@ Known limits of the sandbox:
   `XDG_STATE_HOME` remain (D2: OpenCode state is per run, with or without the
   sandbox); the `PATH` shim is a sandbox matter and is left out. This is why the exit-3
   message and the docs tell the supervising AI to ask the user before turning it off.
+- Bounded log reads: event and `direct` logs over 64 MiB are not parsed in memory
+  and fail cleanly (`FAILED`, exit 1); `--raw` streams `logs.raw` directly to stdout.
 - Linux has no ds-worker sandbox. The copy still keeps ds-worker from writing `--dir`,
   but the worker's commands can write wherever the account can. Isolate it with
   bubblewrap and a separate account.

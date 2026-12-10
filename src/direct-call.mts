@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { asObject, at, jqString, parseJson, readIfFile } from "./io.mts";
 import { opencode } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
@@ -79,10 +78,10 @@ export function authConfig(keyEnv: string): string | null {
 
 const SYSTEM = "You are a read-only analyst working for a supervisor. You have no tools: you cannot open files, run commands or browse. Everything you may rely on is in the user message, including any attached files. Quote file paths and lines exactly as given. If the material does not establish something, say so explicitly instead of guessing.";
 
-export function directRequest(model: string, prompt: string, files: string[]): string {
+export function directRequest(model: string, prompt: string, files: Array<{ path: string; content: string }>): string {
   let user = `[supervisor task | role=direct | no tools]\n\n${prompt}`;
   for (const file of files) {
-    user += `\n\n--- attached file: ${file} ---\n\`\`\`\n${readFileSync(file, "utf8")}\n\`\`\``;
+    user += `\n\n--- attached file: ${file.path} ---\n\`\`\`\n${file.content}\n\`\`\``;
   }
   return JSON.stringify({
     model,
@@ -96,7 +95,7 @@ export function directRequest(model: string, prompt: string, files: string[]): s
 
 function firstTruthy(...values: unknown[]): unknown {
   for (const value of values) {
-    if (value !== null && value !== undefined && value !== false) return value;
+    if (value !== null && value !== undefined && value !== false && value !== "") return value;
   }
   return values[values.length - 1];
 }
@@ -114,10 +113,10 @@ export function parseReply(body: string, http: string, curlError: string): Parse
   const error = $body.error;
   let errors: string[];
   if (!http.startsWith("2")) {
-    const reason = firstTruthy(asObject<{ message?: unknown }>(error)?.message, $body.detail, body + curlError);
-    errors = [`HTTP ${http}: ${[...jqString(reason)].slice(0, 500).join("")}`];
+    const reason = firstTruthy(asObject<{ message?: unknown }>(error)?.message, $body.detail, body + curlError, "error");
+    errors = [`HTTP ${http}: ${[...jqString(reason).slice(0, 1002)].slice(0, 500).join("")}`];
   } else if (error !== null && error !== undefined && error !== false) {
-    errors = [jqString(firstTruthy(asObject<{ message?: unknown }>(error)?.message, error))];
+    errors = [jqString(firstTruthy(asObject<{ message?: unknown }>(error)?.message, error, "error"))];
   } else if (text === "" || finishReason === "length" || finishReason === "content_filter") {
     const shown = finishReason === null || finishReason === undefined || finishReason === false ? "none" : jqString(finishReason);
     errors = [`no complete reply (finish_reason: ${shown})`];

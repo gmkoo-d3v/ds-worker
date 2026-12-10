@@ -31,7 +31,7 @@ function defaultValue(key) {
     }
 }
 export function setting(key) {
-    const home = (value) => (key === "DS_STATE_DIR" ? value.replace(/^~/, () => HOME) : value);
+    const home = (value) => (key === "DS_STATE_DIR" ? value.replace(/^~(?=\/|$)/, () => HOME) : value);
     const fromEnvironment = process.env[key];
     if (fromEnvironment)
         return { value: home(fromEnvironment), source: "environment" };

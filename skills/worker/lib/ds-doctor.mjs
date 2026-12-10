@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -40,6 +40,8 @@ async function doctor(args) {
     }
     if (args[0] === "--config")
         return 0;
+    delete process.env.OPENCODE_CONFIG_CONTENT;
+    delete process.env.CDPATH;
     const config = loadConfig();
     let failed = false;
     const report = (what, ok) => {
@@ -86,10 +88,16 @@ async function doctor(args) {
         const same = installed !== null && current !== null && installed.equals(current);
         report(`agent ${agent} is the current version, not a link (install.sh updates it)`, notLink && same);
     }
-    const skillCopy = join(configHome, "opencode", "skills", "worker", "SKILL.md");
-    const skillInstalled = readIfFile(skillCopy);
-    const skillCurrent = readIfFile(join(SKILL, "SKILL.md"));
-    report("OpenCode skill worker is the current version (install.sh updates it)", skillInstalled !== null && skillCurrent !== null && skillInstalled.equals(skillCurrent));
+    const refs = readdirSync(join(SKILL, "references")).filter((name) => name.endsWith(".md") && !name.startsWith(".")).sort();
+    const skillFiles = ["SKILL.md", ...refs.map((name) => join("references", name))];
+    const skillOk = skillFiles.every((rel) => {
+        const copy = join(configHome, "opencode", "skills", "worker", rel);
+        const notLink = lstatSync(copy, { throwIfNoEntry: false })?.isSymbolicLink() !== true;
+        const installed = notLink ? readIfFile(copy) : null;
+        const current = readIfFile(join(SKILL, rel));
+        return notLink && installed !== null && current !== null && installed.equals(current);
+    });
+    report("OpenCode skill worker is the current version, not a link (install.sh updates it)", skillOk);
     let endpoint = "";
     let run = "";
     let workerUrl = "";
@@ -119,7 +127,11 @@ async function doctor(args) {
                 return;
             }
             const auth = authConfig(config.DS_MODEL_API_KEY_ENV);
-            const ok = auth !== null && spawnSync("curl", ["-q", "--globoff", "-sSf", "-m", "5", "--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "--url", endpointPath(parsed, "models")], {
+            if (auth === null) {
+                report(`DS_MODEL_API_KEY_ENV names '${config.DS_MODEL_API_KEY_ENV}', which is unset or not a variable name`, false);
+                return;
+            }
+            const ok = spawnSync("curl", ["-q", "--globoff", "-sSf", "-m", "5", "--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "--url", endpointPath(parsed, "models")], {
                 input: auth === "" ? "" : `${auth}\n`,
                 stdio: ["pipe", "ignore", "ignore"],
             }).status === 0;
@@ -158,5 +170,16 @@ async function doctor(args) {
     }
     return failed ? 1 : 0;
 }
-const code = await doctor(process.argv.slice(2));
-process.exitCode = (await stopped()) ? 130 : code;
+const ignoreEpipe = (error) => {
+    if (error.code !== "EPIPE")
+        throw error;
+};
+process.stdout.on("error", ignoreEpipe);
+process.stderr.on("error", ignoreEpipe);
+doctor(process.argv.slice(2)).then(async (code) => {
+    process.exitCode = (await stopped()) ? 130 : code;
+}).catch((thrown) => {
+    const message = thrown instanceof Error ? thrown.message : String(thrown);
+    console.error(`ds-doctor: ${message}`);
+    process.exitCode = 1;
+});

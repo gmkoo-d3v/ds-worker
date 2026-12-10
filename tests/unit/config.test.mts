@@ -67,6 +67,8 @@ test("a quoted value keeps its # and spaces, and a note after the quote is dropp
 test("~ in DS_STATE_DIR becomes $HOME, from the file and from the environment", async () => {
   await withConfig("DS_STATE_DIR=~/state\n", {}, (c) => assert.equal(c.loadConfig().DS_STATE_DIR, `${process.env.HOME}/state`));
   await withConfig(null, { DS_STATE_DIR: "~/env" }, (c) => assert.equal(c.loadConfig().DS_STATE_DIR, `${process.env.HOME}/env`));
+  await withConfig("DS_STATE_DIR=~\n", {}, (c) => assert.equal(c.loadConfig().DS_STATE_DIR, process.env.HOME));
+  await withConfig("DS_STATE_DIR=~alice/state\n", {}, (c) => assert.equal(c.loadConfig().DS_STATE_DIR, "~alice/state"));
 });
 
 test("a command in the file never runs", () =>

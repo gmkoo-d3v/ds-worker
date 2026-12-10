@@ -7,6 +7,8 @@ for f in "$SKILL"/agents/*.md; do
   head="$(awk '/^---$/ { n++; next } n == 1 && !/^ *#/' "$f")"
   check "$name names no model" [ -z "$(grep '^model:' <<<"$head")" ]
   check "$name denies everything first" [ "$(sed -n '/^permission:/{n;p;}' <<<"$head" | tr -d ' ')" = '"*":deny' ]
+  check "$name scopes external_directory with *:deny first" \
+    eval '[ "$(sed -n '\''/^  external_directory:/{n;p;}'\'' <<<"$head" | tr -d " ")" = "\"*\":deny" ] && ! grep -qE "^  external_directory: *allow" <<<"$head" && [ -z "$(awk '\''/^  external_directory:/{e=1;next} /^  [a-z_]/{e=0} e && /\"\*\": *allow/'\'' <<<"$head")" ]'
   [ "$name" = ds-worker ] || check "$name may neither edit nor run commands" [ -z "$(grep -E '^ +(edit|bash): *allow' <<<"$head")" ]
 done
 finish

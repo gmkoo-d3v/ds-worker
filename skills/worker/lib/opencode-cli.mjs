@@ -25,29 +25,38 @@ export function opencode(args, cwd) {
     const file = join(dir, "stdout");
     const errFile = join(dir, "stderr");
     const where = cwd ?? dir;
+    let fd = null;
+    let errFd = null;
     try {
-        const fd = openSync(file, "w");
-        const errFd = openSync(errFile, "w");
-        let status = null;
-        try {
-            status = spawnSync("opencode", args, {
-                cwd: where,
-                stdio: ["ignore", fd, errFd],
-                timeout: 30000,
-                killSignal: "SIGKILL",
-                env: { ...process.env, PWD: where },
-            }).status;
-        }
-        finally {
-            closeSync(fd);
-            closeSync(errFd);
-        }
+        fd = openSync(file, "w");
+        errFd = openSync(errFile, "w");
+        const status = spawnSync("opencode", args, {
+            cwd: where,
+            stdio: ["ignore", fd, errFd],
+            timeout: 30000,
+            killSignal: "SIGKILL",
+            env: { ...process.env, PWD: where },
+        }).status;
+        closeSync(fd);
+        fd = null;
+        closeSync(errFd);
+        errFd = null;
         return { ok: status === 0, status, stdout: readFileSync(file, "utf8"), stderr: headLines(errFile, 5) };
     }
     catch {
         return { ok: false, status: null, stdout: "", stderr: "" };
     }
     finally {
+        if (fd !== null)
+            try {
+                closeSync(fd);
+            }
+            catch { }
+        if (errFd !== null)
+            try {
+                closeSync(errFd);
+            }
+            catch { }
         rmSync(dir, { recursive: true, force: true });
     }
 }
@@ -116,20 +125,42 @@ export async function checkAgent(agent, dir, access, cancel, wrap, env, scratch)
     }
     return oversized ? OVERSIZED : verdict(found, access);
 }
+const ALLOWED_EXTERNAL_DIRS = new Set([
+    "/private/var/folders/*/*/T/opencode",
+    "/private/var/folders/*/*/T/opencode/**",
+    "/var/folders/*/*/T/opencode",
+    "/var/folders/*/*/T/opencode/**",
+    "/tmp/opencode",
+    "/tmp/opencode/**",
+]);
+function allowedRule(rule, tools) {
+    if (at(rule, "effect") === "deny")
+        return true;
+    const action = at(rule, "action");
+    if (tools.includes(action))
+        return true;
+    return action === "external_directory" && ALLOWED_EXTERNAL_DIRS.has(at(rule, "resource"));
+}
 function verdict(found, access) {
     const tools = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
     const [current] = found;
+    if (found.length === 0) {
+        return "is not listed by `opencode debug agents` (run install.sh; in a sandbox or on a busy computer that command can fail)";
+    }
     if (found.length > 1)
         return "is defined more than once";
     if (current?.mode === "subagent")
         return "is mode=subagent, which `opencode run` cannot use (run install.sh)";
+    if (current?.mode !== "all" && current?.mode !== "primary") {
+        return `has unexpected mode=${String(current?.mode ?? "")} (run install.sh)`;
+    }
     const rules = current?.permissions;
     if (!Array.isArray(rules) || !rules.every((rule) => rule === null || typeof rule === "object")) {
-        return "is not listed by `opencode debug agents` (run install.sh; in a sandbox or on a busy computer that command can fail)";
+        return "has malformed permissions in `opencode debug agents` (run install.sh)";
     }
     const deny = rules.map((rule) => at(rule, "action") === "*" && at(rule, "resource") === "*" && at(rule, "effect") === "deny").lastIndexOf(true);
-    const extra = rules.slice(deny + 1).filter((rule) => at(rule, "effect") !== "deny" && !tools.includes(at(rule, "action")));
-    return current?.mode != null && deny >= 0 && extra.length === 0
+    const extra = rules.slice(deny + 1).filter((rule) => !allowedRule(rule, tools));
+    return deny >= 0 && extra.length === 0
         ? "ok"
         : "has more permissions here than its role allows (run install.sh, or look for an agent of the same name in this project)";
 }
@@ -153,7 +184,7 @@ export function parseEvents(ndjson) {
     const texts = [];
     const errors = [];
     for (const event of events) {
-        if (event.sessionID !== null && event.sessionID !== undefined && event.sessionID !== false)
+        if (event.sessionID !== null && event.sessionID !== undefined && event.sessionID !== false && event.sessionID !== "")
             session = event.sessionID;
         if (event.type === "tool_use" || event.type === "tool") {
             const tool = asObject(event.part)?.tool;
@@ -174,8 +205,8 @@ export function parseEvents(ndjson) {
         if (event.type === "error") {
             const error = event.error;
             const message = asObject(error)?.message;
-            const chosen = message !== null && message !== undefined && message !== false ? message
-                : error !== null && error !== undefined && error !== false ? error : "error";
+            const chosen = message !== null && message !== undefined && message !== false && message !== "" ? message
+                : error !== null && error !== undefined && error !== false && error !== "" ? error : "error";
             errors.push(jqString(chosen));
         }
     }

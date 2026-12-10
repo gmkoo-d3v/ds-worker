@@ -114,10 +114,40 @@ export function readHead(path: string, max: number): string | null {
   return readOpen(path, max)?.toString("utf8") ?? null;
 }
 
-export function readWhole(path: string, max: number): { text: string; oversized: boolean } | null {
-  const bytes = readOpen(path, max + 1);
+export function readBytes(path: string, limit: number): { bytes: Buffer; oversized: boolean } | null {
+  const bytes = readOpen(path, limit + 1);
   if (bytes === null) return null;
-  return bytes.length > max ? { text: "", oversized: true } : { text: bytes.toString("utf8"), oversized: false };
+  return bytes.length > limit ? { bytes: Buffer.alloc(0), oversized: true } : { bytes, oversized: false };
+}
+
+export function readWhole(path: string, max: number): { text: string; oversized: boolean } | null {
+  const result = readBytes(path, max);
+  if (result === null) return null;
+  return result.oversized ? { text: "", oversized: true } : { text: result.bytes.toString("utf8"), oversized: false };
+}
+
+export function fileContains(path: string, needle: string): boolean {
+  if (needle === "") return true;
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); } catch { return false; }
+  try {
+    if (!fstatSync(fd).isFile()) return false;
+    const step = Math.max(CHUNK, needle.length);
+    const buffer = Buffer.alloc(step);
+    const overlap = needle.length - 1;
+    let carry = "";
+    for (;;) {
+      const read = readSync(fd, buffer, 0, step, null);
+      if (read === 0) return false;
+      const window = carry + buffer.toString("utf8", 0, read);
+      if (window.includes(needle)) return true;
+      carry = overlap > 0 ? window.slice(-overlap) : "";
+    }
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export async function settle(): Promise<void> {
@@ -153,8 +183,11 @@ export function jqString(value: unknown): string {
 }
 
 export function onPath(tool: string): boolean {
-  return (process.env.PATH ?? "").split(delimiter).some((folder) => {
-    const file = join(folder || ".", tool);
+  const pathEnv = process.env.PATH === undefined ? "/usr/bin:/bin" : process.env.PATH;
+  if (pathEnv === "") return false;
+  return pathEnv.split(delimiter).some((folder) => {
+    if (folder === "") return false;
+    const file = join(folder, tool);
     if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
     try { accessSync(file, constants.X_OK); return true; } catch { return false; }
   });

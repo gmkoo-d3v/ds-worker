@@ -45,11 +45,12 @@ sends one chat completion to the model endpoint with `--file` contents inlined; 
 has no tools, so hand it everything it needs.
 
 Options: `--file` attach (repeatable) · `--model` override · `--max-runtime <sec>`
-· `--json` one result object · `--quiet` errors only. Not for
-`direct`: `--dir`, `--variant`, `--session`, `--idle-timeout`. `worker` only:
-`--verify <command>`. Not for `worker`: `--session`, `--continue`. `-` reads stdin;
-`--` ends options; full list: `ds-worker --help`. Every call is one attempt: one
-model, one run.
+· `--json` one result object · `--quiet` errors only · `--progress-interval <sec>`.
+Not for `direct`: `--dir`, `--variant`, `--session`, `--continue`, `--raw`,
+`--idle-timeout`. `worker` only: `--verify <command>`. Not for `worker`: `--session`,
+`--continue`. `-` reads stdin; `--` ends options; full list: `ds-worker --help`.
+Every call is one attempt: one model, one run. For `direct`, attached `--file` sizes
+are capped at 4 MiB each and 8 MiB total.
 
 ## Writing the instruction
 
@@ -89,8 +90,8 @@ reason; run it yourself after `apply`.
    ds-worker worker --json --dir . --verify "npm test -- auth" "Make checkToken return 401 for an expired token. This function only."
    ```
 
-   The same result, plus `base_tree` and `work_tree`, is kept in `result.json` next
-   to the patch.
+   The same result, plus `target`, `prefix`, `base_tree` and `work_tree`, is kept in
+   `result.json` next to the patch.
 
 2. Review before anything reaches the user's folder:
    - `changed_files`: every file the patch carries, which is what `apply` writes.
@@ -187,8 +188,9 @@ the full instruction. `--json` gives the session id and tokens.
   outside your own sandbox. `DS_WORKER_SANDBOX=off` removes every boundary: the
   worker could then write the user's folder, `private.git` and `result.json`. Never
   set it on your own; ask the user first.
-- 4 — no required final report, or OpenCode reported an error. For a read-only role,
-  continue the same `--session` and ask for it; otherwise treat the run as incomplete.
+- 4 — no required final report, or the model/OpenCode reported an error alongside
+  an HTTP 2xx or exit-0 run. For a read-only role, continue the same `--session` and
+  ask for it; otherwise treat the run as incomplete.
 - 5 — `--verify` failed: the work is not done. Read the verify log.
 - 124 — a time limit ended it; the work is uncertain. Inspect `raw_log`, `stderr_log`,
   `changed_files` and the patch; never automatically re-run a writing task.

@@ -15,7 +15,7 @@ chmod +x "$TMP/bin/curl"
 
 DOC="$SKILL/bin/ds-doctor"
 run() { RC=0; "$DOC" "$@" >"$TMP/out" 2>"$TMP/err" || RC=$?; }
-healthy() { mkdir -p "$XDG_CONFIG_HOME/opencode/agent"; cp "$SKILL"/agents/*.md "$XDG_CONFIG_HOME/opencode/agent/"; mkdir -p "$XDG_CONFIG_HOME/opencode/skills/worker/references"; cp "$SKILL/SKILL.md" "$XDG_CONFIG_HOME/opencode/skills/worker/"; }
+healthy() { mkdir -p "$XDG_CONFIG_HOME/opencode/agent"; cp "$SKILL"/agents/*.md "$XDG_CONFIG_HOME/opencode/agent/"; mkdir -p "$XDG_CONFIG_HOME/opencode/skills/worker/references"; cp "$SKILL/SKILL.md" "$XDG_CONFIG_HOME/opencode/skills/worker/"; cp "$SKILL"/references/*.md "$XDG_CONFIG_HOME/opencode/skills/worker/references/"; }
 
 # A file value, a key left at its default, and a key that is no longer a setting.
 printf 'DS_MAX_RUNTIME=99\nDS_REMOVED_KEY=whatever\n' >"$DS_CONFIG"
@@ -50,6 +50,10 @@ check "the OpenCode skill copy is reported current" grep -q '^ok    OpenCode ski
 printf 'stale\n' >>"$XDG_CONFIG_HOME/opencode/skills/worker/SKILL.md"; run
 check "a stale OpenCode skill copy fails" [ "$RC" -eq 1 ]
 check "and names install.sh" grep -q '^FAIL  OpenCode skill worker is the current version.*install.sh' "$TMP/out"
+healthy; REF="$(find "$XDG_CONFIG_HOME/opencode/skills/worker/references" -name '*.md' | head -n 1)"
+printf 'stale\n' >>"$REF"; run
+check "a stale OpenCode reference doc fails" [ "$RC" -eq 1 ]
+check "and reports OpenCode skill worker out of date" grep -q '^FAIL  OpenCode skill worker is the current version' "$TMP/out"
 
 healthy
 export DS_MODEL=missing/model
@@ -72,6 +76,11 @@ DS_MODEL_ENDPOINT="localhost:8000/v1" run
 check "a scheme-less DS_MODEL_ENDPOINT fails URL check without printing it" \
   eval '[ "$RC" -eq 1 ] && grep -q "^FAIL  the model server endpoint is a valid http:// or https:// URL" "$TMP/out" && ! grep -qF "localhost:8000" "$TMP/out"'
 rm -f "$TMP/curl-down"; unset DS_MODEL_ENDPOINT
+healthy; DS_MODEL_ENDPOINT=http://127.0.0.1:1/v1 DS_MODEL_API_KEY_ENV=MISSING_KEY run
+check "a missing DS_MODEL_API_KEY_ENV var is reported distinctly" \
+  eval '[ "$RC" -eq 1 ] && grep -q "^FAIL  DS_MODEL_API_KEY_ENV names .MISSING_KEY." "$TMP/out"'
+healthy; OPENCODE_CONFIG_CONTENT='{"agent":{"ds-explorer":{"permission":[{"action":"shell","resource":"*","effect":"allow"}]}}}' run
+check "OPENCODE_CONFIG_CONTENT in env is ignored by ds-doctor" [ "$RC" -eq 0 ]
 
 run; check "with the sandbox off it says so" grep -qx -- '--    worker sandbox: off' "$TMP/out"
 if [ "$(uname)" = Darwin ] && sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
@@ -80,6 +89,10 @@ if [ "$(uname)" = Darwin ] && sandbox-exec -p '(version 1)(allow default)' /usr/
   # Inside another sandbox, sandbox-exec cannot apply its own (exit 71).
   RC=0; DS_WORKER_SANDBOX=on sandbox-exec -p '(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))' "$DOC" >"$TMP/out" 2>"$TMP/err" || RC=$?
   check "a sandbox that cannot be applied fails, with the reason" eval '[ "$RC" -eq 1 ] && grep -qxF "FAIL  the worker sandbox can be applied: sandbox-exec: sandbox_apply: Operation not permitted (DS_WORKER_SANDBOX=off removes every boundary of the worker; ask the user first)" "$TMP/out"'
+elif [ "$(uname)" != Darwin ]; then
+  healthy; DS_WORKER_SANDBOX=on run
+  check "DS_WORKER_SANDBOX=on reports macOS sandbox-exec requirement off-macOS" \
+    eval '[ "$RC" -eq 1 ] && grep -q "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)" "$TMP/out"'
 fi
 mkdir -p "$DS_STATE_DIR/runs/x-worker/work"; rm -f "$TMP/opencode.calls"
 cd "$DS_STATE_DIR/runs/x-worker/work" || exit 1; RC=9; run; cd "$TMP" || exit 1

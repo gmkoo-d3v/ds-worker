@@ -1,11 +1,11 @@
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, createReadStream, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { applyNamed } from "./apply.mjs";
 import { capture, fold } from "./capture.mjs";
 import { configPath, loadConfig } from "./config.mjs";
 import { authConfig, describeEndpoint, directRequest, endpointPath, parseEndpoint, parseReply, providerBaseUrl } from "./direct-call.mjs";
-import { callerDir, headLines, insideFolder, onPath, readIfFile, settle, tailLines } from "./io.mjs";
+import { callerDir, fileContains, headLines, insideFolder, onPath, readBytes, readIfFile, readWhole, settle, tailLines } from "./io.mjs";
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mjs";
 import { heading, outcomeOf, reportComplete } from "./outcome.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
@@ -30,7 +30,7 @@ options:
   --model <prov/model>  use this model for this call
   --max-runtime <sec>   give the run up after this long
   --json                print the result as one JSON object
-  --quiet               no notices on stderr, only errors
+  --quiet               suppress progress and summary on stderr (keep errors)
   --progress-interval <sec>  say that it is still running this often (default 300, 0 = never)
 not for direct:
   --dir <path>          where the agent works (default: the current directory)
@@ -46,7 +46,8 @@ apply: <run> is the result's run, or its folder under DS_STATE_DIR/runs. It writ
   run's patch into the folder the run copied. It refuses (exit 2, nothing written) a
   run that is not complete or was applied already, a patch that changed since the run,
   a path the user changed since the run, flagged paths without --allow-flagged, names
-  that differ only in case or Unicode form, and unsafe or .git paths. Exit 0: applied.
+  that differ only in case or Unicode form, target or patch outside DS_STATE_DIR,
+  another running or interrupted apply, and unsafe or .git paths. Exit 0: applied.
   Exit 1: it failed part-way; it prints what it wrote and keeps the run.
 
 exit: 0 done, 1 failed, 2 not started, 3 the unrestricted agent ran or the sandbox
@@ -199,27 +200,52 @@ async function parseArgs(argv) {
                 index = argv.length;
                 continue;
             }
-            case "-":
-                if (stdinUsed) {
-                    prompt = "";
-                    break;
-                }
+            case "-": {
+                if (stdinUsed)
+                    throw new Refusal("no prompt given");
                 stdinUsed = true;
-                prompt = await new Promise((resolveStdin) => {
+                const fromStdin = await new Promise((resolveStdin, rejectStdin) => {
                     const chunks = [];
+                    let settled = false;
+                    const cleanup = () => {
+                        cancel.signal.removeEventListener("abort", stop);
+                        process.stdin.off("data", onData);
+                        process.stdin.off("error", onError);
+                        process.stdin.off("end", onEnd);
+                    };
                     const stop = () => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        cleanup();
                         process.stdin.destroy();
                         resolveStdin("");
                     };
-                    cancel.signal.addEventListener("abort", stop, { once: true });
-                    process.stdin.on("data", (chunk) => { chunks.push(chunk); });
-                    process.stdin.on("end", () => {
-                        cancel.signal.removeEventListener("abort", stop);
+                    const onData = (chunk) => { chunks.push(chunk); };
+                    const onError = (err) => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        cleanup();
+                        rejectStdin(new Refusal(`could not read prompt from stdin: ${err.message}`));
+                    };
+                    const onEnd = () => {
+                        if (settled)
+                            return;
+                        settled = true;
+                        cleanup();
                         resolveStdin(Buffer.concat(chunks).toString("utf8").replace(/\0/g, "").replace(/\n+$/, ""));
-                    });
+                    };
+                    cancel.signal.addEventListener("abort", stop, { once: true });
+                    process.stdin.on("data", onData);
+                    process.stdin.on("error", onError);
+                    process.stdin.on("end", onEnd);
                 });
                 stopIfCancelled();
+                if (fromStdin !== "")
+                    prompt = prompt === "" ? fromStdin : `${prompt} ${fromStdin}`;
                 break;
+            }
             default:
                 if (arg.startsWith("-"))
                     throw new Refusal(`unknown option '${arg}'`);
@@ -265,6 +291,9 @@ async function parseArgs(argv) {
         idleTimeout: Number(idleTimeout), maxRuntime: Number(maxRuntime), config,
     };
 }
+const DIRECT_FILE_MAX = 4 * 1024 * 1024;
+const DIRECT_FILES_TOTAL_MAX = 8 * 1024 * 1024;
+const LOG_MAX = 64 * 1024 * 1024;
 async function runDirect(options, logs) {
     const model = options.model;
     if (!/^.+?\/.+$/.test(model))
@@ -286,25 +315,48 @@ async function runDirect(options, logs) {
     }
     const dir = mkdtempSync(join(tmpdir(), "ds-direct-"));
     try {
+        const attached = [];
+        let totalBytes = 0;
         for (const file of options.files) {
-            if (readFileSync(file).includes(0))
+            const loaded = readBytes(file, DIRECT_FILE_MAX);
+            if (loaded === null)
+                throw new Refusal(`direct: cannot read --file ${file}`);
+            if (loaded.oversized)
+                throw new Refusal(`direct: --file ${file} exceeds ${DIRECT_FILE_MAX} bytes`);
+            totalBytes += loaded.bytes.length;
+            if (totalBytes > DIRECT_FILES_TOTAL_MAX) {
+                throw new Refusal(`direct: attached files exceed ${DIRECT_FILES_TOTAL_MAX} bytes total`);
+            }
+            if (loaded.bytes.includes(0))
                 throw new Refusal(`direct: --file ${file} looks binary`);
+            attached.push({ path: file, content: loaded.bytes.toString("utf8") });
         }
         const request = join(dir, "request");
-        writeFileSync(request, directRequest(modelId, options.prompt, options.files), { mode: 0o600 });
+        writeFileSync(request, directRequest(modelId, options.prompt, attached), { mode: 0o600 });
         if (!options.quiet)
             process.stderr.write(`ds-worker: role=direct model=${model} endpoint=${describeEndpoint(parsedEndpoint)} raw_log=${logs.raw}\n`);
         writeFileSync(logs.raw, "", { flag: "wx", mode: 0o600 });
         const httpFile = `${logs.log}.http`;
-        await start();
-        const run = await runWithWatchdog(["curl", "-q", "--globoff", "-sS", "--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, "--url", endpointPath(parsedEndpoint, "chat/completions")], { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress }, cancel.signal);
-        const http = readFileSync(httpFile, "utf8").replace(/\n+$/, "");
-        rmSync(httpFile, { force: true });
-        let code = run.code;
-        if (code === 0 && !http.startsWith("2"))
-            code = 1;
-        const parsed = parseReply(readFileSync(logs.raw, "utf8"), http === "" ? "000" : http, readFileSync(logs.err, "utf8"));
-        return { code, givenUp: run.givenUp, verifyRc: null, parsed };
+        try {
+            await start();
+            const run = await runWithWatchdog(["curl", "-q", "--globoff", "-sS", "--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "-o", logs.raw, "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", `@${request}`, "--url", endpointPath(parsedEndpoint, "chat/completions")], { cwd: options.dir, stdout: httpFile, stderr: logs.err, input: auth === "" ? "" : `${auth}\n` }, { idle: 0, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress }, cancel.signal);
+            const http = (readWhole(httpFile, 1024)?.text ?? "").replace(/\n+$/, "");
+            let code = run.code;
+            if (code === 0 && !http.startsWith("2"))
+                code = 1;
+            const rawLog = readWhole(logs.raw, LOG_MAX);
+            const errLog = readWhole(logs.err, LOG_MAX);
+            const errText = errLog === null ? "" : errLog.oversized ? "(stderr exceeded 64 MiB limit)" : errLog.text;
+            if (rawLog?.oversized && code === 0)
+                code = 1;
+            const parsed = rawLog?.oversized
+                ? { session: null, tools: [], tokens: null, text: "", errors: [`direct output exceeded ${LOG_MAX} bytes (${logs.raw})`] }
+                : parseReply(rawLog?.text ?? "", http === "" ? "000" : http, errText);
+            return { code, givenUp: run.givenUp, verifyRc: null, parsed };
+        }
+        finally {
+            rmSync(httpFile, { force: true });
+        }
     }
     finally {
         rmSync(dir, { recursive: true, force: true });
@@ -345,7 +397,7 @@ async function runOpenCode(options, cwd, logs, sandbox) {
     const run = await runWithWatchdog(sandbox?.wrap ? sandbox.wrap(command) : command, { cwd, stdout: logs.raw, stderr: logs.err, ...(sandbox === null ? {} : { env: sandbox.env }) }, { idle: options.idleTimeout, max: options.maxRuntime, progress: options.quiet ? 0 : options.progress }, cancel.signal);
     let code = run.code;
     let givenUp = run.givenUp;
-    if (readFileSync(logs.err, "utf8").includes("Falling back to default agent")) {
+    if (fileContains(logs.err, "Falling back to default agent")) {
         process.stderr.write(`ds-worker: OpenCode ignored --agent ${options.agent} and ran the UNRESTRICTED default agent: discard the result and run install.sh (stderr: ${logs.err})\n`);
         givenUp = "unrestricted";
         code = 3;
@@ -354,7 +406,14 @@ async function runOpenCode(options, cwd, logs, sandbox) {
         givenUp = "sandbox";
         code = 3;
     }
-    const parsed = parseEvents(readFileSync(logs.raw, "utf8"));
+    const raw = readWhole(logs.raw, LOG_MAX);
+    if (raw?.oversized && code === 0)
+        code = 1;
+    const parsed = raw === null
+        ? { session: null, tools: [], tokens: null, text: "", errors: [] }
+        : raw.oversized
+            ? { session: null, tools: [], tokens: null, text: "", errors: [`raw event log exceeded ${LOG_MAX} bytes (${logs.raw})`] }
+            : parseEvents(raw.text);
     return { code, givenUp, verifyRc: null, parsed };
 }
 async function runVerify(options, cwd, logs, sandbox, run) {
@@ -555,7 +614,12 @@ async function main() {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     }
     else if (options.raw) {
-        process.stdout.write(readFileSync(logs.raw));
+        await new Promise((resolveStream, rejectStream) => {
+            const stream = createReadStream(logs.raw);
+            stream.on("error", rejectStream);
+            stream.on("end", resolveStream);
+            stream.pipe(process.stdout, { end: false });
+        });
     }
     else {
         const text = result.text.replace(/\n+$/, "");
@@ -573,6 +637,8 @@ async function main() {
         let summary = `--\nrole=${result.role} outcome=${result.outcome} exit=${result.exit} model=${result.model} session=${result.session} tools=${result.tools.length} raw_log=${result.raw_log}`;
         if (result.role === "worker") {
             summary += `\nchanged_files=${(result.changed_files ?? []).join(", ")} run=${result.run} work_dir=${result.work_dir} sandbox=${result.sandbox}`;
+            if ((result.excluded?.length ?? 0) > 0)
+                summary += `\nexcluded=${result.excluded.length}`;
             if ((result.flagged ?? []).length > 0)
                 summary += `\nflagged=${(result.flagged ?? []).join(", ")}`;
             if ((result.ignored ?? []).length > 0)

@@ -35,11 +35,11 @@ Honest exploration usually leaves loose ends.
 1. **Check the extent of the change** — scope before correctness
 
    The worker changed a copy, not the user's folder. `changed_files` covers every file
-   in the copy that differs from the copy's start, ignored files included, except the
-   paths in `excluded`. It is computed after `--verify`, so files the test wrote (build
+   in the copy that differs from the copy's start, except the paths in `ignored` and
+   `excluded`. It is computed after `--verify`, so files the test wrote (build
    output, caches such as `__pycache__/`) are in it too, and `apply` would write them
-   into the user's folder. Folders are not listed. Then read `flagged`, `excluded` and
-   the patch:
+   into the user's folder unless an ignore rule matched them. Folders are not listed.
+   Then read `flagged`, `ignored`, `excluded` and the patch:
 
    ```bash
    git apply --stat <patch>
@@ -51,6 +51,8 @@ Honest exploration usually leaves loose ends.
    - A `flagged` file (`package.json`, `.github/`, `.vscode/`, `.claude/`, `.envrc`
      and the like): read every line of it in the patch. It can make a tool run code
      later. Apply with `--allow-flagged` only when you would have written it yourself.
+   - An `ignored` file (matched by `.gitignore` or `.git/info/exclude`): not in the
+     patch and never applied.
    - An `excluded` path the task needed (a submodule, a nested repository): the change
      there is lost. Make it yourself.
 

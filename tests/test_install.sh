@@ -80,4 +80,14 @@ check "install leaves an old singular skill copy alone" cmp -s skills/worker/SKI
 install --model nonsense; check "a bad model name is refused" [ $? -eq 2 ]
 NODE_OPTIONS="--require $(old_node)" install
 check "an old Node: exit 2 and a plain message" [ $? -eq 2 -a "$(cat "$TMP/out")" = "install.sh: Node.js 18 or newer is needed" ]
+HOME="" "$ROOT/install.sh" >"$TMP/out" 2>&1; rc=$?
+check "an empty HOME is refused" eval '[ "$rc" -eq 2 ] && grep -q "HOME is not set" "$TMP/out"'
+mkdir -p "$TMP/dangling-home/.config/ds-worker"
+ln -s "$TMP/nonexistent-config-target" "$TMP/dangling-home/.config/ds-worker/config"
+HOME="$TMP/dangling-home" XDG_CONFIG_HOME="$TMP/dangling-home/.config" DS_CONFIG="$TMP/dangling-home/.config/ds-worker/config" "$ROOT/install.sh" >"$TMP/out" 2>&1; rc=$?
+check "a dangling symlink at DS_CONFIG is refused without creating its target" \
+  eval '[ "$rc" -eq 2 ] && grep -q "not a regular file" "$TMP/out" && [ ! -e "$TMP/nonexistent-config-target" ]'
+mkdir -p "$TMP/cdpath-trap/$(basename "$ROOT")"
+CDPATH="$TMP/cdpath-trap" "$ROOT/install.sh" --help >"$TMP/out" 2>"$TMP/err"
+check "install.sh succeeds cleanly even when CDPATH is set" [ $? -eq 0 ]
 finish

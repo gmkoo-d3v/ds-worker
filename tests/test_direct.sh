@@ -101,4 +101,20 @@ mkdir -p "$DS_STATE_DIR/runs/x-worker/work"; rm -f "$TMP/opencode.calls"
 cd "$DS_STATE_DIR/runs/x-worker/work" || exit 1; RC=9; DS_MODEL_ENDPOINT="" ds direct "hi"; cd "$TMP" || exit 1
 check "direct from a folder inside DS_STATE_DIR is refused, and runs no opencode debug config there" \
   eval '[ "$RC" -eq 2 ] && grep -q "the current folder is inside DS_STATE_DIR" "$TMP/stderr" && [ ! -e "$TMP/opencode.calls" ]'
+cd "$TMP" || exit 1
+export DS_MODEL_ENDPOINT=http://stub/v1 STUB_BODY='{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}' STUB_HTTP=200
+head -c 4194305 /dev/zero | tr '\000' 'x' >"$TMP/too-big.txt"
+ds direct --file "$TMP/too-big.txt" "hi"
+check "a file over 4 MiB is refused with exit 2" [ "$RC" -eq 2 ]
+head -c 3145728 /dev/zero | tr '\000' 'x' >"$TMP/three-mb-1.txt"
+cp "$TMP/three-mb-1.txt" "$TMP/three-mb-2.txt"
+cp "$TMP/three-mb-1.txt" "$TMP/three-mb-3.txt"
+ds direct --file "$TMP/three-mb-1.txt" --file "$TMP/three-mb-2.txt" --file "$TMP/three-mb-3.txt" "hi"
+check "attached files exceeding 8 MiB total are refused with exit 2" [ "$RC" -eq 2 ]
+STUB_HTTP=500 STUB_BODY='{"error":{"message":""}}' ds direct --json "hi"
+check "HTTP 500 with blank error message falls back past empty message" \
+  eval '[ "$RC" -eq 1 ] && [ "$(jq -e '\''.errors[0] | startswith("HTTP 500: ") and (contains("message") or contains("error"))'\'' <<<"$OUT")" = true ]'
+STUB_HTTP=200 STUB_BODY='{"error":{"message":""}}' ds direct --json "hi"
+check "HTTP 200 with blank error message still reports non-empty error at exit 4" \
+  eval '[ "$RC" -eq 4 ] && [ "$(jq -e "(.errors[0] | length) > 0" <<<"$OUT")" = true ]'
 finish

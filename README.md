@@ -267,7 +267,7 @@ rm -rf ~/.local/state/ds-worker/runs/20261206-141502-4242-worker
 | 2 | 없음 | ds-worker가 시작하기 전에 요청을 거부했습니다. 예를 들어 잘못된 옵션이나 안전하지 않은 `--dir`입니다. |
 | 3 | `UNRESTRICTED_AGENT` | OpenCode가 그 역할이 허용하는 것보다 많은 권한을 가진 에이전트를 실행했습니다. 그 결과는 버리세요. |
 | 3 | `SANDBOX_NOT_APPLIED` | worker 샌드박스를 적용할 수 없었습니다. |
-| 4 | `FINAL_ARTIFACT_MISSING` | 보고서에 제목이 빠졌거나 유효하지 않거나, OpenCode가 오류를 보고했습니다. |
+| 4 | `FINAL_ARTIFACT_MISSING` | 보고서에 제목이 빠졌거나 유효하지 않거나, OpenCode가 오류를 보고했거나, `direct`가 HTTP 2xx에서 오류·불완전 응답(`length`, `content_filter`, 빈 응답/비-JSON)을 돌려주었습니다. |
 | 5 | `VERIFY_FAILED` | `--verify` 테스트가 실패했습니다. 변경이 끝나지 않았습니다. |
 | 124 | `IDLE_TIMEOUT` 또는 `MAX_RUNTIME` | 시간 제한으로 실행이 끝났습니다. |
 | 130 | `INTERRUPTED` | 실행이 취소되었습니다. |
@@ -327,10 +327,10 @@ rm -f ~/.local/bin/ds-{worker,doctor} ~/.{claude,codex}/skills/worker ~/.config/
 rm -rf ~/.config/opencode/skills/worker ~/.config/ds-worker
 ```
 
-두 번째 명령은 `install.sh`가 그 두 폴더 안에 만든 백업도 지웁니다. 명령, 스킬 링크, 에이전트 바로 옆에 만든 백업(`~/.local/bin`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/agent`의 `*.bak.*`)은 남습니다. 더 필요 없으면 직접 지우세요. 로그와 worker 실행은 `~/.local/state/ds-worker`에 남습니다. worker 실행에는 내 폴더의 복사본이 들어 있습니다. 이것도 지우세요:
+두 번째 명령은 `install.sh`가 그 두 폴더 안에 만든 백업도 지웁니다. 명령, 스킬 링크, 에이전트 바로 옆에 만든 백업(`~/.local/bin`, `~/.claude/skills`, `~/.codex/skills`, `~/.config/opencode/agent`의 `*.bak.*`)은 남습니다. 더 필요 없으면 직접 지우세요. 로그, worker 실행, `apply` 잠금(`locks/`)은 `~/.local/state/ds-worker`에 남습니다. worker 실행에는 내 폴더의 복사본이 들어 있습니다. 실행 중인 `apply`가 없을 때 `runs`와 `locks`만 직접 지우세요(`DS_STATE_DIR`이 다른 파일과 공유될 수 있으므로 상위 폴더 전체를 지우지 마세요):
 
 ```bash
-rm -rf ~/.local/state/ds-worker/runs
+rm -rf ~/.local/state/ds-worker/runs ~/.local/state/ds-worker/locks
 ```
 
 개발하려면:

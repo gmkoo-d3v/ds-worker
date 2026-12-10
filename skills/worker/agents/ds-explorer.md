@@ -19,7 +19,16 @@ permission:
   skill: deny
   webfetch: deny
   websearch: deny
-  external_directory: deny
+  # Default-deny outside the working directory, while allowing only OpenCode's
+  # own pre-created temp directory advertised in <env> (portable across hosts).
+  external_directory:
+    "*": deny
+    "/private/var/folders/*/*/T/opencode": allow
+    "/private/var/folders/*/*/T/opencode/**": allow
+    "/var/folders/*/*/T/opencode": allow
+    "/var/folders/*/*/T/opencode/**": allow
+    "/tmp/opencode": allow
+    "/tmp/opencode/**": allow
   # MCP tools sit outside every native permission above. `bash: deny` does not
   # stop serena_execute_shell_command and `edit: deny` does not stop
   # serena_replace_symbol_body — measured on opencode 1.18.18, where an
