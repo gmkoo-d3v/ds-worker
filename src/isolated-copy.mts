@@ -213,14 +213,21 @@ function mustGit(gitDir: string, args: string[]): void {
   if (r.status !== 0) throw new Error(`git ${args.find((arg) => !arg.startsWith("-")) ?? ""} failed: ${r.stderr.trim()}`);
 }
 
-function workGit(source: string, run: string, work: string): void {
-  const clone = join(run, "clone");
-  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "clone", "--quiet", "--shared", "--no-checkout", "--", source, clone], {
-    cwd: run,
+function gitAt(cwd: string, args: string[]) {
+  return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
+    cwd,
     env: cleanGitEnv(),
     encoding: "utf8",
     maxBuffer: Infinity,
   });
+}
+
+function workGit(source: string, run: string, work: string): void {
+  const shallow = gitAt(source, ["rev-parse", "--is-shallow-repository"]).stdout?.trim() === "true";
+  const detached = gitAt(source, ["symbolic-ref", "-q", "HEAD"]).status !== 0;
+  const headSha = detached ? (gitAt(source, ["rev-parse", "--verify", "-q", "HEAD^{commit}"]).stdout ?? "").trim() : "";
+  const clone = join(run, "clone");
+  const r = gitAt(run, ["clone", "--quiet", shallow ? "--no-local" : "--shared", "--no-checkout", "--", source, clone]);
   if (r.status !== 0) throw new Error(`git clone failed: ${`${r.stderr ?? ""}${r.error?.message ?? ""}`.trim()}`);
   const mode = statSync(work).mode & 0o7777;
   chmodSync(work, mode | 0o700);
@@ -230,6 +237,12 @@ function workGit(source: string, run: string, work: string): void {
   const gitDir = join(work, ".git");
   const tree = `--work-tree=${work}`;
   mustGit(gitDir, [tree, "config", "remote.origin.pushurl", NO_PUSH]);
+  if (headSha !== "") {
+    if (git(gitDir, ["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
+      mustGit(gitDir, ["fetch", "--quiet", source, headSha]);
+    }
+    mustGit(gitDir, [tree, "update-ref", "--no-deref", "HEAD", headSha]);
+  }
   if (git(gitDir, [tree, "rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0) mustGit(gitDir, [tree, "read-tree", "HEAD"]);
 }
 

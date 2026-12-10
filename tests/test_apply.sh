@@ -114,4 +114,25 @@ check "the bytes come from private.git, not from work/" eval '[ "$RC" -eq 0 ] &&
 work 'echo unreadable >u; chmod 000 u'; chmod -R u+rwX "$R/work"
 ds apply "$RUN"; check "a run whose capture failed is refused as such" eval '[ "$RC" -eq 2 ] && grep -qF "capture failed or was not recorded" <<<"$ERR_OUT" && [ ! -e u ]'
 
+cat >"$TMP/sig-apply.cjs" <<'JS'
+const fs = require("node:fs"), lstat = fs.lstatSync;
+let sent = false;
+fs.lstatSync = function (p, ...rest) {
+  if (!sent && String(p) === process.env.SIG_TARGET) { sent = true; process.kill(process.pid, "SIGTERM"); }
+  return lstat.call(this, p, ...rest);
+};
+require("node:module").syncBuiltinESMExports();
+JS
+work 'echo sigimmune >a'
+SIG_TARGET="$(cd "$TMP/work" && pwd -P)/a" NODE_OPTIONS="--require=$TMP/sig-apply.cjs" ds apply "$RUN"
+check "apply ignores SIGTERM once started and finishes cleanly" \
+  eval '[ "$RC" -eq 0 ] && [ "$(cat a)" = sigimmune ] && [ ! -e "$R/work" ]'
+git checkout -q -- a
+
+work 'echo part >a; rm d/k'
+chmod 555 d; ds apply "$RUN"; chmod 755 d
+check "delete-phase partial failure exits 1, lists a written, keeps d/k and run folder" \
+  eval '[ "$RC" -eq 1 ] && lists a && ! lists d/k && [ "$(cat a)" = part ] && [ -e d/k ] && [ -d "$R/base" ]'
+git checkout -q -- a d/k
+
 finish

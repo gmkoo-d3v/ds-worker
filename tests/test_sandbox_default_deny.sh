@@ -270,4 +270,17 @@ if ! base kill -0 "$victim" 2>/dev/null; then echo "SKIP an allow-default sandbo
   sleep 0.3
   check "refused: a signal to a process outside the sandbox (the supervising agent, ds-worker)" eval '[ "$rc" -ne 0 ] && kill -0 "$victim"'
 fi
+
+if ! base python3 -c 'import os; os.close(os.open("/dev/ptmx", os.O_RDWR | os.O_NOCTTY))' 2>/dev/null; then
+  echo "SKIP /dev/ptmx cannot be opened in an allow-default sandbox here"
+else
+  got_ptmx="$(inside python3 -c 'import os
+try:
+    os.close(os.open("/dev/ptmx", os.O_RDWR | os.O_NOCTTY)); print("opened")
+except OSError as e:
+    print("refused", e.errno)' 2>/dev/null)"
+  check "refused: opening /dev/ptmx inside the worker sandbox" [ "$got_ptmx" = "refused 1" ]
+fi
+check "allowed: binding localhost TCP socket inside the worker sandbox" \
+  [ "$(inside python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); s.close(); print("bound")' 2>/dev/null)" = bound ]
 finish

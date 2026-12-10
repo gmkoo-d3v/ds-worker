@@ -141,7 +141,7 @@ function allowedRule(rule, tools) {
         return true;
     return action === "external_directory" && ALLOWED_EXTERNAL_DIRS.has(at(rule, "resource"));
 }
-function verdict(found, access) {
+export function verdict(found, access) {
     const tools = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
     const [current] = found;
     if (found.length === 0) {

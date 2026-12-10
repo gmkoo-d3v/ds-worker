@@ -120,12 +120,33 @@ rm -f "$TMP/work/a" && git checkout -q -- a
 for n in $(seq 1 256); do printf 'base\n' >"note-$n"; done
 work 'for f in note-*; do echo one >"$f"; done'; one="$RUN"
 work 'for f in note-*; do echo two >"$f"; done'; two="$RUN"
-"$SKILL/bin/ds-worker" apply "$one" >/dev/null 2>&1 & p1=$!
-"$SKILL/bin/ds-worker" apply "$two" >/dev/null 2>&1 & p2=$!
-wait "$p1"; r1=$?; wait "$p2"; r2=$?
-check "two applies at once on the same folder: one applies, the other refuses, and the files are all from one run" \
-  eval '[ "$((r1 + r2))" -eq 2 ] && [ "$((r1 * r2))" -eq 0 ] && [ "$(sort -u note-* | wc -l | tr -d " ")" = 1 ]'
+cat >"$TMP/hold-barrier.cjs" <<'JS'
+const fs = require("node:fs"), rename = fs.renameSync;
+fs.renameSync = function (from, to, ...rest) {
+  const r = rename.call(this, from, to, ...rest);
+  if (String(to) === process.env.HOLD_LOCK) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
+  return r;
+};
+require("node:module").syncBuiltinESMExports();
+JS
+WORK_LOCK="$(lockdir "$TMP/work")"
+HOLD_LOCK="$WORK_LOCK" NODE_OPTIONS="--require=$TMP/hold-barrier.cjs" "$SKILL/bin/ds-worker" apply "$one" >/dev/null 2>"$TMP/p1.err" & p1=$!
+for _ in $(seq 1 100); do [ -d "$WORK_LOCK" ] && break; sleep 0.02; done
+check "barrier sees active target lock directory" [ -d "$WORK_LOCK" ]
+"$SKILL/bin/ds-worker" apply "$two" >/dev/null 2>"$TMP/p2.err"; r2=$?
+wait "$p1"; r1=$?
+check "two applies with deterministic lock barrier: holder succeeds, contender refuses with exit 2" \
+  eval '[ "$r1" -eq 0 ] && [ "$r2" -eq 2 ] && grep -qF "another apply is running" "$TMP/p2.err" && [ "$(sort -u note-* | tr -d " ")" = one ]'
 rm -f note-*
+
+work 'echo corrupt >>a'; before="$(untouched)"
+mkdir -p "$WORK_LOCK"; printf 'not-a-pid tok\n' >"$WORK_LOCK/pid"
+ds apply "$RUN"
+check "a lock with a corrupt pid is refused with exit 2 and writes nothing" \
+  eval '[ "$RC" -eq 2 ] && grep -qF "another apply is running" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
+rm -rf "$WORK_LOCK"
 
 work 'echo inrepo >>d/k'; git init -q d; before="$(untouched)"
 ds apply "$RUN"

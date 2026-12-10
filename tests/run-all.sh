@@ -18,7 +18,13 @@ wait
 failed=0
 for t in test_*.sh; do
   o="$(cat "$out/$t.out")"
-  if [ "$(cat "$out/$t.rc")" = 0 ]; then printf '%s %s\n' "$(grep -q ^SKIP <<<"$o" && echo SKIP || echo PASS)" "$t"
+  if [ "$(cat "$out/$t.rc")" = 0 ]; then
+    if grep -q '^SKIP' <<<"$o"; then
+      printf 'SKIP %s\n' "$t"
+    else
+      printf 'PASS %s\n' "$t"
+      grep -q '^NOTE SKIP' <<<"$o" && grep '^NOTE SKIP' <<<"$o" | sed 's/^/    /'
+    fi
   else printf 'FAIL %s\n%s\n' "$t" "$(grep -v '^PASS' <<<"$o" | sed 's/^/    /')"; failed=1
   fi
 done

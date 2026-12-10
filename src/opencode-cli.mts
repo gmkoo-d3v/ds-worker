@@ -138,7 +138,7 @@ function allowedRule(rule: unknown, tools: unknown[]): boolean {
   return action === "external_directory" && ALLOWED_EXTERNAL_DIRS.has(at(rule, "resource"));
 }
 
-function verdict(found: Agent[], access: "read-only" | "write"): string {
+export function verdict(found: Agent[], access: "read-only" | "write"): string {
   const tools: unknown[] = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];
   const [current] = found;
   if (found.length === 0) {

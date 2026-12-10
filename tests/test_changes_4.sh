@@ -66,4 +66,23 @@ PATH="$TMP/bin:$TMP/nodebin:/usr/bin:/bin" DS_WORKER_SANDBOX=off STUB_CHECK='mv 
 mv "$TMP/bin/opencode.gone" "$TMP/bin/opencode"
 check "an opencode gone after the agent check is exit 1, with the reason in the stderr log" \
   eval '[ "$RC" -eq 1 ] && grep -q "spawn opencode ENOENT" "$(field .stderr_log)"'
+
+mkdir -p "$TMP/upstream" && (
+  cd "$TMP/upstream" && git init -q . && echo 1 >f && git add f && git commit -qm one && echo 2 >f && git commit -qm two
+)
+git clone --quiet --depth 1 "file://$TMP/upstream" "$TMP/shallow"
+work 'echo sh >new.txt' --dir "$TMP/shallow"
+check "shallow clone worker succeeds and records new.txt" [ "$RC" -eq 0 -a "$(field '.changed_files | tojson')" = '["new.txt"]' ]
+ds apply "$(field .run)"
+check "shallow clone change applies cleanly" [ "$RC" -eq 0 -a "$(cat "$TMP/shallow/new.txt")" = sh ]
+
+mkdir -p "$TMP/detached" && (
+  cd "$TMP/detached" && git init -q . && echo 1 >f && git add f && git commit -qm one && echo 2 >f && git commit -qm two && git checkout -q --detach HEAD~1
+)
+want_sha="$(git -C "$TMP/detached" rev-parse HEAD)"
+work 'git rev-parse HEAD >head.seen; echo det >det.txt' --dir "$TMP/detached"
+check "detached HEAD worker preserves exact detached HEAD in copy" \
+  eval '[ "$RC" -eq 0 ] && [ "$(tr -d "\n" <"$(field .work_dir)/head.seen")" = "$want_sha" ]'
+ds apply "$(field .run)"
+check "detached HEAD change applies cleanly" [ "$RC" -eq 0 -a "$(cat "$TMP/detached/det.txt")" = det ]
 finish

@@ -85,6 +85,8 @@ export STUB_BODY='{"choices":[{"message":{"content":"   "},"finish_reason":"stop
 check "blank content is JSON with exit 4" [ "$RC" -eq 4 -a "$(jq -e .exit <<<"$OUT")" = 4 ]
 export STUB_BODY='{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}'; ds direct --json "hi"
 check "finish_reason length: exit 4 and .text is partial" [ "$RC" -eq 4 -a "$(jq -e '.exit == 4 and .text == "partial"' <<<"$OUT")" = true ]
+export STUB_BODY='{"choices":[{"message":{"content":"cut"},"finish_reason":"content_filter"}]}'; ds direct --json "hi"
+check "finish_reason content_filter: exit 4 and .text is cut" [ "$RC" -eq 4 -a "$(jq -e '.exit == 4 and .text == "cut" and (.errors[0] | contains("content_filter"))' <<<"$OUT")" = true ]
 export STUB_BODY='{"error":{"message":"bad"}}'; ds direct --json "hi"
 check "a 200 with error: exit 4 and .errors[0] is bad" [ "$RC" -eq 4 -a "$(jq -e '.errors[0] == "bad"' <<<"$OUT")" = true ]
 export STUB_BODY='{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}' STUB_HTTP=200
@@ -96,7 +98,7 @@ printf '\n\n\n' >"$TMP/blank.txt"; ds direct --file "$TMP/blank.txt" "hi"
 check "a file of blank lines works" [ "$RC" -eq 0 ]
 ds direct --model nameless "hi"; check "a model without provider is refused" [ "$RC" -eq 2 ]
 DS_MODEL_ENDPOINT="" ds direct --model other/m "hi"; check "no known address is refused" [ "$RC" -eq 2 ]
-for o in --dir --session --variant --idle-timeout; do ds direct "$o" x "hi"; check "$o is refused with exit 2" [ "$RC" -eq 2 ]; done
+for o in --dir --session --variant --idle-timeout --continue --raw; do ds direct "$o" x "hi"; check "$o is refused with exit 2" [ "$RC" -eq 2 ]; done
 mkdir -p "$DS_STATE_DIR/runs/x-worker/work"; rm -f "$TMP/opencode.calls"
 cd "$DS_STATE_DIR/runs/x-worker/work" || exit 1; RC=9; DS_MODEL_ENDPOINT="" ds direct "hi"; cd "$TMP" || exit 1
 check "direct from a folder inside DS_STATE_DIR is refused, and runs no opencode debug config there" \
