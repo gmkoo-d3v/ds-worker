@@ -10,14 +10,8 @@ for f in "$SKILL"/agents/*.md; do
   if [ "$name" = ds-worker ]; then
     check "$name denies external_directory completely" grep -qE '^  external_directory: *deny$' <<<"$head"
   else
-    check "$name scopes external_directory with *:deny and no /tmp/opencode" \
-      eval '[ "$(sed -n '\''/^  external_directory:/{n;p;}'\'' <<<"$head" | tr -d " ")" = "\"*\":deny" ] && ! grep -qE "\"/tmp/opencode(/|\")" <<<"$head" && [ -z "$(awk '\''/^  external_directory:/{e=1;next} /^  [a-z_]/{e=0} e && /\"\*\": *allow/'\'' <<<"$head")" ]'
-    if [ "$name" != doc-critic ]; then
-      for t in list glob; do
-        check "$name denies external temp enumeration in $t" \
-          eval 'awk -v k="  $t:" '\''$0==k{in_s=1;next} /^  [a-z_]/{in_s=0} in_s'\'' <<<"$head" | grep -q "\"/private/var/folders/\*\*\": deny"'
-      done
-    fi
+    check "$name scopes external_directory with *:deny and only per-run ds-worker temp dirs" \
+      eval '[ "$(sed -n '\''/^  external_directory:/{n;p;}'\'' <<<"$head" | tr -d " ")" = "\"*\":deny" ] && ! grep -qE "\"/tmp/opencode(/|\")" <<<"$head" && ! grep -qE "\"(/private)?/var/folders/\*/\*/T/opencode(/|\")" <<<"$head" && ! grep -qE "\"/run/user/\*/(tmp/)?opencode(/|\")" <<<"$head" && [ -z "$(awk '\''/^  external_directory:/{e=1;next} /^  [a-z_]/{e=0} e && /\"\*\": *allow/'\'' <<<"$head")" ]'
   fi
   [ "$name" = ds-worker ] || check "$name may neither edit nor run commands" [ -z "$(grep -E '^ +(edit|bash): *allow' <<<"$head")" ]
 done

@@ -11,38 +11,23 @@ permission:
   edit: deny
   bash: deny
   read: allow
-  glob:
-    "*": allow
-    "/private/var/folders/**": deny
-    "/var/folders/**": deny
-    "/run/user/**": deny
+  glob: allow
   grep: allow
-  list:
-    "*": allow
-    "/private/var/folders/**": deny
-    "/var/folders/**": deny
-    "/run/user/**": deny
+  list: allow
   lsp: allow
   task: deny
   skill: deny
   webfetch: deny
   websearch: deny
-  # Default-deny outside the working directory, while allowing only OpenCode's
-  # own 0700 per-user or per-run temp directories (no shared /tmp/opencode).
+  # Default-deny outside the working directory, while allowing only ds-worker's
+  # per-run 0700 isolated temp directories (never shared host .../T/opencode or
+  # /tmp/opencode, because OpenCode's read tool lists directory contents).
   external_directory:
     "*": deny
-    "/private/var/folders/*/*/T/opencode": allow
-    "/private/var/folders/*/*/T/opencode/**": allow
-    "/var/folders/*/*/T/opencode": allow
-    "/var/folders/*/*/T/opencode/**": allow
     "/private/var/folders/*/*/T/ds-worker-*/opencode": allow
     "/private/var/folders/*/*/T/ds-worker-*/opencode/**": allow
     "/var/folders/*/*/T/ds-worker-*/opencode": allow
     "/var/folders/*/*/T/ds-worker-*/opencode/**": allow
-    "/run/user/*/opencode": allow
-    "/run/user/*/opencode/**": allow
-    "/run/user/*/tmp/opencode": allow
-    "/run/user/*/tmp/opencode/**": allow
     "/run/user/*/ds-worker-*/opencode": allow
     "/run/user/*/ds-worker-*/opencode/**": allow
   # MCP tools sit outside every native permission above. `bash: deny` does not

@@ -9,10 +9,8 @@ const BASE_READ_PERMS = [
   { action: "*", resource: "*", effect: "deny" },
   { action: "read", resource: "*", effect: "allow" },
   { action: "glob", resource: "*", effect: "allow" },
-  { action: "glob", resource: "/private/var/folders/**", effect: "deny" },
   { action: "grep", resource: "*", effect: "allow" },
   { action: "list", resource: "*", effect: "allow" },
-  { action: "list", resource: "/private/var/folders/**", effect: "deny" },
   { action: "lsp", resource: "*", effect: "allow" },
 ];
 
@@ -80,16 +78,20 @@ test("verdict rejects extra tools, broad or /tmp external_directory, missing den
     { action: "serena_execute_shell_command", resource: "*", effect: "allow" },
     { action: "shell", resource: "*", effect: "allow" },
     { action: "external_directory", resource: "*", effect: "allow" },
+    { action: "external_directory", resource: "/private/var/folders/*/*/T/opencode", effect: "allow" },
+    { action: "external_directory", resource: "/private/var/folders/*/*/T/opencode/**", effect: "allow" },
+    { action: "external_directory", resource: "/run/user/*/opencode", effect: "allow" },
+    { action: "external_directory", resource: "/run/user/*/tmp/opencode", effect: "allow" },
     { action: "external_directory", resource: "/tmp/opencode", effect: "allow" },
     { action: "external_directory", resource: "/tmp/opencode/**", effect: "allow" },
     { action: "external_directory", resource: "/tmp/**", effect: "allow" },
     { action: "external_directory", resource: "/Users/x/.ssh", effect: "allow" },
-    { action: "external_directory", resource: "/private/var/folders/*/*/T/opencode", effect: "ask" },
+    { action: "external_directory", resource: "/private/var/folders/*/*/T/ds-worker-*/opencode", effect: "ask" },
   ]) {
     assert.match(verdict([{ mode: "all", permissions: [...BASE_READ_PERMS, { action: "external_directory", resource: "*", effect: "deny" }, extra] }], "read-only"), /has more permissions/);
   }
   assert.match(
-    verdict([{ mode: "all", permissions: [...BASE_READ_PERMS, { action: "external_directory", resource: "/private/var/folders/*/*/T/opencode", effect: "allow" }] }], "read-only"),
+    verdict([{ mode: "all", permissions: [...BASE_READ_PERMS, { action: "external_directory", resource: "/private/var/folders/*/*/T/ds-worker-*/opencode", effect: "allow" }] }], "read-only"),
     /has more permissions/,
   );
   assert.match(verdict([{ mode: "", permissions: BASE_READ_PERMS }], "read-only"), /unexpected mode=/);
@@ -135,15 +137,8 @@ test("persona files and ALLOWED_EXTERNAL_DIRS share a single source of truth", (
       assert.ok(m, `${name}: unexpected external_directory entry '${entry}'`);
       return m[1]!;
     });
+    assert.equal(ALLOWED_EXTERNAL_DIRS.size, 6);
     assert.deepEqual([...allowed].sort(), [...ALLOWED_EXTERNAL_DIRS].sort(), `${name}: drift from ALLOWED_EXTERNAL_DIRS`);
-    if (name !== "doc-critic.md") {
-      for (const tool of ["list", "glob"]) {
-        const rules = section(fm, tool);
-        assert.ok(rules.includes('"/private/var/folders/**": deny'), `${name} ${tool}`);
-        assert.ok(rules.includes('"/var/folders/**": deny'), `${name} ${tool}`);
-        assert.ok(rules.includes('"/run/user/**": deny'), `${name} ${tool}`);
-      }
-    }
   }
 });
 

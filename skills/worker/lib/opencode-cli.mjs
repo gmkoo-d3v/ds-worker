@@ -126,18 +126,10 @@ export async function checkAgent(agent, dir, access, cancel, wrap, env, scratch)
     return oversized ? OVERSIZED : verdict(found, access);
 }
 export const ALLOWED_EXTERNAL_DIRS = new Set([
-    "/private/var/folders/*/*/T/opencode",
-    "/private/var/folders/*/*/T/opencode/**",
-    "/var/folders/*/*/T/opencode",
-    "/var/folders/*/*/T/opencode/**",
     "/private/var/folders/*/*/T/ds-worker-*/opencode",
     "/private/var/folders/*/*/T/ds-worker-*/opencode/**",
     "/var/folders/*/*/T/ds-worker-*/opencode",
     "/var/folders/*/*/T/ds-worker-*/opencode/**",
-    "/run/user/*/opencode",
-    "/run/user/*/opencode/**",
-    "/run/user/*/tmp/opencode",
-    "/run/user/*/tmp/opencode/**",
     "/run/user/*/ds-worker-*/opencode",
     "/run/user/*/ds-worker-*/opencode/**",
 ]);

@@ -123,18 +123,10 @@ export async function checkAgent(agent: string, dir: string, access: "read-only"
 }
 
 export const ALLOWED_EXTERNAL_DIRS = new Set<string>([
-  "/private/var/folders/*/*/T/opencode",
-  "/private/var/folders/*/*/T/opencode/**",
-  "/var/folders/*/*/T/opencode",
-  "/var/folders/*/*/T/opencode/**",
   "/private/var/folders/*/*/T/ds-worker-*/opencode",
   "/private/var/folders/*/*/T/ds-worker-*/opencode/**",
   "/var/folders/*/*/T/ds-worker-*/opencode",
   "/var/folders/*/*/T/ds-worker-*/opencode/**",
-  "/run/user/*/opencode",
-  "/run/user/*/opencode/**",
-  "/run/user/*/tmp/opencode",
-  "/run/user/*/tmp/opencode/**",
   "/run/user/*/ds-worker-*/opencode",
   "/run/user/*/ds-worker-*/opencode/**",
 ]);

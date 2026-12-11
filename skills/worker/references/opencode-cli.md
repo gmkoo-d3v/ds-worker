@@ -82,16 +82,17 @@ The agent is usable only when, after the last deny-everything rule
 role's set: `read`, `glob`, `grep`, `list`, `lsp` (plus `edit`, `shell` for `ds-worker`).
 `ds-worker` (`write`) requires `external_directory: deny` with zero external allows.
 Read-only roles (`ds-explorer`, `ds-reviewer`, `doc-critic`) allow `external_directory`
-after `"*": deny` **only** for `0700` per-UID / per-run OpenCode temp-dir patterns
-(`/private/var/folders/*/*/T/opencode{,/**}`, `/var/folders/*/*/T/opencode{,/**}`,
-`/private/var/folders/*/*/T/ds-worker-*/opencode{,/**}`,
-`/var/folders/*/*/T/ds-worker-*/opencode{,/**}`, `/run/user/*/opencode{,/**}`,
-`/run/user/*/tmp/opencode{,/**}`, `/run/user/*/ds-worker-*/opencode{,/**}` — never
-world-writable `/tmp/opencode`), while `ds-explorer` and `ds-reviewer` deny
-external `list`/`glob` enumeration on those prefixes and `ds-worker` CLI injects an
-isolated per-run `0700` `TMPDIR` for read-only runs when running under a standard
-`0700` temp parent. Any other `external_directory` allow (such as `*` or `/tmp/**`)
-or extra action is refused. Otherwise ds-worker refuses to start. OpenCode can
+after `"*": deny` **only** for `ds-worker`'s per-run `0700` isolated temp-dir patterns
+(`/private/var/folders/*/*/T/ds-worker-*/opencode{,/**}`,
+`/var/folders/*/*/T/ds-worker-*/opencode{,/**}`, and
+`/run/user/*/ds-worker-*/opencode{,/**}`), while `ds-worker` CLI injects an isolated
+per-run `0700` `TMPDIR` for read-only runs when running under a standard `0700` temp
+parent. Shared host temp directories (`/private/var/folders/*/*/T/opencode`,
+`/var/folders/*/*/T/opencode`, `/run/user/*/opencode`, `/run/user/*/tmp/opencode`, and
+world-writable `/tmp/opencode`) are all denied because OpenCode's `read` tool lists
+directory contents and would expose other sessions' temp files. Any other
+`external_directory` allow (such as `*`, shared `.../T/opencode`, or `/tmp/**`) or
+extra action is refused. Otherwise ds-worker refuses to start. OpenCode can
 silently replace an unusable agent with the unrestricted default one, and a project
 can redefine an agent of the same name.
 

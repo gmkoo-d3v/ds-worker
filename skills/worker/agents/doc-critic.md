@@ -12,22 +12,15 @@ permission:
   # granted. Everything below is allowed back by name.
   "*": deny
   read: allow
-  # Default-deny outside the working directory, while allowing only OpenCode's
-  # own 0700 per-user or per-run temp directories (no shared /tmp/opencode).
+  # Default-deny outside the working directory, while allowing only ds-worker's
+  # per-run 0700 isolated temp directories (never shared host .../T/opencode or
+  # /tmp/opencode, because OpenCode's read tool lists directory contents).
   external_directory:
     "*": deny
-    "/private/var/folders/*/*/T/opencode": allow
-    "/private/var/folders/*/*/T/opencode/**": allow
-    "/var/folders/*/*/T/opencode": allow
-    "/var/folders/*/*/T/opencode/**": allow
     "/private/var/folders/*/*/T/ds-worker-*/opencode": allow
     "/private/var/folders/*/*/T/ds-worker-*/opencode/**": allow
     "/var/folders/*/*/T/ds-worker-*/opencode": allow
     "/var/folders/*/*/T/ds-worker-*/opencode/**": allow
-    "/run/user/*/opencode": allow
-    "/run/user/*/opencode/**": allow
-    "/run/user/*/tmp/opencode": allow
-    "/run/user/*/tmp/opencode/**": allow
     "/run/user/*/ds-worker-*/opencode": allow
     "/run/user/*/ds-worker-*/opencode/**": allow
   edit: deny

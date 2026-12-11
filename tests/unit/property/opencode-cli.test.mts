@@ -17,6 +17,10 @@ const modeArb = fc.constantFrom("all", "primary", "subagent", "", "other");
 const extResources = [
   "*",
   ...ALLOWED_EXTERNAL_DIRS,
+  "/private/var/folders/*/*/T/opencode",
+  "/private/var/folders/*/*/T/opencode/**",
+  "/run/user/*/opencode",
+  "/run/user/*/tmp/opencode",
   "/tmp/opencode",
   "/tmp/opencode/**",
   "/tmp/**",
