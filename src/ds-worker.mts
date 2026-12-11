@@ -13,7 +13,7 @@ import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { heading, outcomeOf, reportComplete } from "./outcome.mts";
 import type { Reason } from "./outcome.mts";
 import { runWithWatchdog } from "./process-watchdog.mts";
-import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mts";
+import { LaunchRefused, checkAgent, launchRefusal, parseEvents, readerTempDir } from "./opencode-cli.mts";
 import type { Parsed } from "./opencode-cli.mts";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mts";
 
@@ -567,28 +567,6 @@ async function runWorker(options: Options, stateDir: string, profile: string): P
   const record = { ...result, target: prepared.target, prefix: prepared.prefix, base_tree: captured?.baseTree ?? null, work_tree: captured?.workTree ?? null };
   writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   return { result, logs };
-}
-
-function readerTempDir(): string | null {
-  let base = "";
-  if (process.platform === "darwin") {
-    try {
-      const real = realpathSync.native(tmpdir());
-      if (/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(real)) base = real;
-    } catch {}
-  } else if (process.platform === "linux") {
-    const runtime = process.env.XDG_RUNTIME_DIR ?? "";
-    if (runtime !== "") {
-      try {
-        const real = realpathSync.native(runtime);
-        if (/^\/run\/user\/\d+$/.test(real) && statSync(real).isDirectory()) base = real;
-      } catch {}
-    }
-  }
-  if (base === "") return null;
-  const dir = mkdtempSync(join(base, "ds-worker-"));
-  chmodSync(dir, 0o700);
-  return dir;
 }
 
 async function runReader(options: Options, stateDir: string): Promise<{ result: Result; logs: Logs }> {

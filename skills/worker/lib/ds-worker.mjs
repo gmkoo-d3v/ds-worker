@@ -9,7 +9,7 @@ import { callerDir, fileContains, headLines, insideFolder, onPath, readBytes, re
 import { prepareRun, removeRun, runStamp } from "./isolated-copy.mjs";
 import { heading, outcomeOf, reportComplete } from "./outcome.mjs";
 import { runWithWatchdog } from "./process-watchdog.mjs";
-import { LaunchRefused, checkAgent, launchRefusal, parseEvents } from "./opencode-cli.mjs";
+import { LaunchRefused, checkAgent, launchRefusal, parseEvents, readerTempDir } from "./opencode-cli.mjs";
 import { loadProfile, runEnv, sandboxCommand, sandboxEnv, sandboxPaths, sandboxProblem, workerEndpoint } from "./sandbox.mjs";
 const USAGE = `ds-worker — hand one unit of work to the model you configured (ds = delegated
 subagent). The caller is the supervisor: what this prints is a claim to verify.
@@ -554,33 +554,6 @@ async function runWorker(options, stateDir, profile) {
     const record = { ...result, target: prepared.target, prefix: prepared.prefix, base_tree: captured?.baseTree ?? null, work_tree: captured?.workTree ?? null };
     writeFileSync(join(prepared.run, "result.json"), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     return { result, logs };
-}
-function readerTempDir() {
-    let base = "";
-    if (process.platform === "darwin") {
-        try {
-            const real = realpathSync.native(tmpdir());
-            if (/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(real))
-                base = real;
-        }
-        catch { }
-    }
-    else if (process.platform === "linux") {
-        const runtime = process.env.XDG_RUNTIME_DIR ?? "";
-        if (runtime !== "") {
-            try {
-                const real = realpathSync.native(runtime);
-                if (/^\/run\/user\/\d+$/.test(real) && statSync(real).isDirectory())
-                    base = real;
-            }
-            catch { }
-        }
-    }
-    if (base === "")
-        return null;
-    const dir = mkdtempSync(join(base, "ds-worker-"));
-    chmodSync(dir, 0o700);
-    return dir;
 }
 async function runReader(options, stateDir) {
     const runs = join(stateDir, "runs");

@@ -107,6 +107,16 @@ STUB_TEXT="$EXPLORER_REPORT" STUB_AGENTS="$(jq -c 'map(.permissions += [{"action
 check "broad /tmp/** external_directory allow is refused" eval '[ "$RC" -eq 2 ] && grep -q "has more permissions" "$TMP/stderr"'
 STUB_TEXT="$EXPLORER_REPORT" STUB_AGENTS="$(jq -c 'map(.permissions += [{"action":"external_directory","resource":"*","effect":"allow"}])' "$TMP/agents.json")" ds explorer x
 check "wildcard external_directory allow is refused" eval '[ "$RC" -eq 2 ] && grep -q "has more permissions" "$TMP/stderr"'
+if [ "$(uname)" = Darwin ] && node -e 'const fs = require("fs"), os = require("os"); process.exit(/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(fs.realpathSync.native(os.tmpdir())) ? 0 : 1)'; then
+  STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='printf "%s\n" "$TMPDIR" >"$TMP/rtmp"; stat -f "%Lp" "$TMPDIR" >"$TMP/rmode"' ds explorer --dir "$TMP/work" x
+  check "reader gets isolated 0700 TMPDIR on macOS and cleans it up" \
+    eval '[ "$RC" -eq 0 ] && grep -qE "^/private/var/folders/[^/]+/[^/]+/T/ds-worker-" "$TMP/rtmp" && [ "$(cat "$TMP/rmode")" = 700 ] && [ ! -e "$(cat "$TMP/rtmp")" ]'
+  STUB_TEXT="" STUB_RUN='printf "%s\n" "$TMPDIR" >"$TMP/rtmp2"' ds explorer --dir "$TMP/work" x
+  check "reader cleans up isolated TMPDIR even when run fails" \
+    eval '[ "$RC" -eq 4 ] && [ ! -e "$(cat "$TMP/rtmp2")" ]'
+fi
+TMPDIR=/tmp STUB_TEXT="$EXPLORER_REPORT" STUB_RUN='printf "%s\n" "$TMPDIR" >"$TMP/rtmp3"' ds explorer --dir "$TMP/work" x
+check "reader falls back to inherited TMPDIR when /tmp is used" eval '[ "$RC" -eq 0 ] && [ "$(cat "$TMP/rtmp3")" = /tmp ]'
 export STUB_RUN="" DS_MODEL_ENDPOINT=http://stub/v1
 STUB_BODY=$'\357\273\277{"choices":[{"message":{"content":"ok"}}]}' ds direct --json x
 check "a reply that starts with a byte order mark is read" [ "$RC" -eq 0 -a "$(field .text)" = ok ]

@@ -1,4 +1,4 @@
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -138,6 +138,38 @@ export const ALLOWED_EXTERNAL_DIRS = new Set<string>([
   "/run/user/*/ds-worker-*/opencode",
   "/run/user/*/ds-worker-*/opencode/**",
 ]);
+
+export function readerTempBase(
+  platform: NodeJS.Platform,
+  tmp: string,
+  xdgRuntimeDir: string,
+  realpath: (p: string) => string = realpathSync.native,
+  isDir: (p: string) => boolean = (p) => statSync(p).isDirectory(),
+): string | null {
+  if (platform === "darwin") {
+    try {
+      const real = realpath(tmp);
+      if (/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(real)) return real;
+    } catch {}
+    return null;
+  }
+  if (platform === "linux" && xdgRuntimeDir !== "") {
+    try {
+      const real = realpath(xdgRuntimeDir);
+      if (/^\/run\/user\/\d+$/.test(real) && isDir(real)) return real;
+    } catch {}
+    return null;
+  }
+  return null;
+}
+
+export function readerTempDir(): string | null {
+  const base = readerTempBase(process.platform, tmpdir(), process.env.XDG_RUNTIME_DIR ?? "");
+  if (base === null) return null;
+  const dir = mkdtempSync(join(base, "ds-worker-"));
+  chmodSync(dir, 0o700);
+  return dir;
+}
 
 export function verdict(found: Agent[], access: "read-only" | "write"): string {
   const tools: unknown[] = ["read", "glob", "grep", "list", "lsp", ...(access === "write" ? ["edit", "shell"] : [])];

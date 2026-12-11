@@ -82,6 +82,28 @@ check "a stale lock while another apply clears it (its breaker is held): exit 2,
   eval '[ "$RC" -eq 2 ] && grep -qF "(its lock is $(lockdir "$TMP/work").break)" <<<"$ERR_OUT" && grep -qF "remove the .break lock by hand" <<<"$ERR_OUT" && [ "$(untouched)" = "$before" ]'
 rm -rf "$(lockdir "$TMP/work")" "$(lockdir "$TMP/work").break"
 
+cat >"$TMP/race-breaker.cjs" <<'JS'
+const fs = require("fs"), rename = fs.renameSync;
+let hit = false;
+fs.renameSync = function (from, to) {
+  const r = rename.apply(this, arguments);
+  if (!hit && String(to) === `${process.env.RACE_LOCK}.break`) {
+    hit = true;
+    fs.writeFileSync(`${process.env.RACE_LOCK}/pid`, `${process.env.RACE_LIVE} newtoken\n`);
+  }
+  return r;
+};
+require("module").syncBuiltinESMExports();
+JS
+sleep 60 & live2=$!
+work 'echo race >>a'; before="$(untouched)"
+hold "$(lockdir "$TMP/work")" "$dead oldtoken"
+RACE_LOCK="$(lockdir "$TMP/work")" RACE_LIVE="$live2" NODE_OPTIONS="--require $TMP/race-breaker.cjs" ds apply "$RUN"
+check "a lock taken over while claiming the breaker is not stolen: exit 2, nothing written, new holder kept" \
+  eval '[ "$RC" -eq 2 ] && [ "$(untouched)" = "$before" ] && grep -qxF "$live2 newtoken" "$(lockdir "$TMP/work")/pid" && [ ! -e "$(lockdir "$TMP/work").break" ]'
+kill "$live2" 2>/dev/null; wait "$live2" 2>/dev/null
+rm -rf "$(lockdir "$TMP/work")" "$(lockdir "$TMP/work").break"
+
 cat >"$TMP/fail-rmdir.cjs" <<'JS'
 const fs = require("fs"), rmdir = fs.rmdirSync;
 let hit = false;
