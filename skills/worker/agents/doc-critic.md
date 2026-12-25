@@ -5,6 +5,7 @@ description: Reviews long-form documents (docs, reports, plans, task records) pr
 # unrestricted default agent when the target is mode: subagent (measured, see
 # skills/worker/references/opencode-cli.md), so it must not be subagent-only.
 mode: all
+steps: 20
 permission:
   # Default-deny first: OpenCode v2 starts every agent from `"*": allow`, so a
   # tool nobody named (the code-mode `execute` tool and what it exposes, such

@@ -2,6 +2,7 @@
 description: Implementer for tightly specified changes (ds = delegated subagent). Edits files and runs verification commands, then reports what it actually ran and what the output actually was. Does not expand scope.
 mode: all
 temperature: 0.1
+steps: 50
 permission:
   # Default-deny first: OpenCode v2 starts every agent from `"*": allow`, so a
   # tool nobody named (the code-mode `execute` tool and what it exposes, such

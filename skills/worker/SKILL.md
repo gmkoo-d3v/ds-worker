@@ -164,10 +164,14 @@ reason; run it yourself after `apply`.
 
 Independent read-only pieces go at once. Two `worker`s can run at once, each in its
 own copy, but give them disjoint files: after the first `apply`, the second refuses
-if its patch touches a path the first one changed. `--session <id>` continues an earlier read-only
-run, cheaper and sharper than a fresh call; past three or four round trips, start a
-new session. A `worker` cannot continue a session: give a follow-up a fresh run with
-the full instruction. `--json` gives the session id and tokens.
+if its patch touches a path the first one changed. Default to a fresh call (new session
+or new subagent) for every task. After a task completes, do not reuse its `--session` /
+`--continue` (or OpenCode subagent `task_id`) for the next task — reusing local-model
+sessions accumulates context, triggers compaction, and drops literal `file:line`
+evidence. Use `--session <id>` only for a single same-task recovery when a read-only
+role exits 4 (`FINAL_ARTIFACT_MISSING`) to emit the required report without re-reading.
+A `worker` cannot continue a session: give a follow-up a fresh run with the full
+instruction. `--json` gives the session id and tokens.
 
 ## When it fails
 
@@ -189,8 +193,9 @@ the full instruction. `--json` gives the session id and tokens.
   worker could then write the user's folder, `private.git` and `result.json`. Never
   set it on your own; ask the user first.
 - 4 — no required final report, or the model/OpenCode reported an error alongside
-  an HTTP 2xx or exit-0 run. For a read-only role, continue the same `--session` and
-  ask for it; otherwise treat the run as incomplete.
+  an HTTP 2xx or exit-0 run. For a read-only role, continue the same `--session` once
+  to ask for the formatted report (do not reuse for a new task); otherwise treat the
+  run as incomplete.
 - 5 — `--verify` failed: the work is not done. Read the verify log.
 - 124 — a time limit ended it; the work is uncertain. Inspect `raw_log`, `stderr_log`,
   `changed_files` and the patch; never automatically re-run a writing task.

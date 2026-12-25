@@ -2,6 +2,7 @@
 description: Read-only reviewer (ds = delegated subagent). Analyzes test logs, stack traces, diffs and build output; ranks root-cause candidates with evidence. Never edits, never claims a fix works.
 mode: all
 temperature: 0.1
+steps: 30
 permission:
   # Default-deny first: OpenCode v2 starts every agent from `"*": allow`, so a
   # tool nobody named (the code-mode `execute` tool and what it exposes, such
