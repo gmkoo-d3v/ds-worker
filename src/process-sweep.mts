@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 
 export type Row = { pid: number; ppid: number; pgid: number; sid: number; state: string; started: string };
-export type Table = { rows: Row[]; degraded: boolean };
+export type Table = { rows: Row[]; degraded: boolean; malformed: boolean };
 export type Snapshot = Map<number, string>;
 type Self = { pgid: number; sid: number };
 
@@ -20,11 +20,13 @@ const LIST_TIMEOUT = 5000;
 export function parseTable(text: string): Table | null {
   const rows: Row[] = [];
   let degraded = false;
+  let malformed = false;
   for (const line of text.split("\n")) {
     if (line.trim() === "") continue;
     const match = ROW.exec(line);
     if (!match) {
       degraded = true;
+      malformed = true;
       continue;
     }
     const sid = Number(match[4]);
@@ -32,7 +34,7 @@ export function parseTable(text: string): Table | null {
     if (sid < 0 || started === "") degraded = true;
     rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), sid, state: match[5] ?? "", started });
   }
-  return rows.length > 0 ? { rows, degraded } : null;
+  return rows.length > 0 ? { rows, degraded, malformed } : null;
 }
 
 export function processTable(timeout = LIST_TIMEOUT): Table | null {
@@ -60,25 +62,61 @@ export function targets(rows: Row[], leader: number, snapshot: Snapshot, leaderR
   const first = snapshot.get(leader);
   const current = byPid.get(leader);
   const reused = leaderReused || (first !== undefined && current !== undefined && (current.started === "" || current.started !== first));
-  const bySession = self !== null && self.sid > 0 && !reused;
+  const hasSelfSid = self !== null && self.sid > 0;
+  const bySession = hasSelfSid && !reused;
   const marked = new Set<number>();
+  const ppidAncestors = new Set<number>();
+  const groupAncestors = new Set<number>();
+
+  const markAncestor = (pid: number): void => {
+    if (pid <= 1 || pid === process.pid) return;
+    ppidAncestors.add(pid);
+    if (validLeader(pid, self)) groupAncestors.add(pid);
+  };
+
   for (const row of rows) {
+    if (row.pid <= 1 || row.pid === process.pid) continue;
     const known = (!reused || row.pid !== leader) && row.started !== "" && snapshot.get(row.pid) === row.started;
-    if ((bySession && row.sid === leader) || (!reused && row.pgid === leader) || known) marked.add(row.pid);
-  }
-  const found: number[] = [];
-  for (const row of rows) {
-    let at: Row | undefined = row;
-    for (let hops = 0; at !== undefined && hops <= rows.length; hops += 1) {
-      if (marked.has(at.pid)) {
-        found.push(row.pid);
-        break;
-      }
-      if (at.ppid <= 1 || at.ppid === at.pid) break;
-      at = byPid.get(at.ppid);
+    const isLeader = !reused && row.pid === leader;
+    if (isLeader || (bySession && row.sid === leader) || (!reused && row.pgid === leader) || known) {
+      marked.add(row.pid);
+      markAncestor(row.pid);
     }
   }
-  return found.filter((pid) => pid > 1 && pid !== process.pid && !(byPid.get(pid)?.state.startsWith("Z") ?? true));
+  if (!reused && current === undefined) {
+    markAncestor(leader);
+  }
+  for (const [snapPid, snapStart] of snapshot) {
+    if (snapStart === "" || (reused && snapPid === leader)) continue;
+    if (!byPid.has(snapPid)) {
+      markAncestor(snapPid);
+    }
+  }
+
+  let changed = true;
+  for (let pass = 0; changed && pass <= rows.length; pass += 1) {
+    changed = false;
+    for (const row of rows) {
+      if (row.pid <= 1 || row.pid === process.pid || marked.has(row.pid)) continue;
+      if (
+        ppidAncestors.has(row.ppid)
+        || groupAncestors.has(row.pgid)
+        || (hasSelfSid && groupAncestors.has(row.sid))
+      ) {
+        marked.add(row.pid);
+        markAncestor(row.pid);
+        changed = true;
+      }
+    }
+  }
+
+  const found: number[] = [];
+  for (const row of rows) {
+    if (marked.has(row.pid) && row.pid > 1 && row.pid !== process.pid && !row.state.startsWith("Z")) {
+      found.push(row.pid);
+    }
+  }
+  return found;
 }
 
 let known: Self | null = null;
@@ -88,7 +126,7 @@ let warnedPartial = false;
 function look(timeout: number): Table | null {
   const table = processTable(timeout);
   if (table === null) return null;
-  known = selfOf(table.rows) ?? known;
+  if (!table.malformed) known = selfOf(table.rows) ?? known;
   if (table.degraded && !warnedPartial) {
     process.stderr.write("ds-worker: some processes could not be identified (session or start time unknown): stopping what a step started may miss some\n");
     warnedPartial = true;
@@ -96,18 +134,39 @@ function look(timeout: number): Table | null {
   return table;
 }
 
+const unreliableSnapshots = new WeakSet<Snapshot>();
+
 export function snapshotOf(leader: number): Snapshot {
   const table = look(LIST_TIMEOUT);
-  if (table === null) return new Map();
+  if (!table || table.malformed) {
+    const snap: Snapshot = new Map();
+    unreliableSnapshots.add(snap);
+    return snap;
+  }
   const byPid = new Map(table.rows.map((row) => [row.pid, row]));
   return new Map(targets(table.rows, leader, new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""]));
 }
 
-export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boolean | (() => boolean)): Promise<void> {
+export type SweepResult = { ok: boolean; survivors: number[] };
+
+// Recheck all detached groups in one table immediately before freezing Stage A.
+// Never signal a historical PID here. An unconfirmed group blocks capture.
+export function finalSweep(leaders: ReadonlySet<number>): SweepResult {
+  if (leaders.size === 0) return { ok: true, survivors: [] };
+  const table = look(LIST_TIMEOUT);
+  if (!table || table.malformed) return { ok: false, survivors: [...leaders] };
+  const survivors = table.rows
+    .filter((row) => !row.state.startsWith("Z") && (leaders.has(row.pgid) || leaders.has(row.sid)))
+    .map((row) => row.pid);
+  return { ok: survivors.length === 0, survivors };
+}
+
+export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boolean | (() => boolean)): Promise<SweepResult> {
   if (!validLeader(leader, known)) {
     process.stderr.write(`ds-worker: not stopping anything for ${leader}: not a process ds-worker started\n`);
-    return;
+    return { ok: true, survivors: [] };
   }
+  const snapshotFailed = unreliableSnapshots.has(snapshot);
   const isAlive = (): boolean => (typeof leaderAlive === "function" ? leaderAlive() : leaderAlive);
   const deadline = performance.now() + 2000;
   let killed: number[] = [];
@@ -116,29 +175,39 @@ export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boo
     const remaining = deadline - performance.now();
     if (round > 0 && remaining <= 0) {
       process.stderr.write(`ds-worker: could not confirm that these stopped: ${killed.join(" ")}\n`);
-      return;
+      return { ok: false, survivors: killed };
     }
     const table = look(round === 0 ? LIST_TIMEOUT : remaining);
+    if (table?.malformed) {
+      // Never select signal targets from an incomplete listing.
+      return { ok: false, survivors: round === 0 ? [leader] : killed };
+    }
     if (table === null && round > 0) {
       process.stderr.write(`ds-worker: could not confirm that these stopped: ${killed.join(" ")}\n`);
-      return;
+      return { ok: false, survivors: killed };
     }
     if (table === null) {
-      if (!warnedList) process.stderr.write("ds-worker: cannot list processes here: check that OpenCode has really stopped\n");
+      if (!warnedList) process.stderr.write("ds-worker: cannot list processes here: check that child processes have really stopped\n");
       warnedList = true;
-      try { process.kill(-leader, "SIGKILL"); } catch {}
-      if (isAlive()) { try { process.kill(leader, "SIGKILL"); } catch {} }
-      return;
+      // An exited leader's numeric id may already belong to an unrelated group.
+      if (isAlive()) {
+        try { process.kill(-leader, "SIGKILL"); } catch {}
+        try { process.kill(leader, "SIGKILL"); } catch {}
+      }
+      return { ok: false, survivors: [leader] };
     }
     if (!isAlive() && table.rows.some((row) => row.pid === leader)) {
       reused = true;
       snapshot.delete(leader);
     }
     const left = targets(table.rows, leader, snapshot, reused);
-    if (left.length === 0) return;
+    if (left.length === 0) {
+      if (snapshotFailed) return { ok: false, survivors: killed.length > 0 ? killed : [leader] };
+      return { ok: true, survivors: [] };
+    }
     if (round > 0 && performance.now() >= deadline) {
       process.stderr.write(`ds-worker: still running after the stop: ${left.join(" ")}\n`);
-      return;
+      return { ok: false, survivors: left };
     }
     for (const pid of left) { try { process.kill(pid, "SIGKILL"); } catch {} }
     killed = left;

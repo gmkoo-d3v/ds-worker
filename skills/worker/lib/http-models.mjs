@@ -1,0 +1,333 @@
+import { fetchFireworksDocsCatalog, isFireworksEndpoint, sortFireworksModels, } from "./fireworks-catalog.mjs";
+import { buildRedactor } from "./config.mjs";
+function isPlainObject(v) {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+const CTRL_RE = /[\r\n\0]/;
+function emptyModelContexts() {
+    return Object.create(null);
+}
+const FIREWORKS_CANONICAL_NAME_RE = /^accounts\/fireworks\/(?:models|routers)\/[a-z0-9][a-z0-9._-]*$/i;
+export const MAX_PROBE_MODELS = 2000;
+export const MAX_PROBE_ALIASES_PER_MODEL = 50;
+export const MAX_PROBE_MODEL_ID_CHARS = 512;
+const ANSI_OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?/g;
+const ANSI_STR_RE = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?/g;
+const ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const ANSI_ESC_RE = /\x1b[ -/]*[0-~]/g;
+const MODEL_CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+function sanitizeModelId(raw, redact) {
+    if (raw === "")
+        return null;
+    let out = redact(raw)
+        .replace(ANSI_OSC_RE, "")
+        .replace(ANSI_STR_RE, "")
+        .replace(ANSI_CSI_RE, "")
+        .replace(ANSI_ESC_RE, "")
+        .replace(MODEL_CONTROL_CHARS_RE, "");
+    out = redact(out).trim();
+    if (out === "")
+        return null;
+    if (out.length > MAX_PROBE_MODEL_ID_CHARS) {
+        let end = MAX_PROBE_MODEL_ID_CHARS;
+        const lastCode = out.charCodeAt(end - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff)
+            end -= 1;
+        out = out.slice(0, end).trim();
+        if (out === "")
+            return null;
+    }
+    return out;
+}
+function sanitizeModelsAndContexts(rawModels, rawContexts, redact, maxModels = MAX_PROBE_MODELS) {
+    const models = [];
+    const seen = new Set();
+    const modelContexts = emptyModelContexts();
+    for (const raw of rawModels) {
+        if (models.length >= maxModels)
+            break;
+        const clean = sanitizeModelId(raw, redact);
+        if (clean === null)
+            continue;
+        if (!seen.has(clean)) {
+            seen.add(clean);
+            models.push(clean);
+        }
+        const ctx = Object.hasOwn(rawContexts, raw) ? rawContexts[raw] : undefined;
+        if (typeof ctx === "number" && Number.isSafeInteger(ctx) && ctx > 0 && !Object.hasOwn(modelContexts, clean)) {
+            modelContexts[clean] = ctx;
+        }
+    }
+    return { models, modelContexts };
+}
+function parseModelsPayload(parsed, redact) {
+    if (isPlainObject(parsed) && Boolean(parsed.error)) {
+        const rawMsg = isPlainObject(parsed.error) && typeof parsed.error.message === "string" && parsed.error.message.trim() !== ""
+            ? parsed.error.message
+            : typeof parsed.error === "string" && parsed.error.trim() !== ""
+                ? parsed.error
+                : JSON.stringify(parsed.error);
+        const msg = redact(rawMsg).slice(0, 300) || "models API error";
+        return { ok: false, error: `models API error: ${msg}` };
+    }
+    let items;
+    if (Array.isArray(parsed)) {
+        items = parsed;
+    }
+    else if (isPlainObject(parsed)) {
+        if (Array.isArray(parsed.data))
+            items = parsed.data;
+        else if (Array.isArray(parsed.models))
+            items = parsed.models;
+        else
+            return { ok: false, error: "unrecognized /models response shape (expected array or object with data/models array)" };
+    }
+    else {
+        return { ok: false, error: "unrecognized /models response shape (expected JSON array or object)" };
+    }
+    const models = [];
+    const seen = new Set();
+    const modelContexts = emptyModelContexts();
+    const record = (id, ctx) => {
+        if (!seen.has(id)) {
+            if (models.length >= MAX_PROBE_MODELS)
+                return;
+            seen.add(id);
+            models.push(id);
+        }
+        if (ctx !== null && !Object.hasOwn(modelContexts, id)) {
+            modelContexts[id] = ctx;
+        }
+    };
+    for (const item of items) {
+        if (models.length >= MAX_PROBE_MODELS)
+            break;
+        if (!isPlainObject(item))
+            continue;
+        let ctx = null;
+        for (const key of ["context_length", "contextLength", "max_model_len", "context_window", "max_context_length"]) {
+            const val = item[key];
+            if (typeof val === "number" && Number.isSafeInteger(val) && val > 0) {
+                ctx = val;
+                break;
+            }
+        }
+        const rawId = typeof item.id === "string" ? sanitizeModelId(item.id, redact) : null;
+        const rawName = typeof item.name === "string" ? sanitizeModelId(item.name, redact) : null;
+        let primaryId = null;
+        if (rawId !== null) {
+            if (rawName !== null && !rawId.startsWith("accounts/") && FIREWORKS_CANONICAL_NAME_RE.test(rawName)) {
+                primaryId = rawName;
+            }
+            else {
+                primaryId = rawId;
+            }
+        }
+        else if (rawName !== null) {
+            primaryId = rawName;
+        }
+        if (primaryId !== null) {
+            record(primaryId, ctx);
+        }
+        if (Array.isArray(item.aliases)) {
+            let aliasCount = 0;
+            for (const alias of item.aliases) {
+                if (aliasCount >= MAX_PROBE_ALIASES_PER_MODEL || models.length >= MAX_PROBE_MODELS)
+                    break;
+                if (typeof alias !== "string")
+                    continue;
+                const cleanAlias = sanitizeModelId(alias, redact);
+                if (cleanAlias === null)
+                    continue;
+                aliasCount += 1;
+                record(cleanAlias, ctx);
+            }
+        }
+    }
+    return { ok: true, models, modelContexts };
+}
+async function fetchModelsJson(url, headers, tc, redact, readBoundedText) {
+    try {
+        if (tc.abortReason() !== null) {
+            return { ok: false, status: null, error: `request aborted (${tc.abortReason()})` };
+        }
+        const res = await fetch(url, {
+            method: "GET",
+            headers,
+            redirect: "error",
+            signal: tc.signal,
+        });
+        if (!res.ok) {
+            const text = await readBoundedText(res, 16 * 1024).catch(() => "");
+            return { ok: false, status: res.status, error: redact(text).slice(0, 300) || `HTTP ${res.status}` };
+        }
+        const text = await readBoundedText(res, 4 * 1024 * 1024);
+        const parsed = JSON.parse(text);
+        const result = parseModelsPayload(parsed, redact);
+        if (!result.ok) {
+            return { ok: false, status: res.status, error: result.error };
+        }
+        return { ok: true, status: res.status, models: result.models, modelContexts: result.modelContexts };
+    }
+    catch (error) {
+        const why = tc.abortReason();
+        const msg = why !== null ? `request aborted (${why})` : error instanceof Error ? error.message : String(error);
+        return { ok: false, status: null, error: redact(msg).slice(0, 300) };
+    }
+}
+export async function probeModelsImpl(opts, deps) {
+    const apiKey = opts.apiKey ?? "";
+    const keyRedact = apiKey === "" ? null : buildRedactor([apiKey]);
+    const redact = (text) => {
+        const first = opts.redact ? opts.redact(text) : text;
+        return keyRedact !== null ? keyRedact(first) : first;
+    };
+    let parsedEndpoint;
+    try {
+        parsedEndpoint = deps.validateV3Endpoint(opts.endpoint, apiKey !== "");
+    }
+    catch (error) {
+        return {
+            ok: false,
+            status: null,
+            models: [],
+            modelContexts: emptyModelContexts(),
+            error: redact(error instanceof Error ? error.message : String(error)),
+        };
+    }
+    if (apiKey !== "" && CTRL_RE.test(apiKey)) {
+        return {
+            ok: false,
+            status: null,
+            models: [],
+            modelContexts: emptyModelContexts(),
+            error: "API key must not contain CR, LF, or NUL",
+        };
+    }
+    const url = deps.joinEndpointPath(parsedEndpoint, "models");
+    const headers = apiKey === "" ? {} : { Authorization: `Bearer ${apiKey}` };
+    const timeoutMs = opts.timeoutMs ?? 5000;
+    const deadlineMs = performance.now() + timeoutMs;
+    const tc = deps.makeTimeoutController(opts.signal, deadlineMs, undefined);
+    const fireworksRegion = isFireworksEndpoint(opts.endpoint);
+    try {
+        if (fireworksRegion === null) {
+            const res = await fetchModelsJson(url, headers, tc, redact, deps.readBoundedText);
+            if (!res.ok) {
+                return {
+                    ok: false,
+                    status: res.status,
+                    models: [],
+                    modelContexts: emptyModelContexts(),
+                    error: res.error,
+                };
+            }
+            return {
+                ok: true,
+                status: res.status,
+                models: res.models,
+                modelContexts: res.modelContexts,
+                error: null,
+            };
+        }
+        const primaryPromise = fetchModelsJson(url, headers, tc, redact, deps.readBoundedText);
+        const serverlessPromise = apiKey !== ""
+            ? fetchModelsJson(new URL("/v1/serverless/models", parsedEndpoint.url.origin).href, headers, tc, redact, deps.readBoundedText)
+            : Promise.resolve(null);
+        const docsPromise = opts.includeDocsFallback === true
+            ? fetchFireworksDocsCatalog({
+                region: fireworksRegion,
+                docsBaseUrl: opts.docsBaseUrl,
+                timeoutMs,
+                signal: tc.signal,
+                redact,
+            })
+            : Promise.resolve(null);
+        const [primaryRes, serverlessRes, docsRes] = await Promise.all([
+            primaryPromise,
+            serverlessPromise,
+            docsPromise,
+        ]);
+        const primaryAuthFailed = !primaryRes.ok && (primaryRes.status === 401 || primaryRes.status === 403);
+        const serverlessUsable = !primaryAuthFailed
+            && serverlessRes !== null
+            && serverlessRes.ok
+            && (primaryRes.ok || serverlessRes.models.length > 0);
+        const apiOk = primaryRes.ok || serverlessUsable;
+        const apiStatus = primaryRes.ok
+            ? primaryRes.status
+            : serverlessUsable && serverlessRes !== null && serverlessRes.ok
+                ? serverlessRes.status
+                : primaryRes.status;
+        const apiErr = primaryRes.ok ? null : primaryRes.error;
+        if (apiOk) {
+            const mergedIds = new Set();
+            const mergedContexts = emptyModelContexts();
+            const mergeContextMap = (src) => {
+                for (const [id, ctx] of Object.entries(src)) {
+                    if (!Object.hasOwn(mergedContexts, id) && Number.isSafeInteger(ctx) && ctx > 0) {
+                        mergedContexts[id] = ctx;
+                    }
+                }
+            };
+            if (primaryRes.ok) {
+                for (const m of primaryRes.models)
+                    mergedIds.add(m);
+                mergeContextMap(primaryRes.modelContexts);
+            }
+            if (serverlessRes !== null && serverlessRes.ok) {
+                for (const m of serverlessRes.models)
+                    mergedIds.add(m);
+                mergeContextMap(serverlessRes.modelContexts);
+            }
+            if (docsRes !== null && docsRes.ok) {
+                const cleanDocs = sanitizeModelsAndContexts(docsRes.models, docsRes.modelContexts, redact);
+                for (const m of cleanDocs.models)
+                    mergedIds.add(m);
+                mergeContextMap(cleanDocs.modelContexts);
+            }
+            const sortedModels = sortFireworksModels(mergedIds).slice(0, MAX_PROBE_MODELS);
+            const boundedContexts = emptyModelContexts();
+            for (const m of sortedModels) {
+                if (Object.hasOwn(mergedContexts, m)) {
+                    boundedContexts[m] = mergedContexts[m];
+                }
+            }
+            return {
+                ok: true,
+                status: apiStatus,
+                models: sortedModels,
+                modelContexts: boundedContexts,
+                source: docsRes !== null && docsRes.ok ? "fireworks-api+docs" : "fireworks-api",
+                warning: null,
+                error: null,
+            };
+        }
+        if (docsRes !== null && docsRes.ok) {
+            const cleanDocs = sanitizeModelsAndContexts(docsRes.models, docsRes.modelContexts, redact);
+            return {
+                ok: true,
+                status: apiStatus,
+                models: cleanDocs.models,
+                modelContexts: cleanDocs.modelContexts,
+                source: "fireworks-docs",
+                warning: apiErr
+                    ? `Live Fireworks API unavailable (${apiErr}); loaded official Fireworks docs lineup`
+                    : "Loaded official Fireworks docs lineup",
+                error: null,
+            };
+        }
+        return {
+            ok: false,
+            status: apiStatus,
+            models: [],
+            modelContexts: emptyModelContexts(),
+            source: opts.includeDocsFallback === true ? "fireworks" : "fireworks-api",
+            warning: null,
+            error: apiErr || docsRes?.error || "Fireworks catalog unavailable",
+        };
+    }
+    finally {
+        tc.dispose();
+    }
+}

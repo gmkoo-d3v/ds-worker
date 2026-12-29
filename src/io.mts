@@ -1,11 +1,74 @@
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
-import { delimiter, join, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
 
 const CHUNK = 64 * 1024;
+const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+export const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+
+export function fold(name: string): string {
+  let current = name;
+  for (let round = 0; round < 8; round += 1) {
+    const next = current.normalize("NFKC").replace(IGNORABLE, "").toLowerCase().toUpperCase().toLowerCase();
+    if (next === current) return current;
+    current = next;
+  }
+  throw new Error(`a name does not settle under case folding: ${JSON.stringify(name)}`);
+}
+
+function stripTrailingSep(path: string): string {
+  if (path === "") return "";
+  let end = path.length;
+  while (end > 1 && path[end - 1] === sep) end -= 1;
+  return path.slice(0, end);
+}
+
+export function foldPath(path: string): string {
+  const trimmed = stripTrailingSep(path);
+  if (!CASE_INSENSITIVE_FS || trimmed === "" || trimmed === sep) return trimmed;
+  return trimmed.split(sep).map((seg) => {
+    if (seg === "") return "";
+    try {
+      return fold(seg);
+    } catch {
+      return seg.toLowerCase();
+    }
+  }).join(sep);
+}
 
 export function absent(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code;
   return code === "ENOENT" || code === "ENOTDIR";
+}
+
+export function canonicalPath(p: string, baseDir?: string): string {
+  const raw = isAbsolute(p) ? p : `${baseDir ?? process.cwd()}/${p}`;
+  try {
+    return realpathSync.native(raw);
+  } catch {
+    // Fall through to segment-by-segment resolution so symlink segments before `..`
+    // are still expanded even on ENOENT, ENOTDIR, EACCES, or ELOOP.
+  }
+  let cur: string = sep;
+  for (const seg of raw.split(sep)) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      try {
+        cur = realpathSync.native(cur);
+      } catch (error) {
+        if (!absent(error)) return cur;
+      }
+      cur = dirname(cur);
+      continue;
+    }
+    const next = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    try {
+      cur = realpathSync.native(next);
+    } catch (error) {
+      if (!absent(error)) return next;
+      cur = next;
+    }
+  }
+  return cur;
 }
 
 export function realPath(path: string): string | null {
@@ -21,7 +84,9 @@ export function insideFolder(path: string, folder: string): boolean {
   const here = realPath(path);
   const there = realPath(folder);
   if (here === null || there === null) return false;
-  return here === there || here.startsWith(there.endsWith(sep) ? there : `${there}${sep}`);
+  const nh = foldPath(here);
+  const nt = foldPath(there);
+  return nh === nt || nh.startsWith(nt.endsWith(sep) ? nt : `${nt}${sep}`);
 }
 
 export function headLines(file: string, count: number): string {

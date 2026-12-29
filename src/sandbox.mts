@@ -1,28 +1,21 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { opencode as runOpencode } from "./opencode-cli.mts";
-import { parseEndpoint, providerBaseUrl } from "./direct-call.mts";
-
-export type SandboxPaths = { work: string; tmp: string; opencode: string; shims: string; run: string; modelPort: number;
-  remote: string; servicePort: number };
+import { canonicalPath, pathsOverlap, realHome } from "./config.mts";
+import { foldPath } from "./io.mts";
+import { DeadlineExceeded } from "./process-watchdog.mts";
 
 const LAUNCHER = "/usr/bin/sandbox-exec";
 const PROBE_TIMEOUT = 10000;
-const MANAGED_SERVICE_PORT = 49374;
-const PROFILE = fileURLToPath(new URL("../sandbox/worker.sb", import.meta.url));
 
-export function workerEndpoint(model: string, cwd: string): string {
-  return providerBaseUrl(model.split("/")[0] ?? "", cwd) || "https://provider.invalid";
-}
-
-export function loadProfile(): string {
-  try {
-    return readFileSync(PROFILE, "utf8");
-  } catch {
-    return "";
+export function launchRefusal(status: number | null, stderr: string): string | null {
+  if (status !== 71) return null;
+  for (const raw of stderr.split("\n")) {
+    const line = raw.replace(/\r$/, "").trim();
+    if (/^sandbox-exec:/.test(line)) return line;
   }
+  return null;
 }
 
 const MKTEMP = `#!/bin/sh
@@ -60,57 +53,479 @@ function shims(run: string): string {
   return realpathSync.native(dir);
 }
 
-function servicePort(): number {
-  const status = runOpencode(["service", "status"]);
-  const port = Number(/^https?:\/\/[^/]+:(\d+)/.exec(status.stdout.split("\n")[0] ?? "")?.[1]);
-  return status.ok && Number.isInteger(port) && port > 0 && port < 65536 ? port : MANAGED_SERVICE_PORT;
+// ---------------------------------------------------------------------------
+// v3 Zero-Network Allowlist Seatbelt Engine (P2b)
+// ---------------------------------------------------------------------------
+
+export type V3ProfileKind = "reader" | "worker" | "helper";
+
+export class ToolchainRefusalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolchainRefusalError";
+  }
 }
 
-export function sandboxPaths(run: string, endpoint: string): SandboxPaths {
-  const parsed = parseEndpoint(endpoint);
-  if (parsed === null) throw new Error("model endpoint must be an http:// or https:// URL with a valid host and port");
-  return {
-    work: realpathSync.native(join(run, "work")),
-    tmp: realpathSync.native(join(run, "tmp")),
-    opencode: realpathSync.native(join(run, "opencode")),
-    shims: shims(run),
-    run: realpathSync.native(run),
-    modelPort: parsed.port,
-    remote: `${parsed.loopback ? "localhost" : "*"}:${parsed.port}`,
-    servicePort: servicePort(),
+export const FIXED_SYSTEM_READ_ROOTS: readonly string[] = [
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/System",
+  "/Library/Developer",
+  "/Library/Frameworks",
+  "/opt/homebrew/bin",
+  "/opt/homebrew/opt",
+  "/opt/homebrew/Cellar",
+  "/opt/homebrew/lib",
+];
+
+export const SYSTEM_DENY_ROOTS: readonly string[] = [
+  "/usr/local/etc",
+  "/usr/local/var",
+  "/opt/homebrew/etc",
+  "/opt/homebrew/var",
+  "/Library/Keychains",
+  "/Library/Application Support",
+  "/Library/Preferences",
+  "/private/var/db/dslocal",
+];
+
+export const USER_SECRET_SUBPATHS: readonly string[] = [
+  ".ssh",
+  ".pi",
+  ".codex",
+  ".claude",
+  ".config/ds-worker",
+  ".config/opencode",
+  ".aws",
+  ".gnupg",
+];
+
+// eslint-disable-next-line no-control-regex
+const SBPL_CTRL_RE = /[\x00-\x1f\x7f]/;
+
+export function escapeSbplString(value: string): string {
+  if (SBPL_CTRL_RE.test(value)) {
+    throw new ToolchainRefusalError("SBPL path contains forbidden control character");
+  }
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function isInsideOrEqual(target: string, root: string): boolean {
+  const t = foldPath(target);
+  const r = foldPath(root);
+  if (r === sep) return t.startsWith(sep);
+  return t === r || t.startsWith(`${r}${sep}`);
+}
+
+function isStrictOrEqualAncestor(ancestor: string, descendant: string): boolean {
+  return isInsideOrEqual(descendant, ancestor);
+}
+
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return canonicalPath(p);
+  }
+}
+
+export function userSecretDenyPaths(): string[] {
+  const out = new Set<string>();
+  const home = realHome();
+  const homes = new Set<string>();
+  if (home !== "") {
+    homes.add(home);
+    homes.add(safeRealpath(home));
+  }
+  for (const h of homes) {
+    for (const rel of USER_SECRET_SUBPATHS) {
+      const joined = join(h, rel);
+      out.add(joined);
+      out.add(safeRealpath(joined));
+    }
+  }
+  return [...out].filter((p) => p !== "" && p !== sep);
+}
+
+function findBinaryOnPath(name: string, pathEnv: string): string | null {
+  for (const dir of pathEnv.split(":")) {
+    if (!dir || !isAbsolute(dir)) continue;
+    const candidate = join(dir, name);
+    try {
+      if (statSync(candidate).isFile()) {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // ignore missing, directory, or non-executable entries
+    }
+  }
+  return null;
+}
+
+function isInsideFixedRoots(p: string): boolean {
+  return FIXED_SYSTEM_READ_ROOTS.some((root) => isInsideOrEqual(p, root));
+}
+
+function isForbiddenBroadOrSensitiveRoot(root: string, stateDir: string, activeConfigPath?: string): boolean {
+  const home = realHome();
+  const homeCan = home === "" ? "" : safeRealpath(home);
+  const broadRaw = ["/", "/opt", "/opt/homebrew", "/usr/local", "/Library", "/Users", "/home", "/private", "/private/var", "/private/tmp", "/var", "/tmp", "/System/Volumes", "/System/Volumes/Data"];
+  const broad = new Set<string>();
+  for (const b of broadRaw) {
+    broad.add(b);
+    broad.add(safeRealpath(b));
+  }
+  if (home !== "") broad.add(home);
+  if (homeCan !== "") broad.add(homeCan);
+  const normRoot = safeRealpath(root);
+  for (const b of broad) {
+    if (normRoot === b || isStrictOrEqualAncestor(normRoot, b)) return true;
+  }
+  const sensitive: string[] = [...SYSTEM_DENY_ROOTS, ...userSecretDenyPaths()];
+  if (activeConfigPath && activeConfigPath !== "") sensitive.push(safeRealpath(activeConfigPath));
+  if (stateDir !== "") sensitive.push(safeRealpath(stateDir));
+  for (const s of sensitive) {
+    if (isStrictOrEqualAncestor(normRoot, s) || isInsideOrEqual(normRoot, s)) return true;
+  }
+  return false;
+}
+
+export function deriveToolchains(opts: {
+  stateDir: string;
+  activeConfigPath?: string;
+  execPath?: string;
+  envPath?: string;
+  platform?: NodeJS.Platform;
+}): { extraRoots: string[]; resolvedBins: string[] } {
+  const platform = opts.platform ?? process.platform;
+  const envPath = opts.envPath ?? process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin";
+  const execBin = opts.execPath ?? process.execPath;
+  const candidates: string[] = [];
+  if (execBin && isAbsolute(execBin)) candidates.push(execBin);
+  for (const name of ["git", "npm", "tsc"]) {
+    const found = findBinaryOnPath(name, envPath);
+    if (found !== null) candidates.push(found);
+  }
+  const resolvedBins = [...new Set(candidates)];
+  if (platform !== "darwin") {
+    return { extraRoots: [], resolvedBins };
+  }
+
+  const extraRoots = new Set<string>();
+  for (const bin of resolvedBins) {
+    const realBin = safeRealpath(bin);
+    // Short-circuit: if BOTH resolved path and realpath are inside fixed system roots,
+    // skip ascension so we never widen /opt/homebrew/Cellar/git/<ver> to /opt/homebrew.
+    if (isInsideFixedRoots(bin) && isInsideFixedRoots(realBin)) {
+      continue;
+    }
+    const startDir = dirname(realBin);
+    let picked: string | null = null;
+    if (existsSync(join(startDir, "lib"))) {
+      picked = startDir;
+    } else if (startDir.endsWith(`${sep}bin`)) {
+      const parent = dirname(startDir);
+      if (existsSync(join(parent, "lib"))) picked = parent;
+      else picked = startDir;
+    } else {
+      picked = startDir;
+    }
+    if (picked === null || isInsideFixedRoots(picked)) continue;
+    if (isForbiddenBroadOrSensitiveRoot(picked, opts.stateDir, opts.activeConfigPath)) {
+      throw new ToolchainRefusalError(
+        `refusing derived TOOLCHAIN root '${picked}' for '${bin}': overlaps broad or sensitive directory`,
+      );
+    }
+    extraRoots.add(picked);
+  }
+  return { extraRoots: [...extraRoots], resolvedBins };
+}
+
+export function buildSanitizedPath(opts: {
+  resolvedBins: string[];
+  extraRoots: string[];
+  shimsDir?: string;
+  workDir?: string;
+  tmpDir?: string;
+  fakeHome?: string;
+  seatbeltActive: boolean;
+}): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const home = realHome();
+  const homeCan = home === "" ? "" : safeRealpath(home);
+  const workCan = opts.workDir ? safeRealpath(opts.workDir) : "";
+  const tmpCan = opts.tmpDir ? safeRealpath(opts.tmpDir) : "";
+  const fakeHomeCan = opts.fakeHome ? safeRealpath(opts.fakeHome) : "";
+  const shimsCan = opts.shimsDir ? safeRealpath(opts.shimsDir) : "";
+
+  const add = (dir: string, trustedShim = false): void => {
+    if (!dir || !isAbsolute(dir) || SBPL_CTRL_RE.test(dir)) return;
+    if (seen.has(dir)) return;
+    const can = safeRealpath(dir);
+    if (!trustedShim) {
+      if (workCan !== "" && pathsOverlap(can, workCan)) return;
+      if (tmpCan !== "" && pathsOverlap(can, tmpCan)) return;
+      if (fakeHomeCan !== "" && pathsOverlap(can, fakeHomeCan)) return;
+      if (home !== "" && dir === home) return;
+      if (homeCan !== "" && can === homeCan) return;
+      if (opts.seatbeltActive) {
+        const okFixed = isInsideFixedRoots(dir) && isInsideFixedRoots(can);
+        const okExtra = opts.extraRoots.some((r) => isInsideOrEqual(can, r) && isInsideOrEqual(dir, r));
+        if (!okFixed && !okExtra) return;
+      }
+    } else if (shimsCan !== "" && can !== shimsCan) {
+      return;
+    }
+    seen.add(dir);
+    out.push(dir);
   };
+
+  if (opts.shimsDir) add(opts.shimsDir, true);
+  for (const bin of opts.resolvedBins) add(dirname(bin));
+  for (const root of opts.extraRoots) add(join(root, "bin"));
+  for (const sys of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) {
+    if (!seen.has(sys)) {
+      seen.add(sys);
+      out.push(sys);
+    }
+  }
+  return out.join(":");
 }
 
-export function sandboxCommand(command: string[], paths: SandboxPaths, profile: string): string[] {
-  const params = { WORK: paths.work, TMP: paths.tmp, OPENCODE: paths.opencode, REMOTE: paths.remote,
-    SERVICEPORT: String(paths.servicePort) };
-  return [LAUNCHER, ...Object.entries(params).flatMap(([key, value]) => ["-D", `${key}=${value}`]), "-p", profile, ...command];
+export function resolveV3ProfilePath(kind: V3ProfileKind): string {
+  const relCandidates = [
+    `../sandbox/${kind}.sb`,
+    `../skills/worker/sandbox/${kind}.sb`,
+    `../../../../skills/worker/sandbox/${kind}.sb`,
+    `../../../skills/worker/sandbox/${kind}.sb`,
+  ];
+  for (const rel of relCandidates) {
+    const candidate = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(candidate)) return candidate;
+  }
+  return fileURLToPath(new URL(relCandidates[0]!, import.meta.url));
 }
 
-export function sandboxProblem(paths: SandboxPaths, profile: string): string | null {
-  if (profile === "") return `cannot read ${PROFILE}`;
-  const probe = sandboxCommand(["/usr/bin/true"], paths, profile);
-  const check = spawnSync(probe[0] ?? "", probe.slice(1), { ...{ detached: true }, encoding: "utf8", maxBuffer: Infinity, timeout: PROBE_TIMEOUT, killSignal: "SIGKILL" });
-  if (check.status === 0) return null;
+const v3ProfileCache = new Map<V3ProfileKind, string>();
+const mktempShimCache = new Map<string, string>();
+
+export function loadV3Profile(kind: V3ProfileKind): string {
+  const cached = v3ProfileCache.get(kind);
+  if (cached !== undefined) return cached;
+  try {
+    const text = readFileSync(resolveV3ProfilePath(kind), "utf8");
+    v3ProfileCache.set(kind, text);
+    return text;
+  } catch {
+    return "";
+  }
+}
+
+export function ensureMktempShim(run: string): string {
+  const cached = mktempShimCache.get(run);
+  if (cached !== undefined && existsSync(cached)) return cached;
+  const dir = shims(run);
+  const real = realpathSync.native(join(dir, "mktemp"));
+  mktempShimCache.set(run, real);
+  return real;
+}
+
+function collectAncestors(paths: string[]): string[] {
+  const out = new Set<string>();
+  for (const p of paths) {
+    if (!p || !isAbsolute(p)) continue;
+    let cur = dirname(p);
+    while (cur !== sep && cur !== "." && cur !== "") {
+      out.add(cur);
+      const next = dirname(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+  }
+  return [...out];
+}
+
+export type V3SandboxOptions = {
+  kind: V3ProfileKind;
+  stateDir: string;
+  runDir: string;
+  workDir?: string;
+  tmpDir?: string;
+  fakeHome: string;
+  shimsDir?: string;
+  mktempShim?: string;
+  stagedScript?: string;
+  trustedCodeFiles?: string[];
+  extraRoots?: string[];
+  resolvedBins?: string[];
+  activeConfigPath?: string;
+  verifyNetwork?: "none" | "loopback";
+};
+
+export function buildV3SandboxCommand(
+  command: string[],
+  opts: V3SandboxOptions,
+): { command: string[]; profileText: string; env: Record<string, string> } {
+  const baseTemplate = loadV3Profile(opts.kind);
+  if (baseTemplate === "") {
+    throw new Error(`cannot read ${opts.kind}.sb profile`);
+  }
+  const stateReal = safeRealpath(opts.stateDir);
+  const runReal = safeRealpath(opts.runDir);
+  const workReal = opts.workDir ? safeRealpath(opts.workDir) : runReal;
+  const tmpReal = opts.tmpDir ? safeRealpath(opts.tmpDir) : join(runReal, "tmp");
+  const fakeHomeReal = safeRealpath(opts.fakeHome);
+  const mktempReal = opts.mktempShim ? safeRealpath(opts.mktempShim) : join(runReal, "bin", "mktemp");
+  const tc = opts.extraRoots !== undefined && opts.resolvedBins !== undefined
+    ? { extraRoots: opts.extraRoots, resolvedBins: opts.resolvedBins }
+    : deriveToolchains({ stateDir: stateReal, activeConfigPath: opts.activeConfigPath });
+
+  const trustedFiles = (opts.trustedCodeFiles ?? []).map((f) => safeRealpath(f));
+  const trustedOutsideState = trustedFiles.filter((f) => !isInsideOrEqual(f, stateReal));
+  const trustedInsideState = trustedFiles.filter((f) => isInsideOrEqual(f, stateReal));
+
+  const targetPathsForMeta = [
+    runReal,
+    workReal,
+    tmpReal,
+    fakeHomeReal,
+    ...tc.extraRoots,
+    ...trustedFiles,
+    ...(opts.kind === "worker" ? [mktempReal] : []),
+    ...(opts.stagedScript ? [safeRealpath(opts.stagedScript)] : []),
+  ];
+  const allAncestors = collectAncestors(targetPathsForMeta);
+  const metaOutside = allAncestors.filter((a) => !isInsideOrEqual(a, stateReal));
+  const metaInside = allAncestors.filter((a) => isInsideOrEqual(a, stateReal));
+
+  const stage2Lines: string[] = [];
+  for (const r of tc.extraRoots) {
+    stage2Lines.push(`(allow file-read* (subpath "${escapeSbplString(r)}"))`);
+  }
+  for (const f of trustedOutsideState) {
+    stage2Lines.push(`(allow file-read* (literal "${escapeSbplString(f)}"))`);
+  }
+  for (const a of metaOutside) {
+    stage2Lines.push(`(allow file-read-metadata (literal "${escapeSbplString(a)}"))`);
+  }
+
+  const stage4Lines: string[] = [];
+  for (const a of metaInside) {
+    stage4Lines.push(`(allow file-read-metadata (literal "${escapeSbplString(a)}"))`);
+  }
+  for (const f of trustedInsideState) {
+    stage4Lines.push(`(allow file-read* (literal "${escapeSbplString(f)}"))`);
+  }
+  if (opts.stagedScript) {
+    stage4Lines.push(`(allow file-read* (literal "${escapeSbplString(safeRealpath(opts.stagedScript))}"))`);
+  }
+
+  const stage5Lines: string[] = [];
+  if (opts.kind === "worker" && opts.verifyNetwork === "loopback") {
+    stage5Lines.push('(allow network-bind network-inbound (local tcp "localhost:*"))');
+    stage5Lines.push('(allow network-outbound (remote tcp "localhost:*"))');
+  }
+
+  const stage6Lines: string[] = [];
+  for (const p of userSecretDenyPaths()) {
+    const esc = escapeSbplString(p);
+    stage6Lines.push(`(deny file-read* (subpath "${esc}") (with message "ds-worker"))`);
+    stage6Lines.push(`(deny file-write* (subpath "${esc}") (with message "ds-worker"))`);
+  }
+  if (opts.activeConfigPath && opts.activeConfigPath !== "") {
+    const escCfg = escapeSbplString(safeRealpath(opts.activeConfigPath));
+    stage6Lines.push(`(deny file-read* (literal "${escCfg}") (with message "ds-worker"))`);
+    stage6Lines.push(`(deny file-write* (literal "${escCfg}") (with message "ds-worker"))`);
+  }
+
+  const profileText = baseTemplate
+    .replace("; @STAGE2_DYNAMIC", () => stage2Lines.join("\n"))
+    .replace("; @STAGE4_DYNAMIC", () => stage4Lines.join("\n"))
+    .replace("; @STAGE5_NETWORK", () => stage5Lines.join("\n"))
+    .replace("; @STAGE6_USER_DENY", () => stage6Lines.join("\n"));
+
+  const params: Record<string, string> = {
+    STATE_DIR: stateReal,
+    ...(opts.kind === "helper"
+      ? { RUN_DIR: runReal }
+      : opts.kind === "reader"
+        ? { WORK: workReal, FAKE_HOME: fakeHomeReal }
+        : { WORK: workReal, TMP: tmpReal, FAKE_HOME: fakeHomeReal, MKTEMP_SHIM: mktempReal }),
+  };
+
+  const cmd = [
+    LAUNCHER,
+    ...Object.entries(params).flatMap(([k, v]) => ["-D", `${k}=${v}`]),
+    "-p",
+    profileText,
+    ...command,
+  ];
+
+  const shimsDir = opts.kind === "worker" ? (opts.shimsDir ?? dirname(mktempReal)) : undefined;
+  const pathValue = buildSanitizedPath({
+    resolvedBins: tc.resolvedBins,
+    extraRoots: tc.extraRoots,
+    shimsDir,
+    workDir: workReal,
+    tmpDir: tmpReal,
+    fakeHome: fakeHomeReal,
+    seatbeltActive: true,
+  });
+
+  const env: Record<string, string> = {
+    PATH: pathValue,
+    HOME: fakeHomeReal,
+    XDG_CONFIG_HOME: join(fakeHomeReal, ".config"),
+    TMPDIR: opts.kind === "reader" ? fakeHomeReal : tmpReal,
+    LANG: process.env.LANG || "C.UTF-8",
+    GIT_CONFIG_NOSYSTEM: "1",
+    OPENSSL_CONF: "/dev/null",
+    ...(opts.kind === "worker"
+      ? {
+          XDG_CACHE_HOME: join(tmpReal, "cache"),
+          npm_config_cache: join(tmpReal, "npm-cache"),
+        }
+      : {}),
+  };
+
+  return { command: cmd, profileText, env };
+}
+
+export function v3SandboxProblem(
+  opts: V3SandboxOptions,
+  deadlineMs?: number,
+): string | null {
+  let built: { command: string[]; profileText: string; env: Record<string, string> };
+  try {
+    built = buildV3SandboxCommand(["/usr/bin/true"], opts);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  let timeout = PROBE_TIMEOUT;
+  if (deadlineMs !== undefined && Number.isFinite(deadlineMs)) {
+    const left = deadlineMs - performance.now();
+    if (left <= 0) throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
+    timeout = Math.max(1, Math.min(PROBE_TIMEOUT, Math.floor(left)));
+  }
+  const check = spawnSync(built.command[0] ?? "", built.command.slice(1), {
+    env: { ...built.env, PWD: opts.workDir ?? opts.runDir },
+    encoding: "utf8",
+    maxBuffer: Infinity,
+    timeout,
+    killSignal: "SIGKILL",
+  });
   const code = (check.error as NodeJS.ErrnoException | undefined)?.code;
+  const refused = launchRefusal(check.status, check.stderr ?? "");
+  if (refused !== null) return refused;
+  if (deadlineMs !== undefined && Number.isFinite(deadlineMs) && performance.now() >= deadlineMs) {
+    throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
+  }
+  if (check.status === 0) return null;
   if (code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
   if (code === "ENOENT" && process.platform !== "darwin") return "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)";
   const first = (check.stderr ?? "").split("\n")[0] ?? "";
   return first !== "" ? first : `exit ${check.status ?? 127}`;
-}
-
-export function runEnv(run: string): Record<string, string> {
-  const real = realpathSync.native(run);
-  return {
-    TMPDIR: join(real, "tmp"),
-    XDG_DATA_HOME: join(real, "opencode", "data"),
-    XDG_STATE_HOME: join(real, "opencode", "state"),
-  };
-}
-
-export function sandboxEnv(paths: SandboxPaths): Record<string, string> {
-  return {
-    ...runEnv(paths.run),
-    PATH: `${paths.shims}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-  };
 }

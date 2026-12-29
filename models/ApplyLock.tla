@@ -12,7 +12,9 @@ variables
   started = {},
   exited = {},
   dead = {Dead},
-  holding = {};
+  holding = {},
+  runState = "active",
+  deleted = FALSE;
 
 define
   Alive(t) == \E q \in started \ (dead \cup exited) : SamePid(q, t)
@@ -61,6 +63,24 @@ Held:
   goto Done;
 Crit:
   holding := holding \cup {self};
+  either
+    await runState = "active" /\ ~deleted;
+    runState := "finalized";
+  or
+    await runState = "finalized" /\ ~deleted;
+    runState := "applying";
+  or
+    await runState = "applying" /\ ~deleted;
+    runState := "applied";
+  or
+    await runState = "applying" /\ ~deleted;
+    runState := "partial";
+  or
+    await runState \in {"finalized", "applied"};
+    deleted := TRUE;
+  or
+    skip;
+  end either;
 Leave:
   either
     if Mode = "token" then
@@ -80,4 +100,5 @@ end algorithm; *)
 
 Mutex == Cardinality(holding) <= 1
 ReleaseOwnLock == \A p \in Procs : (pc[p] = "Leave" /\ p \notin dead) => path = p
+NoDeleteActiveOrApplying == deleted => (runState \in {"finalized", "applied"})
 =============================================================================

@@ -1,49 +1,1133 @@
-import { readIfFile } from "./io.mts";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import type { Stats } from "node:fs";
+import { userInfo } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { absent, canonicalPath, foldPath } from "./io.mts";
+export { canonicalPath };
 
-export const KEYS = ["DS_MODEL", "DS_MODEL_CRITIC", "DS_MODEL_ENDPOINT", "DS_MODEL_API_KEY_ENV", "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR", "DS_WORKER_SANDBOX"] as const;
-export type Key = (typeof KEYS)[number];
-
-const HOME = process.env.HOME ?? "";
-export const configPath = process.env.DS_CONFIG || `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/ds-worker/config`;
-
-function parseValue(raw: string): string {
-  const value = raw.trim();
-  const quote = value[0];
-  if (quote === '"' || quote === "'") {
-    const end = value.indexOf(quote, 1);
-    if (end > 0) return value.slice(1, end);
-  }
-  return value.replace(/\s#.*/, "").trim();
+export function resolveConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { home?: string; xdgConfigHome?: string } = {},
+): string {
+  if (env.DS_CONFIG) return env.DS_CONFIG;
+  const xdg = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+  if (xdg !== "") return `${xdg}/ds-worker/config`;
+  const home = opts.home ?? env.HOME ?? "";
+  return `${home}/.config/ds-worker/config`;
 }
 
-export function fileValue(key: Key): string {
-  const text = readIfFile(configPath);
-  if (text === null) return "";
-  const line = new RegExp(`^\\s*${key}\\s*=(.*)`);
-  return text.toString("utf8").split("\n")
-    .map((text) => parseValue(line.exec(text)?.[1] ?? ""))
-    .filter(Boolean).at(-1) ?? "";
-}
+export const configPath = resolveConfigPath(process.env);
 
-function defaultValue(key: Key): string {
-  switch (key) {
-    case "DS_IDLE_TIMEOUT": return "1200";
-    case "DS_MAX_RUNTIME": return "3600";
-    case "DS_STATE_DIR": return `${process.env.XDG_STATE_HOME || `${HOME}/.local/state`}/ds-worker`;
-    case "DS_WORKER_SANDBOX": return process.platform === "darwin" ? "on" : "off";
-    default: return "";
+const MAX_CONFIG_BYTES = 1024 * 1024;
+
+export function realHome(): string {
+  try {
+    return userInfo().homedir || "";
+  } catch {
+    return "";
   }
 }
 
-export function setting(key: Key): { value: string; source: "environment" | "config file" | "default" } {
-  const home = (value: string) => (key === "DS_STATE_DIR" ? value.replace(/^~(?=\/|$)/, () => HOME) : value);
-  const fromEnvironment = process.env[key];
-  if (fromEnvironment) return { value: home(fromEnvironment), source: "environment" };
-  const fromFile = fileValue(key);
-  if (fromFile) return { value: home(fromFile), source: "config file" };
-  return { value: defaultValue(key), source: "default" };
+export function trustedConfigPath(): string {
+  const home = realHome();
+  return home === "" ? "" : join(home, ".config", "ds-worker", "config");
 }
 
-export function loadConfig(): Record<Key, string> {
-  return Object.fromEntries(KEYS.map((key) => [key, setting(key).value])) as Record<Key, string>;
+export function pathsOverlap(a: string, b: string): boolean {
+  const na = foldPath(a);
+  const nb = foldPath(b);
+  if (na === "" || nb === "") return false;
+  if (na === sep || nb === sep) return true;
+  return na === nb || na.startsWith(`${nb}${sep}`) || nb.startsWith(`${na}${sep}`);
+}
+
+export function overlapsPi(p: string, baseDir?: string, trustedHome?: string): boolean {
+  const candidates = [resolve(baseDir ?? process.cwd(), p), canonicalPath(p, baseDir)];
+  const homes = new Set([realHome(), process.env.HOME, trustedHome]);
+  for (const h of homes) {
+    if (!h) continue;
+    const piRaw = resolve(h, ".pi");
+    const piCan = canonicalPath(piRaw);
+    for (const c of candidates) {
+      if (pathsOverlap(c, piRaw) || pathsOverlap(c, piCan)) return true;
+    }
+  }
+  return false;
+}
+
+export function protectedPaths(stateDir: string, baseDir?: string): string[] {
+  const out: string[] = [];
+  const add = (p: string): void => {
+    if (p !== "") out.push(canonicalPath(p, baseDir));
+  };
+  add(configPath);
+  const rh = realHome();
+  if (rh !== "") add(join(rh, ".config", "ds-worker"));
+  if (process.env.XDG_CONFIG_HOME) add(join(process.env.XDG_CONFIG_HOME, "ds-worker"));
+  add(stateDir);
+  return [...new Set(out)];
+}
+
+export type SandboxPolicy = {
+  value: string;
+  source: "config file" | "default";
+  error: string | null;
+  warnings: string[];
+  trustedPath: string;
+};
+
+function checkTrustedAncestors(file: string, home: string, uid: number | undefined): boolean {
+  const stop = resolve(home);
+  let dir = dirname(resolve(file));
+  for (;;) {
+    let st: Stats;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (uid !== undefined && st.uid !== uid) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+    if (foldPath(dir) === foldPath(stop)) return true;
+    const parent = dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+function trustedSnapshot(path: string, ls: Stats | undefined, active?: ConfigSnapshot): ConfigSnapshot {
+  const stat = active?.stat;
+  if (ls && stat && ls.dev === stat.dev && ls.ino === stat.ino && ls.uid === stat.uid
+    && ls.mode === stat.mode && ls.size === stat.size && ls.mtimeMs === stat.mtimeMs
+    && ls.ctimeMs === stat.ctimeMs) return active;
+  return readConfigSnapshot(path);
+}
+
+export function sandboxPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot): SandboxPolicy {
+  const warnings: string[] = [];
+  const trustedPath = trustedConfigPath();
+  const def = process.platform === "darwin" ? "on" : "off";
+  if (process.env.DS_WORKER_SANDBOX) {
+    warnings.push("DS_WORKER_SANDBOX in the environment is ignored; configure it in the trusted home config instead");
+  }
+  if (trustedPath !== "" && overlapsPi(trustedPath)) {
+    return { value: "on", source: "default", error: "trusted home config overlaps ~/.pi", warnings, trustedPath };
+  }
+  const activeCan = canonicalPath(configPath);
+  const trustedCan = trustedPath === "" ? "" : canonicalPath(trustedPath);
+  if (stateDir !== undefined && stateDir !== "") {
+    const stateCan = canonicalPath(stateDir);
+    if (pathsOverlap(stateCan, activeCan) || (trustedCan !== "" && (pathsOverlap(stateCan, trustedCan) || pathsOverlap(stateCan, canonicalPath(dirname(trustedPath)))))) {
+      return { value: "on", source: "default", error: "DS_STATE_DIR must not overlap config path", warnings, trustedPath };
+    }
+  }
+  const isRedirected = trustedCan === "" || foldPath(activeCan) !== foldPath(trustedCan);
+  if (isRedirected) {
+    const active = activeSnapshot ?? readConfigSnapshot(configPath);
+    if (active.error !== null) return { value: def, source: "default", error: active.error, warnings, trustedPath };
+    if (active.exists) {
+      const val = active.entries.get("DS_WORKER_SANDBOX") ?? "";
+      if (val === "off") {
+        return { value: "on", source: "default", error: "DS_WORKER_SANDBOX=off is only allowed in the trusted home config, not a redirected config", warnings, trustedPath };
+      }
+      if (val !== "" && val !== "on") {
+        return { value: "on", source: "default", error: "DS_WORKER_SANDBOX must be on or off", warnings, trustedPath };
+      }
+    }
+  }
+  if (trustedPath !== "") {
+    let ls: Stats | undefined;
+    try {
+      ls = lstatSync(trustedPath, { throwIfNoEntry: false });
+    } catch {
+      ls = undefined;
+    }
+    if (ls?.isSymbolicLink()) {
+      return { value: "on", source: "default", error: "trusted home config must not be a symlink", warnings, trustedPath };
+    }
+    const trusted = trustedSnapshot(trustedPath, ls, isRedirected ? undefined : activeSnapshot);
+    if (trusted.error !== null) {
+      const denied = isRedirected && /^cannot open config file .*?: (?:EPERM|EACCES)$/.test(trusted.error);
+      return { value: def, source: "default", error: denied ? null : trusted.error, warnings, trustedPath };
+    }
+    if (trusted.stat !== null) {
+      const val = trusted.entries.get("DS_WORKER_SANDBOX") ?? "";
+      if (val !== "") {
+        if (val !== "on" && val !== "off") {
+          return { value: val, source: "config file", error: "DS_WORKER_SANDBOX must be on or off", warnings, trustedPath };
+        }
+        if (val === "off") {
+          const uid = process.getuid?.();
+          const fileOk = (uid === undefined || trusted.stat.uid === uid) && (trusted.stat.mode & 0o022) === 0;
+          const dirsOk = checkTrustedAncestors(trustedPath, realHome(), uid);
+          if (!fileOk || !dirsOk) {
+            return { value: "on", source: "default", error: "trusted home config failed ownership/permission/symlink checks for DS_WORKER_SANDBOX=off", warnings, trustedPath };
+          }
+        }
+        return { value: val, source: "config file", error: null, warnings, trustedPath };
+      }
+    }
+  }
+  return { value: def, source: "default", error: null, warnings, trustedPath };
+}
+
+// ---------------------------------------------------------------------------
+// v3 Configuration Schema, Single-FD Snapshot, Key Binding & Redaction (P2a)
+// ---------------------------------------------------------------------------
+
+export const V3_ROLES = ["explorer", "reviewer", "worker", "critic", "direct"] as const;
+export type V3Role = (typeof V3_ROLES)[number];
+export type WireMode = "chat" | "responses";
+export type StreamUsageMode = "auto" | "on" | "off";
+export type VerifyNetworkMode = "none" | "loopback";
+
+export const V3_ROLE_SUFFIXES = [
+  "MODEL",
+  "ENDPOINT",
+  "API_KEY",
+  "API_KEY_ENV",
+  "EFFORT",
+  "WIRE",
+  "CONTEXT_WINDOW",
+  "MAX_OUTPUT_TOKENS",
+  "TOKEN_BUDGET",
+  "STREAM_OPTIONS_USAGE",
+] as const;
+
+export const V3_BASE_KEYS = [
+  "DS_MODEL",
+  "DS_ENDPOINT",
+  "DS_API_KEY",
+  "DS_API_KEY_ENV",
+  "DS_EFFORT",
+  "DS_WIRE",
+  "DS_CONTEXT_WINDOW",
+  "DS_MAX_OUTPUT_TOKENS",
+  "DS_TOKEN_BUDGET",
+  "DS_STREAM_OPTIONS_USAGE",
+  "DS_IDLE_TIMEOUT",
+  "DS_MAX_RUNTIME",
+  "DS_STATE_DIR",
+  "DS_WORKER_SANDBOX",
+  "DS_VERIFY_NETWORK",
+] as const;
+
+export const V3_ALL_KEYS: readonly string[] = [
+  ...V3_BASE_KEYS,
+  ...V3_ROLES.flatMap((role) => V3_ROLE_SUFFIXES.map((suffix) => `DS_${role.toUpperCase()}_${suffix}`)),
+];
+
+export const V3_LEGACY_KEY_MAP: Readonly<Record<string, string>> = {
+  DS_MODEL_CRITIC: "DS_CRITIC_MODEL",
+  DS_MODEL_ENDPOINT: "DS_ENDPOINT",
+  DS_MODEL_API_KEY_ENV: "DS_API_KEY_ENV",
+};
+
+const API_KEY_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const POSITIVE_INT_RE = /^\d+$/;
+const CTRL_RE = /[\r\n\0]/;
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+export function parseConfigValue(raw: string): { value: string; error?: string } {
+  if (CTRL_RE.test(raw)) {
+    return { value: "", error: "config value must not contain CR, LF, or NUL" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") return { value: "" };
+  const quote = trimmed[0];
+  if (quote === '"') {
+    let out = "";
+    let closed = false;
+    let i = 1;
+    while (i < trimmed.length) {
+      const ch = trimmed[i]!;
+      if (ch === "\\") {
+        if (i + 1 >= trimmed.length) return { value: "", error: "unterminated escape in quoted config value" };
+        const next = trimmed[i + 1]!;
+        if (next === '"' || next === "\\") out += next;
+        else out += `\\${next}`;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        closed = true;
+        i += 1;
+        break;
+      }
+      out += ch;
+      i += 1;
+    }
+    if (!closed) return { value: "", error: "unclosed double-quoted config value" };
+    const rest = trimmed.slice(i);
+    if (rest !== "" && !/^\s+(#.*)?$/.test(rest) && !/^\s*$/.test(rest)) {
+      return { value: "", error: "unexpected trailing characters after double-quoted config value" };
+    }
+    if (CTRL_RE.test(out)) return { value: "", error: "config value must not contain CR, LF, or NUL" };
+    return { value: out };
+  }
+  if (quote === "'") {
+    const closeIdx = trimmed.indexOf("'", 1);
+    if (closeIdx < 0) return { value: "", error: "unclosed single-quoted config value" };
+    const out = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest !== "" && !/^\s+(#.*)?$/.test(rest) && !/^\s*$/.test(rest)) {
+      return { value: "", error: "unexpected trailing characters after single-quoted config value" };
+    }
+    if (CTRL_RE.test(out)) return { value: "", error: "config value must not contain CR, LF, or NUL" };
+    return { value: out };
+  }
+  const unquoted = trimmed.replace(/\s#.*/, "").trim();
+  if (CTRL_RE.test(unquoted)) return { value: "", error: "config value must not contain CR, LF, or NUL" };
+  return { value: unquoted };
+}
+
+export function serializeConfigValue(value: string): string {
+  if (CTRL_RE.test(value)) {
+    throw new ConfigError("config value must not contain CR, LF, or NUL");
+  }
+  if (value === "" || /[\s#"'\\]/.test(value)) {
+    const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return `"${escaped}"`;
+  }
+  return value;
+}
+
+export type ConfigSnapshot = {
+  path: string;
+  exists: boolean;
+  entries: Map<string, string>;
+  presentKeys: Set<string>;
+  warnings: string[];
+  stat: Stats | null;
+  hasDirectApiKey: boolean;
+  error: string | null;
+};
+
+function isDirectApiKeyName(key: string): boolean {
+  return key === "DS_API_KEY" || /^DS_[A-Z]+_API_KEY$/.test(key);
+}
+
+export function validateConfigDirAncestors(
+  dirPath: string,
+  opts: { allowMissing?: boolean } = {},
+): string | null {
+  const errMsg = "config directory must be owner-owned, non-symlink, and free of unsafe group/world-writable ancestors";
+  const uid = process.getuid?.();
+  const isSafeOwnerDir = (st: Stats): boolean =>
+    !st.isSymbolicLink() && st.isDirectory() && (uid === undefined || st.uid === uid) && (st.mode & 0o022) === 0;
+  const isSafeRootPrefixDir = (st: Stats): boolean =>
+    !st.isSymbolicLink() && st.isDirectory() && st.uid === 0 && ((st.mode & 0o022) === 0 || (st.mode & 0o1000) !== 0);
+
+  const rawAbs = isAbsolute(dirPath) ? dirPath : `${process.cwd()}/${dirPath}`;
+  const segs = rawAbs.split(sep).filter((s) => s !== "");
+
+  try {
+    const rootSt = lstatSync(sep);
+    if (!isSafeOwnerDir(rootSt) && !isSafeRootPrefixDir(rootSt)) return errMsg;
+  } catch {
+    return errMsg;
+  }
+
+  let cur: string = sep;
+  let sawMissing = false;
+  for (const seg of segs) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      if (sawMissing) return errMsg;
+      cur = dirname(cur);
+      try {
+        const st = lstatSync(cur);
+        if (!isSafeOwnerDir(st) && !isSafeRootPrefixDir(st)) return errMsg;
+      } catch {
+        return errMsg;
+      }
+      continue;
+    }
+    const next = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    if (sawMissing) {
+      cur = next;
+      continue;
+    }
+    let st: Stats;
+    try {
+      st = lstatSync(next);
+    } catch (error) {
+      if (opts.allowMissing && absent(error)) {
+        sawMissing = true;
+        cur = next;
+        continue;
+      }
+      return errMsg;
+    }
+    if (st.isSymbolicLink()) {
+      const allowedSysLink = cur === sep && st.uid === 0 && (seg === "var" || seg === "tmp" || seg === "home" || seg === "etc");
+      if (!allowedSysLink) return errMsg;
+      let resolved: string;
+      try {
+        resolved = realpathSync.native(next);
+      } catch {
+        return errMsg;
+      }
+      const resSegs = resolved.split(sep).filter((s) => s !== "");
+      let checkDir: string = sep;
+      for (const rseg of resSegs) {
+        checkDir = checkDir === sep ? `${sep}${rseg}` : `${checkDir}${sep}${rseg}`;
+        try {
+          const rst = lstatSync(checkDir);
+          if (!isSafeRootPrefixDir(rst)) return errMsg;
+        } catch {
+          return errMsg;
+        }
+      }
+      cur = resolved;
+      continue;
+    }
+    if (!isSafeOwnerDir(st) && !isSafeRootPrefixDir(st)) return errMsg;
+    cur = next;
+  }
+
+  if (!sawMissing) {
+    try {
+      const finalSt = lstatSync(cur);
+      if (!isSafeOwnerDir(finalSt)) return errMsg;
+    } catch {
+      return errMsg;
+    }
+  }
+  return null;
+}
+
+const SECRET_ENV_PREFIX_RE = /^(?:fw_|sk_|gh[pousr]_|github_pat_|hf_|gsk_|AIza|(?:pk|rk)_(?:live|test)_|npm_)./;
+const SECRET_NON_IDENT_PREFIX_RE = /^(?:sk-|xox[baprs]-|glpat-|pypi-|ya29\.|bearer\s)/i;
+const AWS_KEY_ID_RE = /^(?:AKIA|ASIA)[A-Za-z0-9]{12,}$/;
+
+export function isSecretLikeEnvName(name: string, env?: NodeJS.ProcessEnv): boolean {
+  if (name === "") return false;
+  if (!API_KEY_ENV_NAME_RE.test(name)) return true;
+  if (SECRET_NON_IDENT_PREFIX_RE.test(name)) return true;
+  if (SECRET_ENV_PREFIX_RE.test(name)) return true;
+  if (AWS_KEY_ID_RE.test(name)) return true;
+  if (env !== undefined && Object.hasOwn(env, name) && typeof env[name] === "string" && env[name] !== "") {
+    return false;
+  }
+  const us = name.indexOf("_");
+  if (us > 0) {
+    const prefix = name.slice(0, us);
+    const payload = name.slice(us + 1);
+    if (/^[a-z][a-z0-9]{0,15}$/.test(prefix)) {
+      const hasUpper = /[A-Z]/.test(payload);
+      const hasLower = /[a-z]/.test(payload);
+      const hasDigit = /\d/.test(payload);
+      if (hasUpper && hasLower && payload.length >= 8) return true;
+      if (!payload.includes("_") && payload.length >= 12 && (hasUpper || hasLower) && hasDigit) return true;
+    }
+    for (const seg of name.split("_")) {
+      if (seg.length >= 10 && /[A-Z]/.test(seg) && /[a-z]/.test(seg) && /\d/.test(seg)) return true;
+    }
+  } else if (name.length >= 20) {
+    const hasUpper = /[A-Z]/.test(name);
+    const hasLower = /[a-z]/.test(name);
+    const hasDigit = /\d/.test(name);
+    if ((hasUpper && hasLower) || ((hasUpper || hasLower) && hasDigit)) return true;
+  }
+  return false;
+}
+
+export function maskApiKeyEnvName(name: string, env?: NodeJS.ProcessEnv): string {
+  if (name === "") return "";
+  if (!API_KEY_ENV_NAME_RE.test(name) || isSecretLikeEnvName(name, env)) {
+    return "[redacted-invalid-or-secret-like]";
+  }
+  return name;
+}
+
+export function resolveStateDirFromSnapshot(
+  snapshot: ConfigSnapshot,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const home = env.HOME || realHome();
+  const rawEnv = typeof env.DS_STATE_DIR === "string" && env.DS_STATE_DIR !== "" ? env.DS_STATE_DIR : "";
+  const rawFile = snapshot.entries.get("DS_STATE_DIR") ?? "";
+  const raw = rawEnv !== "" ? rawEnv : (rawFile !== "" ? rawFile : `${env.XDG_STATE_HOME || `${home}/.local/state`}/ds-worker`);
+  if (raw === "~") return home;
+  if (raw.startsWith("~/")) return `${home}${raw.slice(1)}`;
+  return raw;
+}
+
+function checkDirectKeySecurity(file: string, stat: Stats): string | null {
+  const errMsg = "config file with direct API key must be owner-only mode 0600, non-symlink, in a non-group/world-writable directory";
+  const uid = process.getuid?.();
+  if (uid !== undefined && stat.uid !== uid) {
+    return "config file with direct API key must be owned by the current user";
+  }
+  if ((stat.mode & 0o777) !== 0o600) {
+    return errMsg;
+  }
+  return validateConfigDirAncestors(dirname(isAbsolute(file) ? file : `${process.cwd()}/${file}`)) === null ? null : errMsg;
+}
+
+export function readConfigSnapshot(file = configPath): ConfigSnapshot {
+  const entries = new Map<string, string>();
+  const presentKeys = new Set<string>();
+  const warnings: string[] = [];
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { path: file, exists: false, entries, presentKeys, warnings, stat: null, hasDirectApiKey: false, error: null };
+    }
+    if (code === "ELOOP") {
+      return { path: file, exists: true, entries, presentKeys, warnings, stat: null, hasDirectApiKey: false, error: `config file must not be a symlink: ${file}` };
+    }
+    return { path: file, exists: true, entries, presentKeys, warnings, stat: null, hasDirectApiKey: false, error: `cannot open config file ${file}: ${code ?? String(error)}` };
+  }
+  let stat: Stats;
+  let text: string;
+  try {
+    stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      return { path: file, exists: true, entries, presentKeys, warnings, stat, hasDirectApiKey: false, error: `config file must be a regular file: ${file}` };
+    }
+    const parts: Buffer[] = [];
+    const buf = Buffer.alloc(64 * 1024);
+    let total = 0;
+    const limit = MAX_CONFIG_BYTES + 1;
+    while (total < limit) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, limit - total), null);
+      if (n === 0) break;
+      parts.push(Buffer.from(buf.subarray(0, n)));
+      total += n;
+    }
+    if (total > MAX_CONFIG_BYTES) {
+      return { path: file, exists: true, entries, presentKeys, warnings, stat, hasDirectApiKey: false, error: "config file exceeds 1 MiB limit" };
+    }
+    text = Buffer.concat(parts).toString("utf8");
+  } catch (error) {
+    return { path: file, exists: true, entries, presentKeys, warnings, stat: null, hasDirectApiKey: false, error: `cannot read config file ${file}: ${error instanceof Error ? error.message : String(error)}` };
+  } finally {
+    closeSync(fd);
+  }
+
+  let hasDirectApiKey = false;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!.replace(/\r$/, "");
+    const trimmed = rawLine.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const eq = rawLine.indexOf("=");
+    if (eq < 0) continue;
+    const key = rawLine.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    const parsed = parseConfigValue(rawLine.slice(eq + 1));
+    if (parsed.error !== undefined) {
+      entries.clear();
+      presentKeys.clear();
+      return { path: file, exists: true, entries, presentKeys, warnings, stat, hasDirectApiKey: false, error: `line ${i + 1} (${key}): ${parsed.error}` };
+    }
+    if (presentKeys.has(key)) {
+      warnings.push(`duplicate key '${key}' in ${file}; using last value`);
+    }
+    presentKeys.add(key);
+    entries.set(key, parsed.value);
+    if (isDirectApiKeyName(key) && parsed.value !== "") {
+      hasDirectApiKey = true;
+    }
+  }
+
+  let securityError: string | null = null;
+  if (hasDirectApiKey) {
+    securityError = checkDirectKeySecurity(file, stat);
+  }
+  return { path: file, exists: true, entries, presentKeys, warnings, stat, hasDirectApiKey, error: securityError };
+}
+
+export type VerifyNetworkPolicy = {
+  value: VerifyNetworkMode;
+  source: "config file" | "default";
+  error: string | null;
+  warnings: string[];
+  trustedPath: string;
+};
+
+export type VerifyNetworkPolicyOptions = {
+  activePath: string;
+  activeSnapshot?: ConfigSnapshot;
+  trustedPath: string;
+  trustedHome: string;
+  envValue?: string;
+  stateDir?: string;
+  uid?: number;
+};
+
+export function evaluateVerifyNetworkPolicy(opts: VerifyNetworkPolicyOptions): VerifyNetworkPolicy {
+  const warnings: string[] = [];
+  const { activePath, activeSnapshot, trustedPath, trustedHome, envValue, stateDir, uid } = opts;
+  if (envValue) {
+    warnings.push("DS_VERIFY_NETWORK in the environment is ignored; configure it in the trusted home config instead");
+  }
+  if (trustedPath !== "" && overlapsPi(trustedPath, undefined, trustedHome)) {
+    return { value: "none", source: "default", error: "trusted home config overlaps ~/.pi", warnings, trustedPath };
+  }
+  const activeCan = canonicalPath(activePath);
+  const trustedCan = trustedPath === "" ? "" : canonicalPath(trustedPath);
+  if (stateDir !== undefined && stateDir !== "") {
+    const stateCan = canonicalPath(stateDir);
+    if (pathsOverlap(stateCan, activeCan) || (trustedCan !== "" && (pathsOverlap(stateCan, trustedCan) || pathsOverlap(stateCan, canonicalPath(dirname(trustedPath)))))) {
+      return { value: "none", source: "default", error: "DS_STATE_DIR must not overlap config path", warnings, trustedPath };
+    }
+  }
+  const isRedirected = trustedCan === "" || foldPath(activeCan) !== foldPath(trustedCan);
+  if (isRedirected) {
+    const active = activeSnapshot ?? readConfigSnapshot(activePath);
+    warnings.push(...active.warnings);
+    if (active.error !== null) {
+      return { value: "none", source: "default", error: active.error, warnings, trustedPath };
+    }
+    if (active.exists && active.presentKeys.has("DS_VERIFY_NETWORK")) {
+      const val = active.entries.get("DS_VERIFY_NETWORK") ?? "";
+      if (val === "loopback") {
+        return { value: "none", source: "default", error: "DS_VERIFY_NETWORK=loopback is only allowed in the trusted home config, not a redirected config", warnings, trustedPath };
+      }
+      if (val !== "" && val !== "none") {
+        return { value: "none", source: "default", error: "DS_VERIFY_NETWORK must be none or loopback", warnings, trustedPath };
+      }
+    }
+  }
+  if (trustedPath !== "") {
+    let ls: Stats | undefined;
+    try {
+      ls = lstatSync(trustedPath, { throwIfNoEntry: false });
+    } catch {
+      ls = undefined;
+    }
+    if (ls?.isSymbolicLink()) {
+      return { value: "none", source: "default", error: "trusted home config must not be a symlink", warnings, trustedPath };
+    }
+    const trusted = trustedSnapshot(trustedPath, ls, isRedirected ? undefined : activeSnapshot);
+    if (
+      isRedirected
+      && trusted.error !== null
+      && /^cannot open config file .*?: (?:EPERM|EACCES)$/.test(trusted.error)
+    ) {
+      return { value: "none", source: "default", error: null, warnings, trustedPath };
+    }
+    warnings.push(...trusted.warnings);
+    if (trusted.error !== null) {
+      return { value: "none", source: "default", error: trusted.error, warnings, trustedPath };
+    }
+    if (trusted.exists && trusted.presentKeys.has("DS_VERIFY_NETWORK")) {
+      const val = trusted.entries.get("DS_VERIFY_NETWORK") ?? "";
+      if (val !== "") {
+        if (val !== "none" && val !== "loopback") {
+          return { value: "none", source: "config file", error: "DS_VERIFY_NETWORK must be none or loopback", warnings, trustedPath };
+        }
+        if (val === "loopback") {
+          const st = trusted.stat;
+          const fileOk = st !== null && (uid === undefined || st.uid === uid) && (st.mode & 0o022) === 0;
+          const dirsOk = checkTrustedAncestors(trustedPath, trustedHome, uid);
+          if (!fileOk || !dirsOk) {
+            return { value: "none", source: "default", error: "trusted home config failed ownership/permission/symlink checks for DS_VERIFY_NETWORK=loopback", warnings, trustedPath };
+          }
+        }
+        return { value: val, source: "config file", error: null, warnings, trustedPath };
+      }
+    }
+  }
+  return { value: "none", source: "default", error: null, warnings, trustedPath };
+}
+
+export function verifyNetworkPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot): VerifyNetworkPolicy {
+  return evaluateVerifyNetworkPolicy({
+    activePath: activeSnapshot?.path ?? configPath,
+    activeSnapshot,
+    trustedPath: trustedConfigPath(),
+    trustedHome: realHome(),
+    envValue: process.env.DS_VERIFY_NETWORK,
+    stateDir,
+    uid: process.getuid?.(),
+  });
+}
+
+export function detectLegacyV2Config(
+  snapshot: ConfigSnapshot,
+  env: NodeJS.ProcessEnv = process.env,
+): { isLegacy: boolean; legacyKeys: string[]; guidance: string } {
+  const hasV3Endpoint = (snapshot.entries.get("DS_ENDPOINT") ?? "") !== "" || (env.DS_ENDPOINT ?? "") !== "";
+  if (hasV3Endpoint) return { isLegacy: false, legacyKeys: [], guidance: "" };
+  const legacyKeys: string[] = [];
+  for (const key of Object.keys(V3_LEGACY_KEY_MAP)) {
+    if ((snapshot.entries.get(key) ?? "") !== "" || (env[key] ?? "") !== "") {
+      legacyKeys.push(key);
+    }
+  }
+  if (legacyKeys.length === 0) return { isLegacy: false, legacyKeys: [], guidance: "" };
+  const mappings = legacyKeys.map((k) => `${k} -> ${V3_LEGACY_KEY_MAP[k]}`).join(", ");
+  return {
+    isLegacy: true,
+    legacyKeys,
+    guidance: `Legacy v2 config key(s) detected (${mappings}). Run 'ds-worker setup' or rename them to v3 keys (with DS_ENDPOINT separate from DS_MODEL).`,
+  };
+}
+
+const ENDPOINT_SENSITIVE_QUERY_KEYS = new Set([
+  "api_key",
+  "api-key",
+  "apikey",
+  "key",
+  "token",
+  "access_token",
+  "access-token",
+  "x-api-key",
+  "authorization",
+  "auth",
+  "password",
+  "credential",
+  "secret",
+  "sig",
+]);
+
+export function normalizeEndpointForBinding(raw: string, opts?: { strict?: boolean }): string {
+  if (raw === "" || CTRL_RE.test(raw)) throw new ConfigError("invalid endpoint URL");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ConfigError("invalid endpoint URL");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ConfigError("endpoint must use http:// or https://");
+  }
+  if (url.hostname === "" || url.port === "0") {
+    throw new ConfigError("endpoint must have a valid host and port");
+  }
+  if (opts?.strict !== false) {
+    if (url.username !== "" || url.password !== "") {
+      throw new ConfigError("endpoint must not contain userinfo");
+    }
+    for (const key of url.searchParams.keys()) {
+      if (ENDPOINT_SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        throw new ConfigError(`endpoint query parameter '${key}' is forbidden`);
+      }
+    }
+  }
+  const portNum = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new ConfigError("endpoint must have a valid host and port");
+  }
+  const path = url.pathname.replace(/\/+$/, "");
+  return `${url.protocol}//${url.hostname.toLowerCase()}:${portNum}${path}`;
+}
+
+export type CliRoleOverrides = {
+  model?: string;
+  endpoint?: string;
+  apiKeyEnv?: string;
+  effort?: string;
+  variant?: string;
+  wire?: string;
+};
+
+export type ResolvedRoleConfig = {
+  role: V3Role;
+  model: string;
+  endpoint: string;
+  normalizedEndpoint: string;
+  apiKey: string;
+  apiKeyEnv: string;
+  effort: string;
+  wire: WireMode;
+  contextWindow: number | null;
+  contextWindowExplicit: boolean;
+  maxOutputTokens: number;
+  tokenBudget: number;
+  streamOptionsUsage: StreamUsageMode;
+};
+
+type LayerInput = {
+  name: string;
+  model?: string;
+  endpoint?: string;
+  endpointLabel?: string;
+  hasApiKey: boolean;
+  apiKey: string;
+  hasApiKeyEnv: boolean;
+  apiKeyEnv: string;
+  effort?: string;
+  wire?: string;
+  contextWindow?: string;
+  maxOutputTokens?: string;
+  tokenBudget?: string;
+  streamOptionsUsage?: string;
+};
+
+function checkNoCtrl(label: string, value: string): void {
+  if (CTRL_RE.test(value)) {
+    throw new ConfigError(`${label} must not contain CR, LF, or NUL`);
+  }
+}
+
+function parsePositiveInt(label: string, raw: string): number {
+  if (!POSITIVE_INT_RE.test(raw)) {
+    throw new ConfigError(`${label} must be a positive integer`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new ConfigError(`${label} must be a positive integer`);
+  }
+  return n;
+}
+
+function layerFromMap(name: string, prefix: string, getter: (key: string) => { present: boolean; value: string }): LayerInput {
+  const get = (suffix: string) => {
+    const res = getter(`${prefix}${suffix}`);
+    if (res.present) checkNoCtrl(`${prefix}${suffix}`, res.value);
+    return res;
+  };
+  const model = get("MODEL");
+  // Defer control-character validation on ENDPOINT to layer resolution so a valid
+  // higher-layer override can supersede a malformed lower-layer endpoint (while
+  // preventing the malformed lower layer from establishing a credential binding).
+  const endpoint = getter(`${prefix}ENDPOINT`);
+  const apiKey = get("API_KEY");
+  const apiKeyEnv = get("API_KEY_ENV");
+  const effort = get("EFFORT");
+  const wire = get("WIRE");
+  const contextWindow = get("CONTEXT_WINDOW");
+  const maxOutputTokens = get("MAX_OUTPUT_TOKENS");
+  const tokenBudget = get("TOKEN_BUDGET");
+  const streamOptionsUsage = get("STREAM_OPTIONS_USAGE");
+  return {
+    name,
+    model: model.value || undefined,
+    endpoint: endpoint.value || undefined,
+    endpointLabel: `${prefix}ENDPOINT`,
+    hasApiKey: apiKey.present,
+    apiKey: apiKey.value,
+    hasApiKeyEnv: apiKeyEnv.present,
+    apiKeyEnv: apiKeyEnv.value,
+    effort: effort.value || undefined,
+    wire: wire.value || undefined,
+    contextWindow: contextWindow.value || undefined,
+    maxOutputTokens: maxOutputTokens.value || undefined,
+    tokenBudget: tokenBudget.value || undefined,
+    streamOptionsUsage: streamOptionsUsage.value || undefined,
+  };
+}
+
+function safeNormalize(endpoint: string | undefined): string {
+  try {
+    return endpoint === undefined ? "" : normalizeEndpointForBinding(endpoint);
+  } catch (error) {
+    if (error instanceof ConfigError) return "";
+    throw error;
+  }
+}
+
+export function resolveRoleConfig(
+  role: V3Role,
+  snapshot: ConfigSnapshot,
+  cli: CliRoleOverrides = {},
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedRoleConfig {
+  if (snapshot.error !== null) throw new ConfigError(snapshot.error);
+  if (cli.effort !== undefined && cli.variant !== undefined && cli.effort !== "" && cli.variant !== "" && cli.effort !== cli.variant) {
+    throw new ConfigError("conflicting --effort and --variant flags");
+  }
+  const rolePrefix = `DS_${role.toUpperCase()}_`;
+  const fromSnapshot = (key: string) => ({
+    present: snapshot.presentKeys.has(key),
+    value: snapshot.entries.get(key) ?? "",
+  });
+  const fromEnv = (key: string) => {
+    const present = Object.hasOwn(env, key) && env[key] !== undefined;
+    return { present, value: present ? env[key]! : "" };
+  };
+
+  const cliEffort = cli.effort || cli.variant || undefined;
+  if (cli.model !== undefined) checkNoCtrl("--model", cli.model);
+  if (cli.apiKeyEnv !== undefined) checkNoCtrl("--api-key-env", cli.apiKeyEnv);
+  if (cliEffort !== undefined) checkNoCtrl("--effort", cliEffort);
+  if (cli.wire !== undefined) checkNoCtrl("--wire", cli.wire);
+
+  const cliLayer: LayerInput = {
+    name: "cli",
+    model: cli.model || undefined,
+    endpoint: cli.endpoint || undefined,
+    endpointLabel: "--endpoint",
+    hasApiKey: false,
+    apiKey: "",
+    hasApiKeyEnv: cli.apiKeyEnv !== undefined,
+    apiKeyEnv: cli.apiKeyEnv ?? "",
+    effort: cliEffort,
+    wire: cli.wire || undefined,
+  };
+
+  const baseFile = layerFromMap("base_file", "DS_", fromSnapshot);
+  const baseEnv = layerFromMap("base_env", "DS_", fromEnv);
+  const layers: LayerInput[] = [
+    baseFile,
+    baseEnv,
+    layerFromMap("role_file", rolePrefix, fromSnapshot),
+    layerFromMap("role_env", rolePrefix, fromEnv),
+    cliLayer,
+  ];
+
+  let model = "";
+  let endpoint = "";
+  let normalizedEndpoint = "";
+  let apiKey = "";
+  let apiKeyEnv = "";
+  let effort = "";
+  let wireRaw = "chat";
+  let contextWindow: number | null = null;
+  let contextWindowExplicit = false;
+  let maxOutputTokens = 8192;
+  let tokenBudget = 400_000;
+  let streamOptionsUsageRaw = "auto";
+
+  for (let idx = 0; idx < layers.length; idx += 1) {
+    const layer = layers[idx]!;
+    if (layer.model !== undefined) model = layer.model;
+    if (layer.effort !== undefined) effort = layer.effort;
+    if (layer.wire !== undefined) wireRaw = layer.wire;
+    if (layer.contextWindow !== undefined) {
+      contextWindow = parsePositiveInt(`${layer.name} CONTEXT_WINDOW`, layer.contextWindow);
+      contextWindowExplicit = true;
+    }
+    if (layer.maxOutputTokens !== undefined) {
+      maxOutputTokens = parsePositiveInt(`${layer.name} MAX_OUTPUT_TOKENS`, layer.maxOutputTokens);
+    }
+    if (layer.tokenBudget !== undefined) {
+      tokenBudget = parsePositiveInt(`${layer.name} TOKEN_BUDGET`, layer.tokenBudget);
+    }
+    if (layer.streamOptionsUsage !== undefined) {
+      streamOptionsUsageRaw = layer.streamOptionsUsage;
+    }
+
+    if (layer.endpoint !== undefined) {
+      // A superseded URL (including one with control characters, userinfo, or forbidden query
+      // secrets) can establish equivalence only if valid; an active URL with userinfo or
+      // query secrets still clears prior binding and defers HTTP refusal to validateV3Endpoint.
+      const hasLaterEndpoint = layers.slice(idx + 1).some((l) => l.endpoint !== undefined);
+      if (!hasLaterEndpoint) {
+        checkNoCtrl(layer.endpointLabel ?? `${layer.name} ENDPOINT`, layer.endpoint);
+        normalizeEndpointForBinding(layer.endpoint, { strict: false });
+      }
+      const nextNorm = safeNormalize(layer.endpoint);
+      if (nextNorm === "" || nextNorm !== normalizedEndpoint) {
+        apiKey = "";
+        apiKeyEnv = "";
+      }
+      endpoint = layer.endpoint;
+      normalizedEndpoint = nextNorm;
+    }
+
+    if (layer.hasApiKey || layer.hasApiKeyEnv) {
+      // An intervening base_env destination invalidates both file credentials and clears.
+      if (layer.name === "role_file" && layer.endpoint === undefined) {
+        const bound = safeNormalize(baseFile.endpoint);
+        if (baseFile.endpoint !== undefined ? (bound === "" || bound !== normalizedEndpoint) : normalizedEndpoint !== "") {
+          continue;
+        }
+      }
+      if (layer.hasApiKey && layer.apiKey !== "" && layer.hasApiKeyEnv && layer.apiKeyEnv !== "") {
+        throw new ConfigError(`${layer.name}: API_KEY and API_KEY_ENV cannot both be set in the same layer`);
+      }
+      if (layer.hasApiKey && layer.apiKey !== "") {
+        apiKey = layer.apiKey;
+        apiKeyEnv = "";
+      } else if (layer.hasApiKeyEnv && layer.apiKeyEnv !== "") {
+        if (!API_KEY_ENV_NAME_RE.test(layer.apiKeyEnv) || isSecretLikeEnvName(layer.apiKeyEnv, env)) {
+          throw new ConfigError(`${layer.name}: invalid API_KEY_ENV variable name '${maskApiKeyEnvName(layer.apiKeyEnv, env)}'`);
+        }
+        apiKey = "";
+        apiKeyEnv = layer.apiKeyEnv;
+      } else {
+        // Explicit empty API_KEY="" or API_KEY_ENV="" clears inherited credentials
+        apiKey = "";
+        apiKeyEnv = "";
+      }
+    }
+  }
+
+  if (apiKeyEnv !== "") {
+    const resolved = Object.hasOwn(env, apiKeyEnv) && typeof env[apiKeyEnv] === "string" ? env[apiKeyEnv] : undefined;
+    if (resolved === undefined || resolved === "") {
+      throw new ConfigError(`API_KEY_ENV variable '${maskApiKeyEnvName(apiKeyEnv, env)}' is unset or empty`);
+    }
+    checkNoCtrl(apiKeyEnv, resolved);
+    apiKey = resolved;
+  }
+
+  if (wireRaw !== "chat" && wireRaw !== "responses") {
+    throw new ConfigError(`invalid WIRE mode '${wireRaw}' (expected 'chat' or 'responses')`);
+  }
+  if (wireRaw === "responses" && role !== "critic" && role !== "direct") {
+    throw new ConfigError(`wire=responses is only allowed for critic and direct roles (got '${role}')`);
+  }
+  if (streamOptionsUsageRaw !== "auto" && streamOptionsUsageRaw !== "on" && streamOptionsUsageRaw !== "off") {
+    throw new ConfigError(`invalid STREAM_OPTIONS_USAGE '${streamOptionsUsageRaw}' (expected 'auto', 'on', or 'off')`);
+  }
+
+  if (!contextWindowExplicit && role !== "critic" && role !== "direct") {
+    contextWindow = 131_072;
+  }
+
+  return {
+    role,
+    model,
+    endpoint,
+    normalizedEndpoint,
+    apiKey,
+    apiKeyEnv,
+    effort,
+    wire: wireRaw,
+    contextWindow,
+    contextWindowExplicit,
+    maxOutputTokens,
+    tokenBudget,
+    streamOptionsUsage: streamOptionsUsageRaw,
+  };
+}
+
+export function collectSecretValues(
+  snapshot: ConfigSnapshot,
+  env: NodeJS.ProcessEnv = process.env,
+  extraSecrets: string[] = [],
+): string[] {
+  const secrets = new Set<string>();
+  const add = (value: string | undefined): void => {
+    if (value !== undefined && value !== "") secrets.add(value);
+  };
+  const addEnvVar = (varName: string): void => {
+    if (varName === "") return;
+    if (!API_KEY_ENV_NAME_RE.test(varName) || isSecretLikeEnvName(varName, env)) {
+      add(varName);
+    }
+    if (API_KEY_ENV_NAME_RE.test(varName) && Object.hasOwn(env, varName) && typeof env[varName] === "string") {
+      add(env[varName]);
+    }
+  };
+  for (const [k, v] of snapshot.entries) {
+    if (isDirectApiKeyName(k)) add(v);
+    if (k === "DS_API_KEY_ENV" || /^DS_[A-Z]+_API_KEY_ENV$/.test(k)) {
+      addEnvVar(v);
+    }
+  }
+  for (const k of Object.keys(env)) {
+    const v = env[k];
+    if (v === undefined || v === "") continue;
+    if (isDirectApiKeyName(k)) add(v);
+    if (k === "DS_API_KEY_ENV" || /^DS_[A-Z]+_API_KEY_ENV$/.test(k)) {
+      addEnvVar(v);
+    }
+  }
+  for (const s of extraSecrets) add(s);
+  return [...secrets];
+}
+
+const ROOT_SCHEMA_STRINGS = new Set([
+  "role", "outcome", "execution", "verdict", "status", "patch_sha256", "base_tree", "work_tree",
+  "state", "run", "patch", "raw_log", "stderr_log", "work_dir", "target",
+]);
+const NESTED_SCHEMA_STRINGS = new Map<string, ReadonlySet<string>>([
+  ["verify", new Set(["log"])],
+  ["verify_changes", new Set(["state", "diff_path"])],
+]);
+const ROOT_APPLY_PATH_LISTS = new Set(["changed_files"]);
+const NESTED_APPLY_PATH_LISTS = new Map<string, ReadonlySet<string>>([
+  ["verify_changes", new Set(["paths", "ignored"])],
+]);
+
+function isStructuralSlot(segments: readonly string[], item: unknown, preserveApplyPaths: boolean): boolean {
+  if (segments.length === 1) {
+    const k0 = segments[0]!;
+    if (typeof item === "string" && ROOT_SCHEMA_STRINGS.has(k0)) return true;
+    return preserveApplyPaths && ROOT_APPLY_PATH_LISTS.has(k0)
+      && Array.isArray(item) && item.every((v) => typeof v === "string");
+  }
+  if (segments.length === 2) {
+    const [k0, k1] = segments;
+    if (typeof item === "string" && NESTED_SCHEMA_STRINGS.get(k0!)?.has(k1!) === true) return true;
+    return preserveApplyPaths && NESTED_APPLY_PATH_LISTS.get(k0!)?.has(k1!) === true
+      && Array.isArray(item) && item.every((v) => typeof v === "string");
+  }
+  return false;
+}
+
+const VERIFY_CHANGES_FAILED_PREFIX = "verify_changes failed: ";
+
+function redactJsonValueAt(
+  value: unknown,
+  redact: (text: string) => string,
+  preserveApplyPaths: boolean,
+  segments: readonly string[] | null,
+): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) {
+    if (segments !== null && segments.length === 1 && segments[0] === "errors") {
+      return value.map((item) => {
+        if (typeof item === "string" && item.startsWith(VERIFY_CHANGES_FAILED_PREFIX)) {
+          return `${VERIFY_CHANGES_FAILED_PREFIX}${redact(item.slice(VERIFY_CHANGES_FAILED_PREFIX.length))}`;
+        }
+        return redactJsonValueAt(item, redact, preserveApplyPaths, null);
+      });
+    }
+    return value.map((item) => redactJsonValueAt(item, redact, preserveApplyPaths, null));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+      const nextSegments = segments === null ? null : [...segments, key];
+      // apply compares changed_files with Git, and verification requires
+      // unique, disjoint path lists in private result.json. Public stdout
+      // redacts those lists unless preserveApplyPaths is explicitly enabled.
+      const structural = nextSegments !== null && isStructuralSlot(nextSegments, item, preserveApplyPaths);
+      return [key, structural ? item : redactJsonValueAt(item, redact, preserveApplyPaths, nextSegments)];
+    }));
+  }
+  return value;
+}
+
+export function redactJsonValue(
+  value: unknown,
+  redact: (text: string) => string,
+  opts?: { preserveApplyPaths?: boolean },
+): unknown {
+  return redactJsonValueAt(value, redact, opts?.preserveApplyPaths === true, []);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function buildRedactor(secrets: string[]): (text: string) => string {
+  const variants = new Set<string>();
+  for (const secret of secrets) {
+    if (!secret) continue;
+    const jsonEsc = JSON.stringify(secret).slice(1, -1);
+    const slashEsc = jsonEsc.replace(/\//g, "\\/");
+    const doubleJsonEsc = JSON.stringify(jsonEsc).slice(1, -1);
+    let uriEsc = "";
+    try {
+      uriEsc = encodeURIComponent(secret);
+    } catch {
+      uriEsc = "";
+    }
+    for (const v of [secret, uriEsc, jsonEsc, slashEsc, doubleJsonEsc]) {
+      if (v) variants.add(v);
+    }
+  }
+  const ordered = [...variants].sort((a, b) => b.length - a.length);
+  if (ordered.length === 0) return (text: string) => text;
+  const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "g");
+  return (text: string): string => text.replace(pattern, () => "[REDACTED]");
 }

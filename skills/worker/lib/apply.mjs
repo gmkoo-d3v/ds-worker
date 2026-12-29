@@ -1,13 +1,156 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fold, gitRaw, hasExactName, isFlagged, linkRisk, readBlobs, unreadable } from "./capture.mjs";
+import { canonicalPath, overlapsPi, pathsOverlap, protectedPaths } from "./config.mjs";
 import { absent, realPath } from "./io.mjs";
-import { hasGitEntry, removeRun } from "./isolated-copy.mjs";
+import { removeRunInHelperSandboxSync } from "./hands.mjs";
+import { hasGitEntry, removeRun, stateChild } from "./isolated-copy.mjs";
+import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mjs";
+const LIFECYCLE_STATES = new Set(["active", "finalized", "applying", "applied", "partial"]);
+const LIFECYCLE_MAX_BYTES = 64 * 1024;
+export const RECORD_MAX_BYTES = 16 * 1024 * 1024;
+export const STAGED_RESULT_FILENAME = ".result.staged.json";
+const LOCK_PID_MAX_BYTES = 4096;
+const READ_CHUNK_BYTES = 64 * 1024;
+const VALID_RESULT_ROLES = new Set(["worker", "explorer", "reviewer", "critic", "direct"]);
+const TIMESTAMPED_RUN_ROLE_RE = /^\d{8}-\d{6}-.*-(explorer|reviewer|worker|critic|direct)(?:-[0-9a-f]{6})?$/;
+export function parseTimestampedRunRole(run) {
+    const m = TIMESTAMPED_RUN_ROLE_RE.exec(run);
+    return m !== null && VALID_RESULT_ROLES.has(m[1]) ? m[1] : null;
+}
+function readFdBounded(fd, maxBytes) {
+    const parts = [];
+    const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, maxBytes + 1));
+    let total = 0;
+    const limit = maxBytes + 1;
+    while (total < limit) {
+        const n = readSync(fd, chunk, 0, Math.min(chunk.length, limit - total), null);
+        if (n === 0)
+            break;
+        parts.push(Buffer.from(chunk.subarray(0, n)));
+        total += n;
+    }
+    if (total > maxBytes)
+        return null;
+    return Buffer.concat(parts);
+}
+function fsyncDir(dir) {
+    let fd = null;
+    try {
+        fd = openSync(dir, constants.O_RDONLY);
+        fsyncSync(fd);
+    }
+    catch {
+        // Best-effort on filesystems that reject directory fsync.
+    }
+    finally {
+        if (fd !== null)
+            try {
+                closeSync(fd);
+            }
+            catch { }
+    }
+}
+export function writeLifecycle(run, state, note) {
+    const payload = {
+        state,
+        pid: process.pid,
+        updated_at: new Date().toISOString(),
+        ...(note === undefined ? {} : { note }),
+    };
+    const tmp = join(run, `.lifecycle-${randomBytes(8).toString("hex")}`);
+    const final = join(run, "lifecycle.json");
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try {
+        writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`);
+        fsyncSync(fd);
+    }
+    finally {
+        closeSync(fd);
+    }
+    try {
+        renameSync(tmp, final);
+        fsyncDir(run);
+    }
+    catch (error) {
+        rmSync(tmp, { force: true });
+        throw error;
+    }
+}
+export function readLifecycleDetailed(run) {
+    let fd;
+    try {
+        fd = openSync(join(run, "lifecycle.json"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    }
+    catch (error) {
+        const code = error?.code;
+        if (absent(error))
+            return { status: "absent" };
+        if (code === "ELOOP")
+            return { status: "invalid" };
+        return { status: "read_error", error: text(error) };
+    }
+    let raw;
+    let closeError;
+    try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.size > LIFECYCLE_MAX_BYTES)
+            return { status: "invalid" };
+        const buf = readFdBounded(fd, LIFECYCLE_MAX_BYTES);
+        if (buf === null)
+            return { status: "invalid" };
+        raw = buf.toString("utf8");
+    }
+    catch (error) {
+        return { status: "read_error", error: text(error) };
+    }
+    finally {
+        try {
+            closeSync(fd);
+        }
+        catch (closeErr) {
+            closeError = closeErr;
+        }
+    }
+    if (closeError !== undefined)
+        return { status: "read_error", error: text(closeError) };
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== "object")
+            return { status: "invalid" };
+        const rec = parsed;
+        if (typeof rec.state !== "string" || !LIFECYCLE_STATES.has(rec.state))
+            return { status: "invalid" };
+        if (typeof rec.pid !== "number" || !Number.isInteger(rec.pid) || rec.pid <= 0)
+            return { status: "invalid" };
+        if (typeof rec.updated_at !== "string" || rec.updated_at === "" || !Number.isFinite(Date.parse(rec.updated_at)))
+            return { status: "invalid" };
+        return {
+            status: "ok",
+            record: {
+                state: rec.state,
+                pid: rec.pid,
+                updated_at: rec.updated_at,
+                ...(typeof rec.note === "string" ? { note: rec.note } : {}),
+            },
+        };
+    }
+    catch {
+        return { status: "invalid" };
+    }
+}
+export function readLifecycle(run) {
+    const res = readLifecycleDetailed(run);
+    return res.status === "ok" ? res.record : null;
+}
 const MODES = new Set(["100644", "100755", "120000"]);
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const DIFF = ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
 class Refused extends Error {
+}
+export class LockHeldError extends Refused {
 }
 function text(error) {
     return error instanceof Error ? error.message : String(error);
@@ -21,20 +164,377 @@ function must(gitDir, args, input) {
 function sha256(bytes) {
     return createHash("sha256").update(bytes).digest("hex");
 }
-function readRecord(run) {
-    let record;
+export function matchesExpectedRun(record, expectedRun) {
+    if (!Object.hasOwn(record, "run") || record.run === undefined || record.run === null)
+        return true;
+    return record.run === expectedRun;
+}
+export function readJsonResultFile(filePath, maxBytes = RECORD_MAX_BYTES, expectedRun, requireRun = false) {
+    let fd;
     try {
-        record = JSON.parse(readFileSync(join(run, "result.json"), "utf8"));
+        fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    }
+    catch (error) {
+        const code = error?.code;
+        if (code === "ELOOP")
+            return { exists: true, symlink: true, result: null };
+        return {
+            exists: !absent(error),
+            symlink: false,
+            result: null,
+            ...(absent(error) ? {} : { readError: text(error) }),
+        };
+    }
+    let outcome = {
+        exists: true,
+        symlink: false,
+        result: null,
+    };
+    let closeError;
+    try {
+        read: {
+            const st = fstatSync(fd);
+            if (!st.isFile() || st.size > maxBytes) {
+                outcome = { exists: true, symlink: false, result: null };
+                break read;
+            }
+            const buf = readFdBounded(fd, maxBytes);
+            if (buf === null) {
+                outcome = { exists: true, symlink: false, result: null };
+                break read;
+            }
+            const parsed = JSON.parse(buf.toString("utf8"));
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+                outcome = { exists: true, symlink: false, result: null };
+                break read;
+            }
+            const obj = parsed;
+            if (expectedRun !== undefined && !(requireRun ? obj.run === expectedRun : matchesExpectedRun(obj, expectedRun))) {
+                outcome = { exists: true, symlink: false, result: null };
+                break read;
+            }
+            outcome = {
+                exists: true,
+                symlink: false,
+                result: { data: obj, mtimeMs: st.mtimeMs },
+            };
+        }
+    }
+    catch (error) {
+        if (error instanceof SyntaxError) {
+            outcome = { exists: true, symlink: false, result: null };
+        }
+        else {
+            outcome = { exists: true, symlink: false, result: null, readError: text(error) };
+        }
+    }
+    finally {
+        try {
+            closeSync(fd);
+        }
+        catch (closeErr) {
+            closeError = closeErr;
+        }
+    }
+    if (outcome.readError === undefined && closeError !== undefined) {
+        return { exists: true, symlink: false, result: null, readError: text(closeError) };
+    }
+    return outcome;
+}
+export function isValidStagedResultV2(data, expectedRun, expectedRole) {
+    if (data === null || typeof data !== "object" || Array.isArray(data))
+        return false;
+    const obj = data;
+    if (obj.run !== expectedRun)
+        return false;
+    if (expectedRole !== undefined && expectedRole !== null && (!VALID_RESULT_ROLES.has(expectedRole) || obj.role !== expectedRole))
+        return false;
+    if (obj.role === "worker") {
+        return validateWorkerResultV2(obj).ok;
+    }
+    return validateNonWorkerResultV2(obj).ok;
+}
+export function readValidStagedResult(runDir, expectedRun, expectedRole) {
+    const staged = readJsonResultFile(join(runDir, STAGED_RESULT_FILENAME), RECORD_MAX_BYTES);
+    if (staged.readError !== undefined)
+        return { ok: false, readError: staged.readError };
+    if (!staged.exists)
+        return { ok: false, absent: true };
+    if (staged.symlink || staged.result === null || !isValidStagedResultV2(staged.result.data, expectedRun, expectedRole)) {
+        return { ok: false, corrupt: true, error: "staged result is invalid or corrupt" };
+    }
+    return { ok: true, result: staged.result };
+}
+export function promoteStagedResultFile(runDir, expectedRun, expectedRole) {
+    const stagedPath = join(runDir, STAGED_RESULT_FILENAME);
+    const finalPath = join(runDir, "result.json");
+    const readConcurrentWinner = (cause) => {
+        const existing = readJsonResultFile(finalPath, RECORD_MAX_BYTES, expectedRun);
+        if (existing.readError !== undefined) {
+            return { status: "publish_error", error: existing.readError };
+        }
+        if (existing.result !== null && isValidStagedResultV2(existing.result.data, expectedRun, expectedRole)) {
+            try {
+                unlinkSync(stagedPath);
+            }
+            catch { }
+            return { status: "ok", result: existing.result };
+        }
+        return {
+            status: "publish_error",
+            error: cause instanceof Error ? cause.message : String(cause),
+        };
+    };
+    const staged = readValidStagedResult(runDir, expectedRun, expectedRole);
+    if (!staged.ok) {
+        if ("readError" in staged) {
+            return { status: "publish_error", error: staged.readError };
+        }
+        if ("corrupt" in staged) {
+            return { status: "publish_error", error: staged.error };
+        }
+        let stagedStat;
+        try {
+            stagedStat = lstatSync(stagedPath, { throwIfNoEntry: false });
+        }
+        catch (error) {
+            return { status: "publish_error", error: error instanceof Error ? error.message : String(error) };
+        }
+        if (stagedStat === undefined) {
+            const existing = readJsonResultFile(finalPath, RECORD_MAX_BYTES, expectedRun, true);
+            if (existing.readError !== undefined) {
+                return { status: "publish_error", error: existing.readError };
+            }
+            if (existing.result !== null && isValidStagedResultV2(existing.result.data, expectedRun, expectedRole)) {
+                return { status: "ok", result: existing.result };
+            }
+            if (existing.exists) {
+                return { status: "publish_error", error: `existing result.json is invalid or unreadable for run '${expectedRun}'` };
+            }
+        }
+        return { status: "absent" };
+    }
+    try {
+        linkSync(stagedPath, finalPath);
+        try {
+            unlinkSync(stagedPath);
+        }
+        catch { }
+        fsyncDir(runDir);
+    }
+    catch (error) {
+        const code = error?.code;
+        if (code === "EEXIST" || code === "ENOENT") {
+            return readConcurrentWinner(error);
+        }
+        if (code === "EXDEV" || code === "ENOTSUP" || code === "EPERM" || code === "EACCES") {
+            const existing = readJsonResultFile(finalPath, RECORD_MAX_BYTES, expectedRun);
+            if (existing.exists) {
+                if (existing.result !== null && isValidStagedResultV2(existing.result.data, expectedRun, expectedRole)) {
+                    try {
+                        unlinkSync(stagedPath);
+                    }
+                    catch { }
+                    return { status: "ok", result: existing.result };
+                }
+                return { status: "publish_error", error: `existing result.json is invalid or unreadable for run '${expectedRun}'` };
+            }
+            try {
+                renameSync(stagedPath, finalPath);
+                fsyncDir(runDir);
+            }
+            catch (renameErr) {
+                if (renameErr?.code === "ENOENT") {
+                    return readConcurrentWinner(renameErr);
+                }
+                return {
+                    status: "publish_error",
+                    error: renameErr instanceof Error ? renameErr.message : String(renameErr),
+                };
+            }
+        }
+        else {
+            return {
+                status: "publish_error",
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    }
+    const published = readJsonResultFile(finalPath, RECORD_MAX_BYTES, expectedRun);
+    if (published.result === null || !isValidStagedResultV2(published.result.data, expectedRun, expectedRole)) {
+        return { status: "publish_error", error: `could not confirm published result.json for run '${expectedRun}'` };
+    }
+    return { status: "ok", result: published.result };
+}
+function readDetachedExpectationForApply(runDir, expectedRun) {
+    const detachedMaxBytes = 64 * 1024;
+    let fd;
+    try {
+        fd = openSync(join(runDir, "detached.json"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    }
+    catch (error) {
+        const code = error?.code;
+        if (absent(error))
+            return { isDetached: false };
+        if (code === "ELOOP")
+            throw new Refused(`${runDir}/detached.json must not be a symlink`);
+        throw new Refused(`${runDir}/detached.json could not be read: ${text(error)}`);
+    }
+    let raw = null;
+    let readFailure = null;
+    let closeError;
+    try {
+        const st = fstatSync(fd);
+        if (st.isFile() && st.size <= detachedMaxBytes) {
+            const buf = readFdBounded(fd, detachedMaxBytes);
+            raw = buf === null ? null : buf.toString("utf8");
+        }
+    }
+    catch (error) {
+        readFailure = text(error);
+    }
+    finally {
+        try {
+            closeSync(fd);
+        }
+        catch (closeErr) {
+            closeError = closeErr;
+        }
+    }
+    if (readFailure !== null)
+        throw new Refused(`${runDir}/detached.json could not be read: ${readFailure}`);
+    if (closeError !== undefined)
+        throw new Refused(`${runDir}/detached.json could not be read: ${text(closeError)}`);
+    if (raw === null)
+        throw new Refused(`${runDir}/detached.json is invalid or mismatched`);
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
     }
     catch {
+        throw new Refused(`${runDir}/detached.json is invalid or mismatched`);
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Refused(`${runDir}/detached.json is invalid or mismatched`);
+    }
+    const obj = parsed;
+    if (obj.schema_version !== 1
+        || obj.run !== expectedRun
+        || typeof obj.role !== "string"
+        || !VALID_RESULT_ROLES.has(obj.role)) {
+        throw new Refused(`${runDir}/detached.json is invalid or mismatched`);
+    }
+    return { isDetached: true, role: obj.role };
+}
+function readRecord(run, opts) {
+    const file = join(run, "result.json");
+    const expectedRun = basename(run);
+    const detachedExp = readDetachedExpectationForApply(run, expectedRun);
+    if (detachedExp.isDetached && detachedExp.role !== "worker") {
+        throw new Refused(`${run} is a detached '${detachedExp.role}' run, not a worker run`);
+    }
+    const suffixRole = detachedExp.isDetached ? null : parseTimestampedRunRole(expectedRun);
+    if (suffixRole !== null && suffixRole !== "worker") {
+        throw new Refused(`${run} is a '${suffixRole}' run, not a worker run`);
+    }
+    const expectedRole = detachedExp.isDetached ? detachedExp.role : (suffixRole ?? undefined);
+    const res = readJsonResultFile(file, RECORD_MAX_BYTES);
+    if (res.symlink) {
+        throw new Refused(`${file} must not be a symlink`);
+    }
+    if (res.readError !== undefined) {
+        throw new Refused(`${file} could not be read: ${res.readError}`);
+    }
+    if (!res.exists) {
+        const lcRes = readLifecycleDetailed(run);
+        if (lcRes.status === "read_error") {
+            throw new Refused(`${run}/lifecycle.json could not be read: ${lcRes.error}`);
+        }
+        const lc = lcRes.status === "ok" ? lcRes.record : null;
+        const finalized = lc !== null && lc.state === "finalized";
+        const deadActive = opts?.allowUnfinalizedDead === true
+            && lc !== null
+            && lc.state === "active"
+            && !isProcessAliveNonZombie(lc.pid);
+        if (finalized || deadActive) {
+            const stagedPath = join(run, STAGED_RESULT_FILENAME);
+            const stagedRaw = readJsonResultFile(stagedPath, RECORD_MAX_BYTES);
+            if (stagedRaw.symlink) {
+                throw new Refused(`${stagedPath} must not be a symlink`);
+            }
+            if (stagedRaw.readError !== undefined) {
+                throw new Refused(`${stagedPath} could not be read: ${stagedRaw.readError}`);
+            }
+            if (!stagedRaw.exists) {
+                const existing = readJsonResultFile(file, RECORD_MAX_BYTES, expectedRun);
+                if (existing.symlink) {
+                    throw new Refused(`${file} must not be a symlink`);
+                }
+                if (existing.readError !== undefined) {
+                    throw new Refused(`${file} could not be read: ${existing.readError}`);
+                }
+                if (existing.result !== null && isValidStagedResultV2(existing.result.data, expectedRun, expectedRole)) {
+                    if (deadActive && opts?.promoteStaged === true) {
+                        writeLifecycle(run, "finalized");
+                    }
+                    return existing.result.data;
+                }
+            }
+            if (stagedRaw.result !== null && isValidStagedResultV2(stagedRaw.result.data, expectedRun, expectedRole)) {
+                if (opts?.promoteStaged === true) {
+                    const promoted = promoteStagedResultFile(run, expectedRun, expectedRole);
+                    if (promoted.status !== "ok") {
+                        const detail = promoted.status === "publish_error" ? `: ${promoted.error}` : "";
+                        throw new Refused(`${run} could not promote ${STAGED_RESULT_FILENAME} to result.json${detail}`);
+                    }
+                    if (deadActive) {
+                        writeLifecycle(run, "finalized");
+                    }
+                    return promoted.result.data;
+                }
+                return stagedRaw.result.data;
+            }
+        }
         throw new Refused(`${run} has no readable result.json: the run is not complete`);
     }
-    if (record === null || typeof record !== "object")
-        throw new Refused(`${run}/result.json is not a result`);
-    return record;
+    if (res.result === null) {
+        throw new Refused(`${run} has no readable result.json: the run is not complete`);
+    }
+    const recordObj = res.result.data;
+    if (detachedExp.isDetached) {
+        if (recordObj.run !== expectedRun) {
+            throw new Refused(`${run}/result.json run '${String(recordObj.run)}' does not match '${expectedRun}'; it is not applied`);
+        }
+        if (recordObj.role !== detachedExp.role) {
+            throw new Refused(`${run}/result.json role '${String(recordObj.role)}' does not match detached role '${detachedExp.role}'; it is not applied`);
+        }
+    }
+    else {
+        if (!matchesExpectedRun(recordObj, expectedRun)) {
+            throw new Refused(`${run}/result.json run '${String(recordObj.run)}' does not match '${expectedRun}'; it is not applied`);
+        }
+        if (suffixRole !== null && typeof recordObj.role === "string" && recordObj.role !== suffixRole) {
+            throw new Refused(`${run}/result.json role '${String(recordObj.role)}' does not match run role '${suffixRole}'; it is not applied`);
+        }
+    }
+    if (opts?.allowUnfinalizedDead === true) {
+        const lcRes = readLifecycleDetailed(run);
+        if (lcRes.status === "read_error") {
+            throw new Refused(`${run}/lifecycle.json could not be read: ${lcRes.error}`);
+        }
+        const lc = lcRes.status === "ok" ? lcRes.record : null;
+        if (lc !== null
+            && lc.state === "active"
+            && !isProcessAliveNonZombie(lc.pid)
+            && isValidStagedResultV2(recordObj, expectedRun, expectedRole)
+            && opts?.promoteStaged === true) {
+            writeLifecycle(run, "finalized");
+        }
+    }
+    return recordObj;
 }
 export function resolveRun(stateDir, arg, cwd) {
-    const runs = join(stateDir, "runs");
+    const runs = stateChild(stateDir, "runs");
     let realRuns;
     try {
         realRuns = realpathSync.native(runs);
@@ -80,7 +580,15 @@ function readNoFollow(abs) {
     try {
         if (!fstatSync(fd).isFile())
             throw new Refused(`${abs} is no longer a regular file`);
-        return readFileSync(fd);
+        const parts = [];
+        const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+        for (;;) {
+            const n = readSync(fd, chunk, 0, chunk.length, null);
+            if (n === 0)
+                break;
+            parts.push(Buffer.from(chunk.subarray(0, n)));
+        }
+        return Buffer.concat(parts);
     }
     finally {
         closeSync(fd);
@@ -123,20 +631,122 @@ function inNewRepository(target, path) {
     }
     return false;
 }
-function preflight(run, target, allowFlagged) {
-    const record = readRecord(run);
+function preflight(run, target, allowFlagged, allowVerifyDirty) {
+    const record = readRecord(run, { promoteStaged: true, allowUnfinalizedDead: true });
+    if (record.schema_version !== 2) {
+        throw new Refused(`${run} uses legacy result schema (schema_version !== 2); re-run worker with v3/P1b to apply`);
+    }
+    for (const required of ["role", "execution", "verdict", "sweep_ok", "outcome", "verify", "verify_changes"]) {
+        if (!Object.hasOwn(record, required)) {
+            throw new Refused(`${run}/result.json is missing required v2 field '${required}'`);
+        }
+    }
+    const lcRes = readLifecycleDetailed(run);
+    if (lcRes.status === "read_error") {
+        throw new Refused(`${run}/lifecycle.json could not be read: ${lcRes.error}`);
+    }
+    const lc = lcRes.status === "ok" ? lcRes.record : null;
+    if (lc !== null && lc.state === "applied") {
+        throw new Refused(`${run} was applied already (lifecycle.json state is 'applied')`);
+    }
+    if (lc === null || lc.state !== "finalized") {
+        throw new Refused(`${run} lifecycle state is '${lc?.state ?? "missing/corrupt"}' (expected 'finalized'); it is not applied`);
+    }
+    if (record.role !== "worker") {
+        throw new Refused(`${run} is not a worker run (role=${String(record.role ?? "")})`);
+    }
+    if (record.execution !== "completed") {
+        throw new Refused(`the run ended with execution=${String(record.execution ?? "unknown")} (${typeof record.outcome === "string" ? record.outcome : "unknown"}); it is not applied`);
+    }
+    if (record.verdict !== "DONE") {
+        throw new Refused(`the worker verdict is ${String(record.verdict ?? "null")} (only DONE can be applied); it is not applied`);
+    }
+    if (record.sweep_ok !== true) {
+        throw new Refused("the run's process sweep did not confirm clean termination (sweep_ok !== true); it is not applied");
+    }
+    const verifyField = record.verify;
+    const verifyChanges = record.verify_changes;
+    let verifyPatch;
+    if (verifyField === null) {
+        if (verifyChanges !== null || record.outcome !== "CLEAN_RESULT") {
+            throw new Refused(`inconsistent verify state for outcome=${String(record.outcome ?? "")}; it is not applied`);
+        }
+    }
+    else if (typeof verifyField === "object" && !Array.isArray(verifyField)) {
+        const vExit = verifyField.exit;
+        if (vExit !== 0) {
+            throw new Refused(`--verify failed (exit=${String(vExit ?? "")}); it is not applied`);
+        }
+        if (verifyChanges === null || typeof verifyChanges !== "object" || Array.isArray(verifyChanges)) {
+            throw new Refused("verify_changes is missing for a verified run; it is not applied");
+        }
+        const vc = verifyChanges;
+        if (vc.state !== "ok") {
+            throw new Refused(`verify_changes failed (${typeof vc.error === "string" ? vc.error : String(vc.state ?? "unknown")}); it is not applied`);
+        }
+        if (vc.dirty === false) {
+            if (record.outcome !== "CLEAN_RESULT") {
+                throw new Refused(`inconsistent outcome=${String(record.outcome ?? "")} with clean verify_changes; it is not applied`);
+            }
+        }
+        else if (vc.dirty === true) {
+            if (record.outcome !== "VERIFY_DIRTY") {
+                throw new Refused(`inconsistent outcome=${String(record.outcome ?? "")} with dirty verify_changes; it is not applied`);
+            }
+            if (!allowVerifyDirty) {
+                const diffHint = typeof vc.diff_path === "string" ? ` (see ${vc.diff_path})` : "";
+                throw new Refused(`--verify modified the copy (VERIFY_DIRTY)${diffHint}; inspect verify.patch or pass --allow-verify-dirty to apply patch A only`);
+            }
+            verifyPatch = typeof vc.diff_path === "string" ? vc.diff_path : undefined;
+        }
+        else {
+            throw new Refused("verify_changes.dirty is invalid; it is not applied");
+        }
+    }
+    else {
+        throw new Refused("result.json has malformed verify field; it is not applied");
+    }
+    const valid = validateWorkerResultV2(record);
+    if (!valid.ok) {
+        throw new Refused(`${run}/result.json is inconsistent: ${valid.reason}; it is not applied`);
+    }
+    const canonicalRun = realpathSync.native(run);
+    const patchFile = join(canonicalRun, "change.patch");
+    if (valid.record.patch !== patchFile) {
+        throw new Refused(`${run}/result.json patch path does not match ${patchFile}; it is not applied`);
+    }
+    const patchStat = lstatSync(patchFile, { throwIfNoEntry: false });
+    if (patchStat === undefined || !patchStat.isFile()) {
+        throw new Refused(`${patchFile} is missing or not a regular file`);
+    }
+    if (record.verify !== null && typeof record.verify === "object" && !Array.isArray(record.verify)) {
+        const verifyLog = join(canonicalRun, "worker.verify");
+        if (record.verify.log !== verifyLog) {
+            throw new Refused(`${run}/result.json verify.log does not match ${verifyLog}; it is not applied`);
+        }
+    }
+    if (verifyPatch !== undefined) {
+        const verifyPatchFile = join(canonicalRun, "verify.patch");
+        if (verifyPatch !== verifyPatchFile) {
+            throw new Refused(`${run}/result.json verify_changes.diff_path does not match ${verifyPatchFile}; it is not applied`);
+        }
+        const vpStat = lstatSync(verifyPatchFile, { throwIfNoEntry: false });
+        if (vpStat === undefined || !vpStat.isFile()) {
+            throw new Refused(`${verifyPatchFile} is missing or not a regular file`);
+        }
+        if (vpStat.dev === patchStat.dev && vpStat.ino === patchStat.ino) {
+            throw new Refused(`${run}/result.json verify_changes.diff_path aliases change.patch; it is not applied`);
+        }
+    }
     const { patch_sha256: recorded, base_tree: base, work_tree: work, changed_files: listed } = record;
     if (typeof recorded !== "string" || typeof base !== "string" || typeof work !== "string" || !OID.test(base) || !OID.test(work) || !Array.isArray(listed)) {
         throw new Refused(`${run} is not complete: its capture failed or was not recorded`);
     }
-    if (record.outcome !== "CLEAN_RESULT")
-        throw new Refused(`the run ended ${typeof record.outcome === "string" ? record.outcome : "without an outcome"}; it is not applied`);
     for (const name of ["base", "work"]) {
         if (!lstatSync(join(run, name), { throwIfNoEntry: false })?.isDirectory())
             throw new Refused(`${run} was applied already, or is not complete: ${name}/ is missing`);
     }
-    const patchFile = join(run, "change.patch");
-    if (!lstatSync(patchFile, { throwIfNoEntry: false })?.isFile() || sha256(readFileSync(patchFile)) !== recorded) {
+    if (sha256(readNoFollow(patchFile)) !== recorded) {
         throw new Refused(`${patchFile} does not match the sha256 recorded for the run`);
     }
     const gitDir = join(run, "private.git");
@@ -204,73 +814,700 @@ function preflight(run, target, allowFlagged) {
     const hidden = new Set(unreadable(gitDir, base, work, new Map(writes.map((c) => [c.path, blobs.get(c.after?.oid ?? "") ?? Buffer.alloc(0)]))));
     if (!allowFlagged)
         refuse("flagged paths, applied only with --allow-flagged", paths.filter((path) => isFlagged(path) || hidden.has(path) || (linkRisks.get(path) ?? "ok") !== "ok"));
-    return { writes, deletes: all.filter((change) => change.after === null), blobs };
+    return { writes, deletes: all.filter((change) => change.after === null), blobs, hash, verifyPatch };
 }
-function folderOf(target, path, create, written) {
-    const parts = path.split("/").slice(0, -1);
-    let dir = target;
-    for (const [i, part] of parts.entries()) {
-        dir = join(dir, part);
-        let stat = lstatSync(dir, { throwIfNoEntry: false });
-        if (stat === undefined) {
-            if (!create)
-                return null;
-            mkdirSync(dir);
-            written.push(`${parts.slice(0, i + 1).join("/")}/`);
-            stat = lstatSync(dir);
+class ApplyGuard {
+    rootReal;
+    rootPin;
+    pinned = new Map();
+    constructor(target) {
+        const real = realpathSync.native(target);
+        const st = lstatSync(real, { bigint: true });
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Error(`${target} is no longer a directory`);
         }
-        if (stat.isSymbolicLink() || !stat.isDirectory())
-            throw new Error(`${parts.slice(0, i + 1).join("/")} is a link or not a folder`);
+        this.rootReal = real;
+        this.rootPin = { dev: st.dev, ino: st.ino };
+        this.pinned.set(real, this.rootPin);
     }
-    return dir;
+    checkPin(dir, label) {
+        const st = lstatSync(dir, { bigint: true });
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Error(`${label} is a link or not a folder`);
+        }
+        const prev = this.pinned.get(dir);
+        if (prev !== undefined) {
+            if (prev.dev !== st.dev || prev.ino !== st.ino) {
+                throw new Error(`${label} changed during apply (possible ancestor swap)`);
+            }
+            return prev;
+        }
+        const pin = { dev: st.dev, ino: st.ino };
+        this.pinned.set(dir, pin);
+        return pin;
+    }
+    verifyChain(parts, expectedDirPin) {
+        const rootSt = lstatSync(this.rootReal, { bigint: true });
+        if (rootSt.isSymbolicLink()
+            || !rootSt.isDirectory()
+            || rootSt.dev !== this.rootPin.dev
+            || rootSt.ino !== this.rootPin.ino) {
+            throw new Error(`target root ${this.rootReal} changed during apply`);
+        }
+        let dir = this.rootReal;
+        for (let i = 0; i < parts.length; i += 1) {
+            dir = join(dir, parts[i]);
+            this.checkPin(dir, parts.slice(0, i + 1).join("/"));
+        }
+        const realDir = realpathSync.native(dir);
+        if (realDir !== dir) {
+            throw new Error(`resolved directory ${realDir} diverges from pinned ancestor ${dir}`);
+        }
+        if (realDir !== this.rootReal && !realDir.startsWith(`${this.rootReal}/`)) {
+            throw new Error(`resolved directory ${realDir} escapes target root ${this.rootReal}`);
+        }
+        const finalSt = lstatSync(dir, { bigint: true });
+        if (finalSt.isSymbolicLink() || !finalSt.isDirectory()) {
+            throw new Error(`${dir} is a link or not a folder`);
+        }
+        const pinnedDir = this.pinned.get(dir);
+        if (pinnedDir !== undefined && (finalSt.dev !== pinnedDir.dev || finalSt.ino !== pinnedDir.ino)) {
+            throw new Error(`target directory ${dir} changed during apply (possible ancestor swap)`);
+        }
+        if (expectedDirPin !== undefined && (finalSt.dev !== expectedDirPin.dev || finalSt.ino !== expectedDirPin.ino)) {
+            throw new Error(`target directory ${dir} changed during apply (possible ancestor swap)`);
+        }
+        return dir;
+    }
+    isChainIntact(parts, expectedDirPin) {
+        try {
+            this.verifyChain(parts, expectedDirPin);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+    pinExistingAncestors(relPath) {
+        const parts = relPath.split("/").slice(0, -1);
+        let dir = this.rootReal;
+        for (let i = 0; i < parts.length; i += 1) {
+            dir = join(dir, parts[i]);
+            const st = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+            if (st === undefined)
+                break;
+            const label = parts.slice(0, i + 1).join("/");
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new Error(`${label} is a link or not a folder`);
+            }
+            const prev = this.pinned.get(dir);
+            if (prev !== undefined && (prev.dev !== st.dev || prev.ino !== st.ino)) {
+                throw new Error(`${label} changed during apply`);
+            }
+            this.pinned.set(dir, { dev: st.dev, ino: st.ino });
+        }
+    }
+    withPinnedDir(relPath, create, written, fn) {
+        const segs = relPath.split("/");
+        const leaf = segs[segs.length - 1] ?? "";
+        const parts = segs.slice(0, -1);
+        const origCwd = process.cwd();
+        try {
+            this.verifyChain([]);
+            const rootFd = openSync(this.rootReal, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+            let rootFdStat;
+            try {
+                rootFdStat = fstatSync(rootFd, { bigint: true });
+                if (!rootFdStat.isDirectory() || rootFdStat.dev !== this.rootPin.dev || rootFdStat.ino !== this.rootPin.ino) {
+                    throw new Error(`target root ${this.rootReal} changed during apply`);
+                }
+                process.chdir(this.rootReal);
+            }
+            finally {
+                closeSync(rootFd);
+            }
+            const cwdRootStat = lstatSync(".", { bigint: true });
+            if (!cwdRootStat.isDirectory() || cwdRootStat.dev !== this.rootPin.dev || cwdRootStat.ino !== this.rootPin.ino) {
+                throw new Error(`target root ${this.rootReal} changed during chdir`);
+            }
+            if (realpathSync.native(".") !== this.rootReal) {
+                throw new Error(`target root ${this.rootReal} diverged during chdir`);
+            }
+            let curAbs = this.rootReal;
+            let curPin = this.rootPin;
+            for (let i = 0; i < parts.length; i += 1) {
+                const seg = parts[i];
+                const prefixParts = parts.slice(0, i);
+                const label = parts.slice(0, i + 1).join("/");
+                const nextAbs = join(curAbs, seg);
+                let st = lstatSync(seg, { bigint: true, throwIfNoEntry: false });
+                if (st === undefined) {
+                    if (!create)
+                        return null;
+                    this.verifyChain(prefixParts, curPin);
+                    mkdirSync(seg);
+                    written.push(`${label}/`);
+                    st = lstatSync(seg, { bigint: true });
+                    if (st.isSymbolicLink() || !st.isDirectory()) {
+                        throw new Error(`${label} is a link or not a folder`);
+                    }
+                    this.verifyChain(prefixParts, curPin);
+                    this.pinned.set(nextAbs, { dev: st.dev, ino: st.ino });
+                }
+                else {
+                    if (st.isSymbolicLink() || !st.isDirectory()) {
+                        throw new Error(`${label} is a link or not a folder`);
+                    }
+                    const prev = this.pinned.get(nextAbs);
+                    if (prev !== undefined && (prev.dev !== st.dev || prev.ino !== st.ino)) {
+                        throw new Error(`${label} changed during apply (possible ancestor swap)`);
+                    }
+                    if (prev === undefined) {
+                        this.pinned.set(nextAbs, { dev: st.dev, ino: st.ino });
+                    }
+                }
+                const expectedPin = this.pinned.get(nextAbs);
+                const segFd = openSync(seg, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+                let segFdStat;
+                try {
+                    segFdStat = fstatSync(segFd, { bigint: true });
+                    if (!segFdStat.isDirectory() || segFdStat.dev !== expectedPin.dev || segFdStat.ino !== expectedPin.ino) {
+                        throw new Error(`${label} changed during apply (possible ancestor swap)`);
+                    }
+                    process.chdir(seg);
+                }
+                finally {
+                    closeSync(segFd);
+                }
+                const dotStat = lstatSync(".", { bigint: true });
+                if (!dotStat.isDirectory() || dotStat.dev !== segFdStat.dev || dotStat.ino !== segFdStat.ino) {
+                    throw new Error(`${label} changed during chdir (possible ancestor swap)`);
+                }
+                curAbs = nextAbs;
+                curPin = expectedPin;
+            }
+            const pinnedReal = realpathSync.native(".");
+            if (pinnedReal !== curAbs || (pinnedReal !== this.rootReal && !pinnedReal.startsWith(`${this.rootReal}/`))) {
+                throw new Error(`pinned directory ${pinnedReal} diverges from ${curAbs} (possible ancestor swap)`);
+            }
+            this.verifyChain(parts, curPin);
+            return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0 });
+        }
+        finally {
+            try {
+                process.chdir(origCwd);
+            }
+            catch {
+                // Best-effort restore if origCwd disappeared externally.
+            }
+        }
+    }
 }
-function put(target, change, blobs, written) {
+function sameNode(a, b) {
+    return a.dev === b.dev && a.ino === b.ino;
+}
+function sameLeafStat(a, b) {
+    return a.dev === b.dev
+        && a.ino === b.ino
+        && a.size === b.size
+        && a.ctimeNs === b.ctimeNs
+        && a.mtimeNs === b.mtimeNs
+        && a.mode === b.mode;
+}
+function cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin) {
+    if (tempPin !== null) {
+        try {
+            const cur = lstatSync(tempTarget, { bigint: true });
+            if (sameNode(cur, tempPin)) {
+                unlinkSync(tempTarget);
+            }
+        }
+        catch {
+            // ignore if already gone or inaccessible
+        }
+        return;
+    }
+    if (guard.isChainIntact(parts, dirPin)) {
+        rmSync(tempTarget, { force: true });
+    }
+}
+function verifyLeafBefore(finalTarget, relPath, before, hash, op) {
+    const st = lstatSync(finalTarget, { bigint: true, throwIfNoEntry: false });
+    if (before === null) {
+        if (st !== undefined) {
+            throw new Error(`${relPath} changed during apply (created after preflight)`);
+        }
+        return { existingStat: null };
+    }
+    if (st === undefined) {
+        throw new Error(`${relPath} changed during apply (missing before ${op})`);
+    }
+    if (st.isDirectory()) {
+        throw new Error(`${relPath} is a folder`);
+    }
+    if (before.mode === "120000") {
+        if (!st.isSymbolicLink()) {
+            throw new Error(`${relPath} changed during apply (expected symlink before ${op})`);
+        }
+        const linkBody = readlinkSync(finalTarget, { encoding: "buffer" });
+        if (hash(linkBody) !== before.oid) {
+            throw new Error(`${relPath} changed during apply (symlink target drifted)`);
+        }
+        const postLink = lstatSync(finalTarget, { bigint: true, throwIfNoEntry: false });
+        if (postLink === undefined || !postLink.isSymbolicLink() || !sameLeafStat(postLink, st)) {
+            throw new Error(`${relPath} changed during apply (symlink replaced during verification)`);
+        }
+        return { existingStat: st };
+    }
+    if (!st.isFile()) {
+        throw new Error(`${relPath} changed during apply (no longer a regular file)`);
+    }
+    let fd;
+    try {
+        fd = openSync(finalTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    }
+    catch (error) {
+        const code = error?.code;
+        if (code === "ENOENT" || code === "ELOOP") {
+            throw new Error(`${relPath} changed during apply (${code === "ELOOP" ? "replaced by symlink" : "disappeared"})`);
+        }
+        throw error;
+    }
+    let fdStat;
+    let content;
+    try {
+        fdStat = fstatSync(fd, { bigint: true });
+        if (!fdStat.isFile()) {
+            throw new Error(`${relPath} changed during apply (no longer a regular file)`);
+        }
+        if (!sameNode(fdStat, st)) {
+            throw new Error(`${relPath} changed during apply (inode changed)`);
+        }
+        const actualMode = Number(fdStat.mode) & 0o100 ? "100755" : "100644";
+        if (actualMode !== before.mode) {
+            throw new Error(`${relPath} changed during apply (mode drifted: expected ${before.mode}, got ${actualMode})`);
+        }
+        const parts = [];
+        const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+        for (;;) {
+            const n = readSync(fd, chunk, 0, chunk.length, null);
+            if (n === 0)
+                break;
+            parts.push(Buffer.from(chunk.subarray(0, n)));
+        }
+        content = Buffer.concat(parts);
+        const postFdStat = fstatSync(fd, { bigint: true });
+        if (!postFdStat.isFile() || !sameLeafStat(postFdStat, fdStat)) {
+            throw new Error(`${relPath} changed during apply (file modified while hashing)`);
+        }
+    }
+    finally {
+        closeSync(fd);
+    }
+    if (hash(content) !== before.oid) {
+        throw new Error(`${relPath} changed during apply (content drifted)`);
+    }
+    const postPathStat = lstatSync(finalTarget, { bigint: true, throwIfNoEntry: false });
+    if (postPathStat === undefined || !postPathStat.isFile() || !sameLeafStat(postPathStat, fdStat)) {
+        throw new Error(`${relPath} changed during apply (replaced during verification)`);
+    }
+    return { existingStat: fdStat };
+}
+function sameRescuedLeafStat(a, b) {
+    // renameSync updates st_ctime on POSIX, so post-move verification checks
+    // dev, ino, size, mtimeNs, mode plus a full content re-hash against before.oid.
+    return a.dev === b.dev
+        && a.ino === b.ino
+        && a.size === b.size
+        && a.mtimeNs === b.mtimeNs
+        && a.mode === b.mode;
+}
+function restoreRescueLeaf(rescueTarget, finalTarget, isSymlink) {
+    try {
+        if (isSymlink) {
+            symlinkSync(readlinkSync(rescueTarget, { encoding: "buffer" }), finalTarget);
+            try {
+                unlinkSync(rescueTarget);
+            }
+            catch { }
+            return true;
+        }
+        linkSync(rescueTarget, finalTarget);
+        try {
+            unlinkSync(rescueTarget);
+        }
+        catch { }
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function truncateUtf8Bytes(input, maxBytes) {
+    let out = "";
+    let bytes = 0;
+    for (const ch of input) {
+        const chBytes = Buffer.byteLength(ch, "utf8");
+        if (bytes + chBytes > maxBytes)
+            break;
+        out += ch;
+        bytes += chBytes;
+    }
+    return out;
+}
+function archiveOrUnlinkRescue(rescueTarget, expectedStat, relPath, isSymlink, rescueDir, onMutated) {
+    try {
+        const cur = lstatSync(rescueTarget, { bigint: true, throwIfNoEntry: false });
+        if (cur === undefined || cur.isDirectory() || !sameRescuedLeafStat(cur, expectedStat)) {
+            onMutated();
+            return { ok: false, error: "rescue file changed during apply" };
+        }
+        if (isSymlink) {
+            unlinkSync(rescueTarget);
+            return { ok: true };
+        }
+        mkdirSync(rescueDir, { recursive: true, mode: 0o700 });
+        try {
+            chmodSync(rescueDir, 0o700);
+        }
+        catch { }
+        const id = randomBytes(8).toString("hex");
+        const base = basename(relPath);
+        const safeBase = Buffer.byteLength(base, "utf8") <= 96
+            ? base
+            : `${sha256(Buffer.from(relPath, "utf8")).slice(0, 12)}-${truncateUtf8Bytes(base, 80)}`;
+        const destBackup = join(rescueDir, safeBase.length > 0 ? `${id}-${safeBase}` : id);
+        try {
+            renameSync(rescueTarget, destBackup);
+            return { ok: true };
+        }
+        catch (error) {
+            onMutated();
+            return { ok: false, error: `rescue archive failed (${text(error)})` };
+        }
+    }
+    catch (error) {
+        onMutated();
+        return { ok: false, error: `rescue archive failed (${text(error)})` };
+    }
+}
+function moveLeafToRescue(finalTarget, rescueTarget, relPath, before, existingStat, hash, op, onMutated) {
+    const recheck = lstatSync(finalTarget, { bigint: true, throwIfNoEntry: false });
+    if (recheck === undefined || recheck.isDirectory() || !sameLeafStat(recheck, existingStat)) {
+        throw new Error(`${relPath} changed before ${op === "write" ? "rename" : "unlink"} (possible concurrent edit or ancestor swap)`);
+    }
+    const placeholderFd = openSync(rescueTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    let placeholderPin = null;
+    try {
+        const pSt = fstatSync(placeholderFd, { bigint: true });
+        placeholderPin = { dev: pSt.dev, ino: pSt.ino };
+        closeSync(placeholderFd);
+    }
+    catch (error) {
+        try {
+            closeSync(placeholderFd);
+        }
+        catch { }
+        let cleaned = false;
+        try {
+            const cur = lstatSync(rescueTarget, { bigint: true, throwIfNoEntry: false });
+            if (placeholderPin !== null) {
+                if (cur !== undefined && sameNode(cur, placeholderPin)) {
+                    unlinkSync(rescueTarget);
+                    cleaned = true;
+                }
+            }
+            else if (cur !== undefined && cur.isFile() && cur.size === 0n) {
+                unlinkSync(rescueTarget);
+                cleaned = true;
+            }
+        }
+        catch { }
+        if (!cleaned) {
+            onMutated();
+            throw new Error(`${relPath} could not clean up placeholder at ${rescueTarget} (${text(error)})`);
+        }
+        throw error;
+    }
+    try {
+        renameSync(finalTarget, rescueTarget);
+    }
+    catch (error) {
+        try {
+            const cur = lstatSync(rescueTarget, { bigint: true });
+            if (sameNode(cur, placeholderPin))
+                unlinkSync(rescueTarget);
+        }
+        catch { }
+        const code = error?.code;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
+            throw new Error(`${relPath} changed before ${op === "write" ? "rename" : "unlink"} (possible concurrent edit or ancestor swap)`);
+        }
+        throw error;
+    }
+    let rescueStat;
+    try {
+        rescueStat = lstatSync(rescueTarget, { bigint: true, throwIfNoEntry: false });
+    }
+    catch (error) {
+        onMutated();
+        throw error;
+    }
+    let verified = false;
+    if (rescueStat !== undefined && !rescueStat.isDirectory() && sameRescuedLeafStat(rescueStat, existingStat)) {
+        if (before.mode === "120000") {
+            try {
+                if (rescueStat.isSymbolicLink() && hash(readlinkSync(rescueTarget, { encoding: "buffer" })) === before.oid) {
+                    verified = true;
+                }
+            }
+            catch {
+                verified = false;
+            }
+        }
+        else if (rescueStat.isFile()) {
+            let fd = -1;
+            try {
+                fd = openSync(rescueTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+                const fdSt = fstatSync(fd, { bigint: true });
+                if (fdSt.isFile() && sameRescuedLeafStat(fdSt, existingStat)) {
+                    const chunks = [];
+                    const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+                    for (;;) {
+                        const n = readSync(fd, chunk, 0, chunk.length, null);
+                        if (n === 0)
+                            break;
+                        chunks.push(Buffer.from(chunk.subarray(0, n)));
+                    }
+                    const postFdSt = fstatSync(fd, { bigint: true });
+                    if (postFdSt.isFile() && sameRescuedLeafStat(postFdSt, existingStat) && hash(Buffer.concat(chunks)) === before.oid) {
+                        verified = true;
+                    }
+                }
+            }
+            catch {
+                verified = false;
+            }
+            finally {
+                if (fd >= 0) {
+                    try {
+                        closeSync(fd);
+                    }
+                    catch {
+                        verified = false;
+                    }
+                }
+            }
+        }
+    }
+    if (!verified) {
+        const restoreIsSymlink = rescueStat === undefined ? before.mode === "120000" : rescueStat.isSymbolicLink();
+        const restored = restoreRescueLeaf(rescueTarget, finalTarget, restoreIsSymlink);
+        if (!restored) {
+            onMutated();
+            throw new Error(`${relPath} changed during apply (concurrent edit preserved at ${rescueTarget})`);
+        }
+        throw new Error(`${relPath} changed before ${op === "write" ? "rename" : "unlink"} (possible concurrent edit or ancestor swap)`);
+    }
+}
+function put(guard, change, blobs, hash, written, rescueDir, onMutated) {
     const after = change.after;
     if (after === null)
         return;
     const bytes = blobs.get(after.oid);
     if (bytes === undefined)
         throw new Error(`blob ${after.oid} for ${change.path} was not read`);
-    const dir = folderOf(target, change.path, true, written) ?? target;
-    const final = join(dir, change.path.split("/").pop() ?? "");
-    const existing = lstatSync(final, { throwIfNoEntry: false });
-    if (existing?.isDirectory())
-        throw new Error(`${change.path} is a folder`);
-    const temp = join(dir, `.ds-worker-${randomBytes(8).toString("hex")}`);
-    try {
-        if (after.mode === "120000") {
-            symlinkSync(bytes, temp);
-        }
-        else {
-            const exec = after.mode === "100755";
-            const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o666);
-            try {
-                writeFileSync(fd, bytes);
-                const kept = (existing?.isFile() ? existing.mode : fstatSync(fd).mode) & 0o777;
-                fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
+    guard.withPinnedDir(change.path, true, written, ({ dir, parts, dirPin, leaf, isRoot }) => {
+        const tempLeaf = `.ds-worker-${randomBytes(8).toString("hex")}`;
+        const rescueLeaf = `.ds-worker-rescue-${randomBytes(8).toString("hex")}`;
+        // For subdirectories (parts.length > 0), pass single-component basenames against the
+        // kernel-pinned cwd vnode so ancestor swaps cannot redirect syscalls out of the repo.
+        // For root-level files (parts.length === 0, no mutable ancestor inside target), keep
+        // canonical root paths so root-level rename/link hooks observe the canonical root path.
+        const tempTarget = isRoot ? join(dir, tempLeaf) : tempLeaf;
+        const rescueTarget = isRoot ? join(dir, rescueLeaf) : rescueLeaf;
+        const finalTarget = isRoot ? join(dir, leaf) : leaf;
+        let tempPin = null;
+        try {
+            guard.verifyChain(parts, dirPin);
+            const existing = lstatSync(finalTarget, { throwIfNoEntry: false });
+            if (existing?.isDirectory())
+                throw new Error(`${change.path} is a folder`);
+            if (change.before === null && existing !== undefined) {
+                throw new Error(`${change.path} changed during apply (created after preflight)`);
             }
-            finally {
-                closeSync(fd);
+            if (change.before !== null) {
+                if (existing === undefined) {
+                    throw new Error(`${change.path} changed during apply (missing before write)`);
+                }
+                if (change.before.mode === "120000" && !existing.isSymbolicLink()) {
+                    throw new Error(`${change.path} changed during apply (expected symlink before write)`);
+                }
+                if (change.before.mode !== "120000" && !existing.isFile()) {
+                    throw new Error(`${change.path} changed during apply (no longer a regular file)`);
+                }
+            }
+            if (change.before === null && after.mode === "120000") {
+                guard.verifyChain(parts, dirPin);
+                try {
+                    symlinkSync(bytes, finalTarget);
+                }
+                catch (error) {
+                    if (error?.code === "EEXIST") {
+                        throw new Error(`${change.path} changed during apply (created after preflight)`);
+                    }
+                    throw error;
+                }
+                onMutated();
+                if (realpathSync.native(".") !== dir) {
+                    throw new Error(`pinned directory moved during apply (possible ancestor swap)`);
+                }
+                guard.verifyChain(parts, dirPin);
+                const postLink = lstatSync(finalTarget, { bigint: true });
+                if (!postLink.isSymbolicLink() || !readlinkSync(finalTarget, { encoding: "buffer" }).equals(bytes)) {
+                    throw new Error(`applied symlink changed after create (possible ancestor swap)`);
+                }
+                return;
+            }
+            if (after.mode !== "120000") {
+                const exec = after.mode === "100755";
+                guard.verifyChain(parts, dirPin);
+                const fd = openSync(tempTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o666);
+                try {
+                    const fdSt = fstatSync(fd, { bigint: true });
+                    if (!fdSt.isFile())
+                        throw new Error(`staged temp file ${tempTarget} is not a regular file`);
+                    tempPin = { dev: fdSt.dev, ino: fdSt.ino };
+                    guard.verifyChain(parts, dirPin);
+                    const tStat = lstatSync(tempTarget, { bigint: true });
+                    if (!sameNode(tStat, tempPin)) {
+                        throw new Error(`staged temp file changed during apply (possible ancestor swap)`);
+                    }
+                    writeFileSync(fd, bytes);
+                    const kept = (existing?.isFile() ? existing.mode : Number(fdSt.mode)) & 0o777;
+                    fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
+                }
+                finally {
+                    closeSync(fd);
+                }
+            }
+            guard.verifyChain(parts, dirPin);
+            const { existingStat } = verifyLeafBefore(finalTarget, change.path, change.before, hash, "write");
+            if (after.mode !== "120000") {
+                const preRenameTemp = lstatSync(tempTarget, { bigint: true });
+                if (tempPin === null || !sameNode(preRenameTemp, tempPin)) {
+                    throw new Error(`staged temp file changed before rename (possible ancestor swap)`);
+                }
+            }
+            if (change.before === null) {
+                try {
+                    linkSync(tempTarget, finalTarget);
+                }
+                catch (error) {
+                    if (error?.code === "EEXIST") {
+                        throw new Error(`${change.path} changed during apply (created after preflight)`);
+                    }
+                    throw error;
+                }
+                onMutated();
+                cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
+            }
+            else {
+                if (existingStat === null) {
+                    throw new Error(`${change.path} changed during apply (missing before write)`);
+                }
+                moveLeafToRescue(finalTarget, rescueTarget, change.path, change.before, existingStat, hash, "write", onMutated);
+                try {
+                    if (after.mode === "120000") {
+                        symlinkSync(bytes, finalTarget);
+                    }
+                    else {
+                        try {
+                            linkSync(tempTarget, finalTarget);
+                        }
+                        catch (linkErr) {
+                            throw linkErr;
+                        }
+                    }
+                }
+                catch (pubErr) {
+                    const pubCode = pubErr?.code;
+                    if (pubCode === "EEXIST") {
+                        // A concurrent entry appeared at finalTarget after rescue move: keep finalTarget untouched.
+                        archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, change.before.mode === "120000", rescueDir, onMutated);
+                        throw new Error(`${change.path} changed during apply (concurrent edit preserved)`);
+                    }
+                    const restored = restoreRescueLeaf(rescueTarget, finalTarget, change.before.mode === "120000");
+                    if (!restored)
+                        onMutated();
+                    throw pubErr;
+                }
+                onMutated();
+                if (after.mode !== "120000") {
+                    cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
+                }
+                const archived = archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, change.before.mode === "120000", rescueDir, onMutated);
+                if (!archived.ok)
+                    throw new Error(`${change.path} ${archived.error} (preserved at ${rescueTarget})`);
+            }
+            if (realpathSync.native(".") !== dir) {
+                throw new Error(`pinned directory moved during apply (possible ancestor swap)`);
+            }
+            guard.verifyChain(parts, dirPin);
+            if (after.mode === "120000") {
+                const postLink = lstatSync(finalTarget, { bigint: true });
+                if (!postLink.isSymbolicLink() || !readlinkSync(finalTarget, { encoding: "buffer" }).equals(bytes)) {
+                    throw new Error(`applied symlink changed after create (possible ancestor swap)`);
+                }
+            }
+            else {
+                const postRenameFinal = lstatSync(finalTarget, { bigint: true });
+                if (tempPin === null || !sameNode(postRenameFinal, tempPin)) {
+                    throw new Error(`applied file changed after rename (possible ancestor swap)`);
+                }
             }
         }
-        renameSync(temp, final);
-    }
-    catch (error) {
-        rmSync(temp, { force: true });
-        throw error;
-    }
+        catch (error) {
+            if (after.mode !== "120000") {
+                cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
+            }
+            throw error;
+        }
+    });
 }
-function remove(target, path, written) {
-    const dir = folderOf(target, path, false, written);
-    if (dir === null)
-        return;
-    const final = join(dir, path.split("/").pop() ?? "");
-    const stat = lstatSync(final, { throwIfNoEntry: false });
-    if (stat === undefined)
-        return;
-    if (stat.isDirectory())
-        throw new Error(`${path} is a folder`);
-    unlinkSync(final);
+function remove(guard, change, hash, written, rescueDir, onMutated) {
+    if (change.before === null) {
+        throw new Error(`${change.path} delete change is missing before state`);
+    }
+    const before = change.before;
+    const ran = guard.withPinnedDir(change.path, false, written, ({ dir, parts, dirPin, leaf, isRoot }) => {
+        const rescueLeaf = `.ds-worker-rescue-${randomBytes(8).toString("hex")}`;
+        const rescueTarget = isRoot ? join(dir, rescueLeaf) : rescueLeaf;
+        const finalTarget = isRoot ? join(dir, leaf) : leaf;
+        guard.verifyChain(parts, dirPin);
+        const { existingStat } = verifyLeafBefore(finalTarget, change.path, before, hash, "delete");
+        if (existingStat === null) {
+            throw new Error(`${change.path} changed during apply (missing before delete)`);
+        }
+        guard.verifyChain(parts, dirPin);
+        moveLeafToRescue(finalTarget, rescueTarget, change.path, before, existingStat, hash, "delete", onMutated);
+        const archived = archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, before.mode === "120000", rescueDir, onMutated);
+        if (!archived.ok)
+            throw new Error(`${change.path} ${archived.error} (preserved at ${rescueTarget})`);
+        onMutated();
+        if (realpathSync.native(".") !== dir) {
+            throw new Error(`pinned directory moved during delete (possible ancestor swap)`);
+        }
+        guard.verifyChain(parts, dirPin);
+        const postDelete = lstatSync(finalTarget, { throwIfNoEntry: false });
+        if (postDelete !== undefined) {
+            throw new Error(`${change.path} was recreated during delete (concurrent edit preserved)`);
+        }
+        return true;
+    });
+    if (ran === null) {
+        throw new Error(`${change.path} changed during apply (parent folder disappeared)`);
+    }
 }
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
@@ -295,28 +1532,107 @@ function claim(locks, at, token, warnings) {
     }
 }
 function holder(path) {
+    let dirStat;
     try {
-        return readFileSync(join(path, "pid"), "utf8").trim();
+        dirStat = lstatSync(path);
     }
     catch (error) {
         if (absent(error))
             return null;
+        return "";
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory())
+        return "";
+    let fd;
+    try {
+        fd = openSync(join(path, "pid"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    }
+    catch (error) {
+        if (absent(error))
+            return null;
+        return "";
+    }
+    let closeFailed = false;
+    let seen = "";
+    try {
+        const st = fstatSync(fd);
+        if (st.isFile()) {
+            const buf = readFdBounded(fd, LOCK_PID_MAX_BYTES);
+            if (buf !== null)
+                seen = buf.toString("utf8").trim();
+        }
+    }
+    catch {
+        seen = "";
+    }
+    finally {
+        try {
+            closeSync(fd);
+        }
+        catch {
+            closeFailed = true;
+        }
+    }
+    if (closeFailed)
+        return "";
+    return seen;
+}
+function atomicReleaseLockDir(path) {
+    const releasing = `${path}.release-${randomBytes(8).toString("hex")}`;
+    try {
+        renameSync(path, releasing);
+    }
+    catch (error) {
+        if (absent(error))
+            return [];
         throw error;
     }
+    return removeRun(releasing);
 }
-function lock(stateDir, key, what, warnings) {
-    const locks = join(stateDir, "locks");
-    mkdirSync(locks, { recursive: true, mode: 0o700 });
-    chmodSync(locks, 0o700);
+const MAX_PID = 2_147_483_647;
+export function parsePid(raw) {
+    if (raw === undefined || !/^\d+$/.test(raw))
+        return null;
+    const pid = Number(raw);
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID)
+        return null;
+    return pid;
+}
+function parseLockKind(raw) {
+    return raw === "worker" || raw === "gc" || raw === "reader" || raw === "apply" ? raw : "apply";
+}
+export function inspectLock(stateDir, key, env = process.env) {
+    const path = join(stateChild(stateDir, "locks"), createHash("sha256").update(key).digest("hex"));
+    const seen = holder(path);
+    if (seen === null)
+        return { held: false, alive: false, pid: null, kind: "apply", path };
+    const parts = seen.split(" ");
+    const pid = parsePid(parts[0]);
+    return {
+        held: true,
+        alive: pid !== null ? isProcessAliveNonZombie(pid, env) : false,
+        pid,
+        kind: parseLockKind(parts[2]),
+        path,
+    };
+}
+export function lock(stateDir, key, what, warnings, kind = "apply") {
+    const locks = stateChild(stateDir, "locks", true);
     const path = join(locks, createHash("sha256").update(key).digest("hex"));
     const breaker = `${path}.break`;
-    const held = (at, isBreaker = false) => new Refused(`another apply is running for ${what} (its lock is ${at})${isBreaker ? "; if no apply is running, remove the .break lock by hand" : ""}`);
-    const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
+    const held = (at, isBreaker = false, seenKind = "apply") => {
+        const label = seenKind === "worker" ? `a worker run is active for ${what}`
+            : seenKind === "reader" ? `a reader run is active for ${what}`
+                : `another ${seenKind} is running for ${what}`;
+        return new LockHeldError(`${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`);
+    };
+    const token = `${process.pid} ${randomBytes(8).toString("hex")} ${kind}`;
+    let lastSeenKind = "apply";
     for (let attempt = 0; attempt < 2; attempt += 1) {
         if (claim(locks, path, token, warnings))
             return () => {
                 if (holder(path) === token) {
-                    const left = removeRun(path);
+                    const left = atomicReleaseLockDir(path);
                     if (left.length > 0)
                         throw new Error(`could not remove ${left.join(", ")}`);
                 }
@@ -324,47 +1640,98 @@ function lock(stateDir, key, what, warnings) {
         const seen = holder(path);
         if (seen === null)
             continue;
-        const pid = Number(seen.split(" ")[0]);
-        if (!Number.isInteger(pid) || pid <= 0 || alive(pid))
-            throw held(path);
-        if (!claim(locks, breaker, token, warnings))
-            throw held(breaker, true);
+        const parts = seen.split(" ");
+        const pid = parsePid(parts[0]);
+        const seenKind = parseLockKind(parts[2]);
+        lastSeenKind = seenKind;
+        if (pid === null || isProcessAliveNonZombie(pid))
+            throw held(path, false, seenKind);
+        if (!claim(locks, breaker, token, warnings)) {
+            const bSeen = holder(breaker);
+            const bKind = bSeen === null ? seenKind : parseLockKind(bSeen.split(" ")[2]);
+            throw held(breaker, true, bKind);
+        }
         try {
             if (holder(path) === seen) {
-                const stale = join(locks, `.stale-${randomBytes(8).toString("hex")}`);
-                renameSync(path, stale);
-                const left = removeRun(stale);
+                const left = atomicReleaseLockDir(path);
                 if (left.length > 0)
                     warnings.push(`could not remove ${left.join(", ")}`);
             }
         }
         finally {
-            const left = removeRun(breaker);
-            if (left.length > 0)
-                warnings.push(`could not remove ${left.join(", ")}`);
+            try {
+                const left = atomicReleaseLockDir(breaker);
+                if (left.length > 0)
+                    warnings.push(`could not remove ${left.join(", ")}`);
+            }
+            catch (error) {
+                if (!absent(error))
+                    warnings.push(`could not remove ${breaker}: ${text(error)}`);
+            }
         }
     }
-    throw held(path);
+    throw held(path, false, lastSeenKind);
 }
-function alive(pid) {
+export function alive(pid) {
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID)
+        return true;
     try {
         process.kill(pid, 0);
         return true;
     }
     catch (error) {
-        return error.code === "EPERM";
+        return error.code !== "ESRCH";
     }
 }
-export function applyRun(run, target, allowFlagged, stateDir) {
+export function isProcessAliveNonZombie(pid, env = process.env) {
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID)
+        return true;
+    if (!alive(pid))
+        return false;
+    if (pid === process.pid)
+        return true;
+    if (process.platform === "linux") {
+        try {
+            const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+            const closeParen = statText.lastIndexOf(")");
+            if (closeParen >= 0 && statText.slice(closeParen + 1).trimStart().startsWith("Z")) {
+                return false;
+            }
+            return true;
+        }
+        catch (error) {
+            if (absent(error))
+                return false;
+            // Fall through to ps when /proc is unreadable.
+        }
+    }
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "stat="], {
+        encoding: "utf8",
+        timeout: 3000,
+        env: { ...env, LC_ALL: "C" },
+    });
+    if (res.error !== undefined)
+        return true;
+    if (res.status !== 0 || typeof res.stdout !== "string") {
+        if (res.status === 1 && (res.stderr ?? "").trim() === "" && !alive(pid))
+            return false;
+        return true;
+    }
+    const trimmed = res.stdout.trim();
+    if (trimmed === "")
+        return alive(pid);
+    return !trimmed.startsWith("Z");
+}
+export function applyRun(run, target, allowFlagged, stateDir, allowVerifyDirty = false, sandbox) {
     const releases = [];
     const warnings = [];
     let result;
     try {
         if (stateDir !== undefined) {
-            releases.push(lock(stateDir, realPath(target) ?? target, target, warnings));
-            releases.push(lock(stateDir, realPath(run) ?? run, run, warnings));
+            releases.push(lock(stateDir, realPath(target) ?? target, target, warnings, "apply"));
+            releases.push(lock(stateDir, realPath(run) ?? run, run, warnings, "apply"));
         }
-        result = applyLocked(run, target, allowFlagged);
+        result = applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir ?? dirname(dirname(run)), sandbox);
     }
     catch (error) {
         result = { code: 2, written: [], message: `${text(error)}; nothing was written` };
@@ -396,10 +1763,21 @@ function skipped(run) {
         return "";
     return `\nnot applied, because the user's ignore rules match them (the run's ignored):${listing(ignored.map(String))}`;
 }
-function applyLocked(run, target, allowFlagged) {
+function applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir, sandbox) {
     let plan;
     try {
-        plan = preflight(run, target, allowFlagged);
+        plan = preflight(run, target, allowFlagged, allowVerifyDirty);
+    }
+    catch (error) {
+        return { code: 2, written: [], message: `${text(error)}; nothing was written` };
+    }
+    let guard;
+    try {
+        guard = new ApplyGuard(target);
+        for (const change of plan.writes)
+            guard.pinExistingAncestors(change.path);
+        for (const change of plan.deletes)
+            guard.pinExistingAncestors(change.path);
     }
     catch (error) {
         return { code: 2, written: [], message: `${text(error)}; nothing was written` };
@@ -407,33 +1785,80 @@ function applyLocked(run, target, allowFlagged) {
     const ignored = skipped(run);
     const written = [];
     try {
+        writeLifecycle(run, "applying");
+    }
+    catch (error) {
+        return { code: 2, written: [], message: `could not record applying lifecycle state: ${text(error)}; nothing was written` };
+    }
+    try {
+        const rescueDir = join(run, "rescue");
+        const markWritten = (p) => {
+            if (!written.includes(p))
+                written.push(p);
+        };
         for (const change of plan.writes) {
-            put(target, change, plan.blobs, written);
-            written.push(change.path);
+            put(guard, change, plan.blobs, plan.hash, written, rescueDir, () => markWritten(change.path));
         }
         for (const change of plan.deletes) {
-            remove(target, change.path, written);
-            written.push(change.path);
+            remove(guard, change, plan.hash, written, rescueDir, () => markWritten(change.path));
         }
     }
     catch (error) {
-        return { code: 1, written, message: `failed part-way: ${text(error)}\nthe run is kept: ${run}\nwritten so far in ${target}:${written.length === 0 ? " nothing" : listing(written)}` };
+        let lcNote = "";
+        try {
+            writeLifecycle(run, "partial", text(error));
+        }
+        catch (lcErr) {
+            lcNote = `\nwarning: could not update lifecycle.json to partial: ${text(lcErr)}`;
+        }
+        return { code: 1, written, message: `failed part-way: ${text(error)}\nthe run is kept: ${run}\nwritten so far in ${target}:${written.length === 0 ? " nothing" : listing(written)}${lcNote}` };
     }
-    const left = ["base", "work"].flatMap((name) => removeRun(join(run, name)));
+    try {
+        writeLifecycle(run, "applied");
+    }
+    catch (error) {
+        return {
+            code: 1,
+            written,
+            message: `applied to ${target}, but could not update lifecycle.json to applied: ${text(error)}\nthe run is kept for manual recovery: ${run}\nwritten in ${target}:${written.length === 0 ? " nothing" : listing(written)}`,
+        };
+    }
+    let left;
+    try {
+        left = removeRunInHelperSandboxSync(run, stateDir, "copies", sandbox);
+    }
+    catch (error) {
+        left = [`${run} (base/work cleanup failed: ${text(error)})`];
+    }
     const warning = left.length === 0 ? "" : `\nwarning: the change is applied, but these could not be removed from the run folder (remove them by hand; chflags nouchg first if one is locked):${listing(left)}`;
-    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${ignored}${warning}` };
+    const verifyNote = plan.verifyPatch === undefined ? "" : `\nverify.patch was NOT applied (patch A only): ${plan.verifyPatch}`;
+    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${ignored}${verifyNote}${warning}` };
 }
-export function applyNamed(stateDir, arg, cwd, allowFlagged) {
+export function applyNamed(stateDir, arg, cwd, allowFlagged, allowVerifyDirty = false, sandbox) {
     let run;
     let target;
     try {
         run = resolveRun(stateDir, arg, cwd);
-        target = readRecord(run).target;
+        const info = inspectLock(stateDir, realPath(run) ?? run);
+        if (info.held && info.alive && info.kind === "worker") {
+            return { code: 2, written: [], message: `a worker run is active for ${run} (its lock is ${info.path}); nothing was written` };
+        }
+        target = readRecord(run, {
+            promoteStaged: false,
+            allowUnfinalizedDead: !info.held || !info.alive,
+        }).target;
     }
     catch (error) {
         return { code: 2, written: [], message: text(error) };
     }
     if (typeof target !== "string" || !target.startsWith("/"))
         return { code: 2, written: [], message: `${run}/result.json names no folder to apply to` };
-    return applyRun(run, target, allowFlagged, stateDir);
+    if (overlapsPi(target, cwd))
+        return { code: 2, written: [], message: `${target} overlaps ~/.pi; nothing was written` };
+    const targetCan = canonicalPath(target, cwd);
+    for (const prot of protectedPaths(stateDir, cwd)) {
+        if (pathsOverlap(targetCan, canonicalPath(prot, cwd)))
+            return { code: 2, written: [], message: `${target} overlaps protected path (${prot}); nothing was written` };
+    }
+    return applyRun(run, target, allowFlagged, stateDir, allowVerifyDirty, sandbox);
 }

@@ -1,44 +1,72 @@
 # OS and editor junk
 .DS_Store
+._*
+Thumbs.db
 *.swp
+*.swo
 *~
 
-# IDE / assistant local config
+# IDE / coding-agent local config & state
 .idea/
 .vscode/
 *.iml
 .serena/
 .claude/
+.codex/
+.gemini/
 .opencode/
+.omp/
+.hermes/
+.pi/
+.cursor/
+.agent/
+.superpowers/
 
-# local-only overrides and secrets (never commit)
+# Local-only overrides, configs, and secrets (never commit)
 *.local
 .env
 .env.*
+!.env.example
 !*.env.example
 config.local
+.config/
+.local/
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+*secrets*.json
 
-# ds-worker runtime state, if DS_STATE_DIR points inside the checkout
-# (the default is ~/.local/state/ds-worker)
+# ds-worker runtime state, temp/lock/rescue files, and install/connect backups
 .ds-worker/
+.ds-worker-*
+.result.staged.json
+.result-*
+.detached-*
+.config.lock*
+.config.toml.lock*
+.config.toml.tmp-*
+*.bak.*
+*.orig
 *.log
 
-# local working notes (plans, measurements) at the top level — never published
+# Local working notes and nested git worktrees — never published
 /docs/
+worktrees/
+.tmp/
 
-# development only: npm packages (the TypeScript compiler, fast-check)
+# Development only: npm packages, coverage, and ad-hoc TypeScript builds
 node_modules/
-
-# development only: the TLA+ tools, downloaded by hand for tests/test_tla.sh
-tools/tla2tools.jar
-
-# build output of tests/test_unit.sh (tests/unit/.build-<pid>) and of a manual tsc -p tests/unit
+coverage/
+*.tsbuildinfo
+.build*/
 tests/unit/.build*/
 
-# what the PlusCal translator and TLC leave behind when run inside models/
+# Development only: TLA+ tools downloaded by hand for tests/test_tla.sh
+tools/tla2tools.jar
+
+# PlusCal / TLC artifacts left inside models/
 models/*.old
 models/states/
 models/*_TTrace_*
-
-# scratch files of agents that run a plan
-.superpowers/

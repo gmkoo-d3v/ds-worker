@@ -1,13 +1,13 @@
 {
   "private": true,
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc -p ."
   },
   "devDependencies": {
-    "@types/node": "^18.19.130",
+    "@types/node": "^22.20.8",
     "fast-check": "^4.11.0",
     "typescript": "^7.0.2"
   }

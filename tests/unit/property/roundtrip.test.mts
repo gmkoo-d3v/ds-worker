@@ -1,9 +1,10 @@
+import "../isolated-env.mts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -122,26 +123,84 @@ const tally = { applied: 0, refused: 0, changed: 0 };
 
 type Check = (user: string, result: { ignored?: string[] }) => void;
 
+function startMockServer(tmp: string, runCmd: string, text: string): { url: string; stop: () => void } {
+  const urlFile = join(tmp, "mock-url");
+  const ctrlFile = join(tmp, "mock-control.json");
+  writeFileSync(ctrlFile, JSON.stringify({ run: runCmd, text }));
+  const child = spawn(process.execPath, [join(ROOT, "tests/stub/mock-v3-server.mjs"), urlFile, ctrlFile], {
+    stdio: "ignore",
+  });
+  const deadline = Date.now() + 5000;
+  const buf = new Int32Array(new SharedArrayBuffer(4));
+  while (!existsSync(urlFile) || readFileSync(urlFile, "utf8").trim() === "") {
+    if (Date.now() > deadline) {
+      child.kill("SIGKILL");
+      throw new Error("mock-v3-server did not start in time");
+    }
+    Atomics.wait(buf, 0, 0, 20);
+  }
+  const url = readFileSync(urlFile, "utf8").trim();
+  return {
+    url,
+    stop: () => {
+      try { child.kill("SIGTERM"); } catch {}
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+      }, 1500);
+      timer.unref();
+    },
+  };
+}
+
 function caseRun(nodes: Node[], ops: Op[], useGit: boolean, ignoreRules: string, check?: Check): number {
   const tmp = mkdtempSync(join(tmpdir(), "ds-roundtrip-"));
+  let stopMock: (() => void) | undefined;
   try {
-    const bin = join(tmp, "bin"), user = join(tmp, "user");
-    mkdirSync(bin);
+    const user = join(tmp, "user");
     mkdirSync(user);
     mkdirSync(join(tmp, "home"));
-    copyFileSync(join(ROOT, "tests/stub/opencode"), join(bin, "opencode"));
-    chmodSync(join(bin, "opencode"), 0o755);
-    copyFileSync(join(ROOT, "tests/stub/agents.json"), join(tmp, "agents.json"));
     writeFileSync(join(tmp, "mutate.cjs"), MUTATOR);
     writeFileSync(join(tmp, "ops.json"), JSON.stringify(ops));
+    const mock = startMockServer(
+      tmp,
+      `node ${JSON.stringify(join(tmp, "mutate.cjs"))} ${JSON.stringify(join(tmp, "ops.json"))}`,
+      REPORT,
+    );
+    stopMock = mock.stop;
     build(user, nodes);
-    const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
-    const env = {
-      ...inherited, TMP: tmp, HOME: join(tmp, "home"), PATH: `${bin}:${process.env.PATH}`, DS_CONFIG: join(tmp, "config"),
-      DS_STATE_DIR: join(tmp, "state"), XDG_CONFIG_HOME: join(tmp, "xdg"), DS_MODEL: "local/model", DS_WORKER_SANDBOX: "off",
-      GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", STUB_TEXT: REPORT,
-      STUB_RUN: `node ${JSON.stringify(join(tmp, "mutate.cjs"))} ${JSON.stringify(join(tmp, "ops.json"))}`,
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_") && !k.startsWith("DS_")));
+    const env: NodeJS.ProcessEnv = {
+      ...inherited, TMP: tmp, HOME: join(tmp, "home"), TEST_REAL_HOME: join(tmp, "home"), DS_CONFIG: join(tmp, "config"),
+      DS_STATE_DIR: join(tmp, "state"), XDG_CONFIG_HOME: join(tmp, "xdg"),
+      DS_MODEL: "mock-worker", DS_ENDPOINT: mock.url, DS_CONTEXT_WINDOW: "32768", DS_MAX_OUTPUT_TOKENS: "4096",
+      GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
     };
+    const hook = join(tmp, "launcher.cjs");
+    const userInfoPatch = `const os = require("os");
+const origUserInfo = os.userInfo;
+os.userInfo = function (...args) {
+  const info = origUserInfo.apply(this, args);
+  return process.env.TEST_REAL_HOME ? { ...info, homedir: process.env.TEST_REAL_HOME } : info;
+};
+`;
+    if (process.platform === "darwin") {
+      const passLauncher = join(tmp, "pass-launcher");
+      writeFileSync(passLauncher, '#!/bin/bash\nwhile [ "$1" = -D ] || [ "$1" = -p ]; do shift 2; done\nunset NODE_OPTIONS\nexec "$@"\n', { mode: 0o755 });
+      writeFileSync(hook, `${userInfoPatch}const cp = require("child_process");
+const watch = (orig) => function (file, args, ...rest) {
+  if (file === "/usr/bin/sandbox-exec" && process.env.FAKE_LAUNCHER) file = process.env.FAKE_LAUNCHER;
+  return orig.call(this, file, args, ...rest);
+};
+cp.spawn = watch(cp.spawn);
+cp.spawnSync = watch(cp.spawnSync);
+require("module").syncBuiltinESMExports();
+`);
+      env.FAKE_LAUNCHER = passLauncher;
+      env.NODE_OPTIONS = `--require=${hook}`;
+    } else {
+      writeFileSync(hook, `${userInfoPatch}require("module").syncBuiltinESMExports();\n`);
+      env.NODE_OPTIONS = `--require=${hook}`;
+    }
     if (useGit) {
       if (ignoreRules !== "") writeFileSync(join(user, ".gitignore"), ignoreRules);
       for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base", "--allow-empty"]]) {
@@ -191,6 +250,7 @@ function caseRun(nodes: Node[], ops: Op[], useGit: boolean, ignoreRules: string,
     }
     return applied.status ?? -1;
   } finally {
+    stopMock?.();
     spawnSync("chmod", ["-R", "u+rwx", tmp]);
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -1,23 +1,27 @@
 import { randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configPath, fileValue } from "./config.mjs";
-import { onPath, readIfFile } from "./io.mjs";
+import { configPath, overlapsPi, readConfigSnapshot, validateConfigDirAncestors } from "./config.mjs";
+import { onPath } from "./io.mjs";
+import { SetupError, updateConfigFileAtomic, validateConfigUpdate } from "./setup.mjs";
 const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills/worker");
 const HOME = process.env.HOME ?? "";
-const OPENCODE = `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/opencode`;
+const LEGACY_OPENCODE_DIR = `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/opencode`;
 const HELP = [
-    "install.sh — install or update ds-worker for Claude Code, Codex and OpenCode.",
+    "install.sh — install or update standalone ds-worker v3 for the Big-3 coding tools",
+    "             (Claude Code, Codex, and Antigravity agy / Gemini CLI).",
     "",
-    "  ./install.sh [--model <provider/model>] [--critic-model <provider/model>]",
+    "  ./install.sh [--model <model>] [--endpoint <url>] [--critic-model <model>]",
+    "               [--critic-endpoint <url>] [--effort <level>]",
     "",
-    "The commands and the Claude Code and Codex skills are links into this",
-    "checkout. OpenCode ignores linked agents, so it gets copies: run this again",
-    "after editing them. A file this repository never contained is backed up first.",
-    "Afterwards `ds-doctor` checks the result.",
+    "The commands and the Big-3 skills (~/.claude/skills/worker, ~/.codex/skills/worker,",
+    "~/.gemini/config/skills/worker, ~/.gemini/skills/worker) are symlinks into this",
+    "checkout. Any foreign regular file at those paths is backed up first.",
+    "Optional tools (opencode, omp, hermes) can be linked later via 'ds-worker connect'.",
+    "Requires Node.js >=22 and git (no OpenCode, no curl).",
+    "Afterwards run 'ds-worker setup' (optional) and 'ds-doctor' to verify.",
 ].join("\n");
 class Stop extends Error {
     code;
@@ -29,11 +33,6 @@ class Stop extends Error {
 function die(message) {
     console.error(`install.sh: ${message}`);
     throw new Stop(2);
-}
-function shipped(file) {
-    const hash = spawnSync("git", ["hash-object", "--no-filters", file], { encoding: "utf8", maxBuffer: Infinity });
-    const found = spawnSync("git", ["-C", ROOT, "log", "--all", "-n", "1", "--format=%h", `--find-object=${hash.stdout.trim()}`, "--", "skills/worker"], { encoding: "utf8", maxBuffer: Infinity });
-    return found.stdout.trim() !== "";
 }
 function mktemp(base) {
     for (;;) {
@@ -48,124 +47,338 @@ function mktemp(base) {
         }
     }
 }
-function backup(file) {
-    let copy = "";
+function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink) {
     try {
-        const stat = statSync(file);
-        copy = mktemp(`${file}.bak`);
-        copyFileSync(file, copy);
-        chmodSync(copy, stat.mode);
-        utimesSync(copy, stat.atime, stat.mtime);
+        if (wasSymlink) {
+            symlinkSync(readlinkSync(savedPath, { encoding: "buffer" }), dest);
+            unlinkSync(savedPath);
+        }
+        else {
+            linkSync(savedPath, dest);
+            unlinkSync(savedPath);
+        }
     }
     catch {
-        die(`could not back up ${file}; nothing was replaced`);
+        // Preserve savedPath if dest already reappeared or restore failed.
     }
-    console.log(`backed up ${file} -> ${copy}`);
 }
 function link(source, dest) {
-    mkdirSync(dirname(dest), { recursive: true });
-    const existing = lstatSync(dest, { throwIfNoEntry: false });
-    if (existing?.isDirectory()) {
-        console.log(`KEPT ${dest}: it is a real directory; remove it to use this checkout`);
-        return;
-    }
-    if (existing?.isFile() && !shipped(dest))
-        backup(dest);
-    if (existing)
-        unlinkSync(dest);
-    symlinkSync(source, dest);
-}
-function put(dest, content) {
-    const temp = mktemp(`${dest}.new`);
-    writeFileSync(temp, content);
-    renameSync(temp, dest);
-}
-function copy(source, dest) {
-    mkdirSync(dirname(dest), { recursive: true });
-    if (statSync(dest, { throwIfNoEntry: false })?.isDirectory())
-        die(`${dest} is a directory`);
-    const existing = lstatSync(dest, { throwIfNoEntry: false });
-    if (existing?.isFile()) {
-        let same = false;
-        try {
-            same = readFileSync(source).equals(readFileSync(dest));
+    const parent = dirname(dest);
+    for (let pass = 0; pass < 4; pass += 1) {
+        let existing = lstatSync(dest, { throwIfNoEntry: false });
+        if (existing === undefined) {
+            mkdirSync(parent, { recursive: true });
+            try {
+                symlinkSync(source, dest);
+                return;
+            }
+            catch (error) {
+                if (error?.code !== "EEXIST")
+                    throw error;
+                existing = lstatSync(dest, { throwIfNoEntry: false });
+                if (existing === undefined)
+                    continue;
+            }
         }
-        catch {
-            same = false;
-        }
-        if (same)
+        if (existing.isDirectory()) {
+            console.log(`KEPT ${dest}: it is a real directory; remove it to use this checkout`);
             return;
-        if (!shipped(dest))
-            backup(dest);
+        }
+        if (existing.isSymbolicLink()) {
+            try {
+                if (readlinkSync(dest) === source)
+                    return;
+            }
+            catch { }
+        }
+        mkdirSync(parent, { recursive: true });
+        let asidePath = mktemp(join(parent, `.link.aside-${process.pid.toString(36)}`));
+        try {
+            renameSync(dest, asidePath);
+        }
+        catch (error) {
+            try {
+                unlinkSync(asidePath);
+            }
+            catch { }
+            const code = error?.code;
+            if (code === "ENOENT")
+                continue;
+            if (code === "ENOTDIR" || code === "EISDIR" || code === "ENOTEMPTY" || code === "EEXIST") {
+                const after = lstatSync(dest, { throwIfNoEntry: false });
+                if (after?.isDirectory() && !after.isSymbolicLink()) {
+                    console.log(`KEPT ${dest}: it is a real directory; remove it to use this checkout`);
+                    return;
+                }
+            }
+            throw error;
+        }
+        let movedIsSymlink = false;
+        let backupPath = "";
+        try {
+            const moved = lstatSync(asidePath, { throwIfNoEntry: false });
+            movedIsSymlink = moved?.isSymbolicLink() === true;
+            if (moved !== undefined && moved.isFile()) {
+                const savedAside = asidePath;
+                asidePath = "";
+                let candidate = "";
+                try {
+                    candidate = mktemp(`${dest}.bak`);
+                    renameSync(savedAside, candidate);
+                    backupPath = candidate;
+                }
+                catch (bakErr) {
+                    if (candidate !== "") {
+                        try {
+                            unlinkSync(candidate);
+                        }
+                        catch { }
+                    }
+                    restoreMovedEntryBestEffort(savedAside, dest, false);
+                    throw bakErr;
+                }
+                console.log(`backed up ${dest} -> ${backupPath}`);
+            }
+        }
+        catch (error) {
+            if (asidePath !== "") {
+                restoreMovedEntryBestEffort(asidePath, dest, movedIsSymlink);
+            }
+            throw error;
+        }
+        try {
+            symlinkSync(source, dest);
+            if (asidePath !== "") {
+                try {
+                    unlinkSync(asidePath);
+                }
+                catch { }
+                asidePath = "";
+            }
+            return;
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code === "EEXIST") {
+                if (asidePath !== "") {
+                    try {
+                        unlinkSync(asidePath);
+                    }
+                    catch { }
+                    asidePath = "";
+                }
+                const after = lstatSync(dest, { throwIfNoEntry: false });
+                if (after?.isDirectory() && !after.isSymbolicLink()) {
+                    console.log(`KEPT ${dest}: it is a real directory; remove it to use this checkout`);
+                    return;
+                }
+                if (after?.isSymbolicLink()) {
+                    try {
+                        if (readlinkSync(dest) === source)
+                            return;
+                    }
+                    catch { }
+                }
+                die(`could not link ${dest}: concurrent modification detected; existing entry preserved`);
+            }
+            if (backupPath !== "") {
+                restoreMovedEntryBestEffort(backupPath, dest, false);
+            }
+            else if (asidePath !== "") {
+                restoreMovedEntryBestEffort(asidePath, dest, movedIsSymlink);
+                asidePath = "";
+            }
+            throw error;
+        }
+        finally {
+            if (asidePath !== "") {
+                try {
+                    unlinkSync(asidePath);
+                }
+                catch { }
+            }
+        }
     }
-    put(dest, readFileSync(source));
-    console.log(`installed ${dest}`);
+    die(`could not link ${dest}: concurrent destination changes`);
+}
+function checkLegacyOpenCodeArtifacts() {
+    if (HOME === "")
+        return;
+    const legacyPaths = [];
+    for (const agent of ["ds-explorer.md", "ds-reviewer.md", "doc-critic.md", "ds-worker.md"]) {
+        const p = join(LEGACY_OPENCODE_DIR, "agent", agent);
+        if (existsSync(p))
+            legacyPaths.push(p);
+    }
+    const legacySkill = join(LEGACY_OPENCODE_DIR, "skills", "worker");
+    if (existsSync(legacySkill))
+        legacyPaths.push(legacySkill);
+    if (legacyPaths.length > 0) {
+        console.log(`note: legacy OpenCode ds-worker files remain (you may remove them manually): ${legacyPaths.join(", ")}`);
+    }
 }
 try {
-    let MODEL = "";
-    let CRITIC = "";
+    const updates = new Map();
     const args = process.argv.slice(2);
-    for (let index = 0; index < args.length; index++) {
-        const arg = args[index];
-        if (arg === "--model" || arg === "--critic-model") {
-            const value = args[index + 1] ?? "";
-            if (!/^[A-Za-z0-9._-]+\/\S+$/.test(value))
-                die(`${arg} needs provider/model, as \`opencode models\` prints it`);
-            if (arg === "--model")
-                MODEL = value;
-            else
-                CRITIC = value;
-            index++;
-        }
-        else if (arg === "-h" || arg === "--help") {
+    for (let index = 0; index < args.length; index += 1) {
+        const arg = args[index] ?? "";
+        if (arg === "-h" || arg === "--help") {
             console.log(HELP);
             throw new Stop(0);
         }
-        else {
-            die(`unknown option ${arg}`);
+        if (arg === "--api-key" || arg.startsWith("--api-key=")) {
+            die("--api-key is forbidden on argv (use 'ds-worker setup' or *_API_KEY_ENV)");
         }
+        const next = () => {
+            const value = args[index + 1] ?? "";
+            if (value === "" || value.startsWith("-"))
+                die(`${arg} needs a value`);
+            index += 1;
+            return value;
+        };
+        if (arg === "--model") {
+            updates.set("DS_MODEL", next());
+            continue;
+        }
+        if (arg === "--endpoint") {
+            updates.set("DS_ENDPOINT", next());
+            continue;
+        }
+        if (arg === "--critic-model") {
+            updates.set("DS_CRITIC_MODEL", next());
+            continue;
+        }
+        if (arg === "--critic-endpoint") {
+            updates.set("DS_CRITIC_ENDPOINT", next());
+            continue;
+        }
+        if (arg === "--effort") {
+            updates.set("DS_EFFORT", next());
+            continue;
+        }
+        const safeArg = arg.includes("=") ? `${arg.slice(0, arg.indexOf("="))}=...` : arg;
+        die(`unknown option ${safeArg}`);
     }
     if (HOME === "")
         die("HOME is not set");
-    for (const tool of ["curl", "git"]) {
-        if (!onPath(tool))
-            die(`${tool} not found on PATH`);
+    if (!onPath("git"))
+        die("git not found on PATH");
+    if (overlapsPi(configPath))
+        die(`DS_CONFIG (${configPath}) overlaps ~/.pi`);
+    const binLinks = readdirSync(join(SKILL, "bin"))
+        .filter((name) => !name.startsWith("."))
+        .sort()
+        .map((name) => ({ source: join(SKILL, "bin", name), dest: join(HOME, ".local/bin", name) }));
+    const defaultSkillDests = [
+        join(HOME, ".claude", "skills", "worker"),
+        join(HOME, ".codex", "skills", "worker"),
+        join(HOME, ".gemini", "config", "skills", "worker"),
+        join(HOME, ".gemini", "skills", "worker"),
+    ];
+    for (const { dest } of binLinks) {
+        if (overlapsPi(dest, undefined, HOME))
+            die(`install path (${dest}) overlaps ~/.pi`);
     }
-    if (!onPath("opencode"))
-        console.log("note: opencode is not on PATH; only `ds-worker direct` works without it");
-    for (const name of readdirSync(join(SKILL, "bin")).filter((name) => !name.startsWith(".")).sort()) {
-        link(join(SKILL, "bin", name), join(HOME, ".local/bin", name));
+    for (const dest of defaultSkillDests) {
+        if (overlapsPi(dest, undefined, HOME))
+            die(`skill path (${dest}) overlaps ~/.pi`);
     }
-    for (const tool of [".claude", ".codex"])
-        link(SKILL, join(HOME, tool, "skills", "worker"));
-    for (const name of readdirSync(join(SKILL, "agents")).filter((name) => name.endsWith(".md") && !name.startsWith(".")).sort()) {
-        copy(join(SKILL, "agents", name), join(OPENCODE, "agent", name));
-    }
-    const references = readdirSync(join(SKILL, "references")).filter((name) => name.endsWith(".md") && !name.startsWith(".")).sort()
-        .map((name) => join(SKILL, "references", name));
-    for (const source of [join(SKILL, "SKILL.md"), ...references]) {
-        copy(source, join(OPENCODE, "skills", "worker", relative(SKILL, source)));
-    }
+    // Validate target config path, ancestor directories, and all requested CLI config flags
+    // BEFORE creating any symlinks, config directories, or config templates.
     const configLstat = lstatSync(configPath, { throwIfNoEntry: false });
-    if (configLstat !== undefined && readIfFile(configPath) === null)
-        die(`${configPath} is not a regular file`);
+    if (configLstat !== undefined) {
+        if (configLstat.isSymbolicLink()) {
+            die(`${configPath} is a symlink, not a regular file`);
+        }
+        if (!configLstat.isFile()) {
+            die(`${configPath} is not a regular file`);
+        }
+    }
+    else {
+        const ancestorErr = validateConfigDirAncestors(dirname(resolve(configPath)), { allowMissing: true });
+        if (ancestorErr !== null)
+            die(`${ancestorErr}: ${dirname(resolve(configPath))}`);
+    }
+    const template = configLstat === undefined ? readFileSync(join(SKILL, "config.example"), "utf8") : "";
+    if (updates.size > 0) {
+        try {
+            validateConfigUpdate(configPath, updates, { baseTextIfAbsent: template, env: process.env });
+        }
+        catch (error) {
+            if (error instanceof SetupError)
+                die(error.message);
+            throw error;
+        }
+    }
+    for (const { source, dest } of binLinks) {
+        link(source, dest);
+    }
+    for (const dest of defaultSkillDests) {
+        link(SKILL, dest);
+    }
     if (configLstat === undefined) {
-        mkdirSync(dirname(configPath), { recursive: true });
-        writeFileSync(configPath, readFileSync(join(SKILL, "config.example")), { flag: "wx", mode: 0o600 });
-        console.log(`created ${configPath}`);
+        const dir = dirname(resolve(configPath));
+        const segs = dir.split("/").filter(Boolean);
+        let cur = "/";
+        for (const seg of segs) {
+            const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+            const st = lstatSync(next, { throwIfNoEntry: false });
+            if (!st) {
+                try {
+                    mkdirSync(next, { mode: 0o700 });
+                }
+                catch (error) {
+                    if (error?.code !== "EEXIST")
+                        throw error;
+                }
+                try {
+                    const cst = lstatSync(next);
+                    if (!cst.isSymbolicLink() && cst.isDirectory())
+                        chmodSync(next, 0o700);
+                }
+                catch { }
+            }
+            cur = next;
+        }
+        try {
+            writeFileSync(configPath, template, { flag: "wx", mode: 0o600 });
+            console.log(`created ${configPath}`);
+        }
+        catch (error) {
+            if (error?.code !== "EEXIST")
+                throw error;
+            const raceStat = lstatSync(configPath, { throwIfNoEntry: false });
+            if (raceStat?.isSymbolicLink()) {
+                die(`${configPath} is a symlink, not a regular file`);
+            }
+            if (!raceStat?.isFile()) {
+                die(`${configPath} is not a regular file`);
+            }
+        }
     }
-    for (const key of ["DS_MODEL", "DS_MODEL_CRITIC"]) {
-        const value = key === "DS_MODEL" ? MODEL : CRITIC;
-        if (value === "")
-            continue;
-        const drop = new RegExp(`^\\s*${key}\\s*=`);
-        const rest = readFileSync(configPath).toString("latin1").split("\n").filter((line) => !drop.test(line)).join("\n").replace(/\n+$/, "");
-        put(realpathSync(configPath), Buffer.concat([Buffer.from(`${rest}\n`, "latin1"), Buffer.from(`${key}=${value}\n`, "utf8")]));
+    if (updates.size > 0) {
+        try {
+            updateConfigFileAtomic(configPath, updates);
+        }
+        catch (error) {
+            if (error instanceof SetupError)
+                die(error.message);
+            throw error;
+        }
     }
-    if (fileValue("DS_MODEL") === "")
-        console.log("next: ./install.sh --model <provider/model>   (`opencode models` lists them)");
-    if (!`:${process.env.PATH ?? ""}:`.includes(`:${HOME}/.local/bin:`))
+    checkLegacyOpenCodeArtifacts();
+    const snap = readConfigSnapshot(configPath);
+    if (snap.error !== null && /(?:must not be a symlink|must be a regular file)/.test(snap.error)) {
+        die(snap.error);
+    }
+    const modelSet = (snap.entries.get("DS_MODEL") ?? "") !== "";
+    const epSet = (snap.entries.get("DS_ENDPOINT") ?? "") !== "";
+    if (!modelSet || !epSet) {
+        console.log("next: run 'ds-worker setup' to configure your model and endpoint");
+    }
+    if (!`:${process.env.PATH ?? ""}:`.includes(`:${HOME}/.local/bin:`)) {
         console.log(`next: add ${HOME}/.local/bin to your PATH`);
+    }
     console.log("done; check it with: ds-doctor");
 }
 catch (error) {

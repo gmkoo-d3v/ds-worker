@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ds-worker apply: the only way a worker's change reaches the user's folder.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-stub_opencode
+stub_v3
 export HOME="$TMP/home" STUB_TEXT="$WORKER_REPORT" GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 mkdir -p "$HOME" "$TMP/outside"
 cd "$TMP/work" && git init -q . && echo 1 >a && echo c >c && mkdir ro d && echo k >ro/keep && echo k >d/k

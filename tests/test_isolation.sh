@@ -276,6 +276,6 @@ check "a directory that gains a .git entry: capture succeeds" test "$CRC" = 0
 check "a directory that gains a .git entry is excluded and listed" excluded_as s "a repository of its own"
 check "a directory replaced by a link to outside: changed is the link and the file under it, nothing of s/" res_is '.changed == ["dir","dir/x"]'
 check "a directory replaced by a link to outside: nothing is read through the link" bash -c "test -s '$R/change.patch' && ! grep -q secret '$R/change.patch'"
-check "a .GIT directory is left out as repository metadata" excluded_as .GIT/config "repository metadata"
+check "a .GIT directory is left out as repository metadata" excluded_as .GIT "repository metadata"
 
 finish

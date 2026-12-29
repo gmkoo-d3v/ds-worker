@@ -2,7 +2,47 @@ import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
 import { snapshotOf, sweep } from "./process-sweep.mjs";
+export class DeadlineExceeded extends Error {
+}
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export function armDeadlineTimer(deadlineMs, onExpire) {
+    if (!Number.isFinite(deadlineMs))
+        return () => { };
+    let cancelled = false;
+    let timer;
+    const schedule = () => {
+        if (cancelled)
+            return;
+        const left = deadlineMs - performance.now();
+        if (left <= 0) {
+            cancelled = true;
+            onExpire();
+            return;
+        }
+        const hop = Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.ceil(left)));
+        timer = setTimeout(() => {
+            timer = undefined;
+            if (cancelled)
+                return;
+            if (performance.now() >= deadlineMs) {
+                cancelled = true;
+                onExpire();
+            }
+            else {
+                schedule();
+            }
+        }, hop);
+    };
+    schedule();
+    return () => {
+        cancelled = true;
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+    };
+}
 function close(fd) {
     try {
         closeSync(fd);
@@ -11,7 +51,7 @@ function close(fd) {
 }
 function waitAtMost(done, ms) {
     return new Promise((resolve) => {
-        const timer = setTimeout(resolve, ms);
+        const timer = setTimeout(resolve, Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(ms))));
         void done.then(() => {
             clearTimeout(timer);
             resolve();
@@ -19,6 +59,9 @@ function waitAtMost(done, ms) {
     });
 }
 export async function runWithWatchdog(command, at, limits, cancel) {
+    if (limits.deadlineMs !== undefined && performance.now() >= limits.deadlineMs) {
+        return { code: 124, rawCode: null, givenUp: "max-runtime", sweepOk: true, survivors: [] };
+    }
     const outFd = openSync(at.stdout, "wx", 0o600);
     try {
         const errFd = openSync(at.stderr, "wx", 0o600);
@@ -28,7 +71,7 @@ export async function runWithWatchdog(command, at, limits, cancel) {
                 cwd: at.cwd,
                 detached: true,
                 stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
-                env: { ...process.env, ...at.env, PWD: at.cwd },
+                env: at.exactEnv ? { ...(at.env ?? {}), PWD: at.cwd } : { ...process.env, ...at.env, PWD: at.cwd },
             });
         }
         finally {
@@ -42,12 +85,15 @@ export async function runWithWatchdog(command, at, limits, cancel) {
 }
 async function watch(child, outFd, at, limits, cancel) {
     let notify = () => { };
-    const exit = { exited: false, code: null, signal: null, failed: false, done: new Promise((resolve) => { notify = resolve; }) };
+    let notifyWake = () => { };
+    const exit = { exited: false, code: null, signal: null, failed: false, exitTime: null, done: new Promise((resolve) => { notify = resolve; }) };
     child.on("exit", (code, signal) => {
         exit.exited = true;
         exit.code = code;
         exit.signal = signal;
+        exit.exitTime = performance.now();
         notify();
+        notifyWake();
     });
     child.on("error", (error) => {
         try {
@@ -56,11 +102,20 @@ async function watch(child, outFd, at, limits, cancel) {
         catch { }
         exit.failed = true;
         exit.exited = true;
+        exit.exitTime = performance.now();
         notify();
+        notifyWake();
     });
     let givenUp = "";
     let failure = null;
     let stdinError = null;
+    const start = performance.now();
+    const effectiveDeadlineMs = Math.min(limits.deadlineMs ?? Number.POSITIVE_INFINITY, limits.max > 0 ? start + limits.max * 1000 : Number.POSITIVE_INFINITY);
+    const stopDeadlineTimer = armDeadlineTimer(effectiveDeadlineMs, () => {
+        if (!exit.exited && givenUp === "")
+            givenUp = "max-runtime";
+        notifyWake();
+    });
     try {
         if (at.input !== undefined && child.stdin) {
             child.stdin.on("error", (error) => {
@@ -74,7 +129,6 @@ async function watch(child, outFd, at, limits, cancel) {
             });
             child.stdin.end(at.input);
         }
-        const start = performance.now();
         let active = start;
         let beat = start;
         let last = "";
@@ -89,7 +143,7 @@ async function watch(child, outFd, at, limits, cancel) {
             }
             if (cancel.aborted)
                 givenUp = "interrupted";
-            else if (limits.max > 0 && (now - start) / 1000 >= limits.max)
+            else if (Number.isFinite(effectiveDeadlineMs) && now >= effectiveDeadlineMs)
                 givenUp = "max-runtime";
             else if (limits.idle > 0 && (now - active) / 1000 >= limits.idle)
                 givenUp = "idle";
@@ -99,29 +153,44 @@ async function watch(child, outFd, at, limits, cancel) {
                 beat = now;
                 process.stderr.write(`ds-worker: still running after ${Math.floor((now - start) / 1000)}s\n`);
             }
-            await sleep(200);
+            const sleepMs = Number.isFinite(effectiveDeadlineMs)
+                ? Math.min(200, Math.max(1, Math.floor(effectiveDeadlineMs - now)))
+                : 200;
+            const wake = new Promise((resolve) => { notifyWake = resolve; });
+            await waitAtMost(wake, sleepMs);
         }
     }
     catch (error) {
         failure = { error };
     }
-    if (child.pid !== undefined)
-        await end(child.pid, exit, givenUp !== "" || failure !== null || stdinError !== null);
+    finally {
+        stopDeadlineTimer();
+    }
+    if (givenUp === "" && !cancel.aborted && Number.isFinite(effectiveDeadlineMs) && (exit.exitTime ?? performance.now()) >= effectiveDeadlineMs) {
+        givenUp = "max-runtime";
+    }
+    const sweepResult = child.pid !== undefined
+        ? await end(child.pid, exit, givenUp !== "" || failure !== null || stdinError !== null)
+        : { ok: true, survivors: [] };
     if (failure !== null)
         throw failure.error;
     if (cancel.aborted)
         givenUp = "interrupted";
+    else if (givenUp === "" && Number.isFinite(effectiveDeadlineMs) && performance.now() >= effectiveDeadlineMs) {
+        givenUp = "max-runtime";
+    }
+    const rawCode = exit.exited ? exit.code : null;
     if (givenUp === "interrupted")
-        return { code: 130, givenUp };
+        return { code: 130, rawCode, givenUp, sweepOk: sweepResult.ok, survivors: sweepResult.survivors };
     if (givenUp !== "")
-        return { code: 124, givenUp };
+        return { code: 124, rawCode, givenUp, sweepOk: sweepResult.ok, survivors: sweepResult.survivors };
     if (stdinError !== null)
-        return { code: 1, givenUp };
+        return { code: 1, rawCode, givenUp, sweepOk: sweepResult.ok, survivors: sweepResult.survivors };
     if (exit.failed)
-        return { code: 127, givenUp };
+        return { code: 127, rawCode, givenUp, sweepOk: sweepResult.ok, survivors: sweepResult.survivors };
     if (exit.signal !== null)
-        return { code: 128 + (constants.signals[exit.signal] ?? 0), givenUp };
-    return { code: exit.code ?? 127, givenUp };
+        return { code: 128 + (constants.signals[exit.signal] ?? 0), rawCode, givenUp, sweepOk: sweepResult.ok, survivors: sweepResult.survivors };
+    return { code: exit.code ?? 127, rawCode, givenUp, sweepOk: sweepResult.ok, survivors: sweepResult.survivors };
 }
 async function end(pid, exit, forced) {
     let snapshot = new Map();
@@ -138,9 +207,15 @@ async function end(pid, exit, forced) {
         for (let i = 0; i < 30 && !exit.exited; i += 1)
             await sleep(100);
     }
-    await sweep(pid, snapshot, () => !exit.exited);
+    const result = await sweep(pid, snapshot, () => !exit.exited);
     if (!exit.exited)
         await waitAtMost(exit.done, 2000);
-    if (!exit.exited)
+    if (!exit.exited) {
         process.stderr.write(`ds-worker: process ${pid} did not report its end: check that it has stopped\n`);
+        return {
+            ok: false,
+            survivors: result.survivors.includes(pid) ? result.survivors : [...result.survivors, pid],
+        };
+    }
+    return result;
 }

@@ -35,10 +35,10 @@ Honest exploration usually leaves loose ends.
 1. **Check the extent of the change** — scope before correctness
 
    The worker changed a copy, not the user's folder. `changed_files` covers every file
-   in the copy that differs from the copy's start, except the paths in `ignored` and
-   `excluded`. It is computed after `--verify`, so files the test wrote (build
-   output, caches such as `__pycache__/`) are in it too, and `apply` would write them
-   into the user's folder unless an ignore rule matched them. Folders are not listed.
+   in patch A (computed before `--verify`). Files that `--verify` wrote afterwards are
+   recorded separately in `verify.patch` and `verify_changes` (`VERIFY_DIRTY`); `apply`
+   refuses `VERIFY_DIRTY` by default unless `--allow-verify-dirty` is passed (which
+   applies patch A only). Folders are not listed.
    Then read `flagged`, `ignored`, `excluded` and the patch:
 
    ```bash
@@ -66,6 +66,13 @@ Honest exploration usually leaves loose ends.
    `apply` writes nothing when a file in the patch changed in the user's folder since
    the run; delegate again on the current files. Details:
    [worker-copy.md](worker-copy.md).
+
+   > **Process-sweep boundary (macOS):** Without Linux cgroups, a worker grandchild
+   > that calls `setsid` to start a new session/process group, closes inherited file
+   > descriptors, and reparents to PID 1 before the sweep snapshot cannot be
+   > discovered or signalled by the process-group sweep (it remains confined by the
+   > active Seatbelt sandbox, so network and secrets stay denied, though CPU/memory
+   > may persist until exit).
 
 3. **Read `NOT DONE` and `RISKS`** — that is the real remaining work
 

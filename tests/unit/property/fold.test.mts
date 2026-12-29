@@ -19,7 +19,7 @@ test("isFlagged depends only on the folded parts", () => {
 test("a name that folds to a flagged name is flagged", () => {
   const names = [
     "package.json", ".envrc", "claude.md", "agents.md", "agents.override.md", "gemini.md",
-    ".npmrc", "opencode.json", "opencode.jsonc", ".cursorrules", ".devcontainer.json",
+    ".npmrc", "opencode.json", "opencode.jsonc", ".pi", ".cursorrules", ".devcontainer.json",
     ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js",
     ".pnp.cjs", ".pnp.loader.mjs", "mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml",
     "rust-toolchain", "rust-toolchain.toml", "bunfig.toml", "pnpm-workspace.yaml",
@@ -73,6 +73,7 @@ test("sharp s with an accent: the case Astra found", () => {
 
 test("expanded flagged directories, multi-segment tool configs, and negative exclusions", () => {
   const positive = [
+    ".pi/settings.json", "sub/.PI/x",
     ".codex/config.toml", "sub/.Codex/hooks.json",
     ".gemini/settings.json", "nested/.GEMINI/x.md",
     ".agents/hooks.json", "a/.Agents/rules/r.md",
@@ -91,6 +92,7 @@ test("expanded flagged directories, multi-segment tool configs, and negative exc
   for (const p of positive) assert.equal(isFlagged(p), true, `expected flagged: ${p}`);
 
   const negative = [
+    ".pip/x",
     ".yarn/cache/pkg.zip",
     ".yarn/install-state.gz",
     ".cargo/registry/index",

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Runs every tests/test_*.sh at once, except the two sandbox files, which share port 49374 and run one
-# after the other. One line per file in name order, the output of those that fail, and exit 1 if any did.
-# Nothing here calls a model: the contract test checks the installed opencode, and its live part needs
-# DS_CONTRACT_LIVE=1 (see there).
+# Runs every tests/test_*.sh. One line per file in name order, the output of those that fail,
+# and exit 1 if any did. Nothing here calls a real model or requires opencode/curl on PATH.
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
-unset DS_CONTRACT_LIVE
 out="$(mktemp -d "${TMPDIR:-/tmp}/ds-run-all.XXXXXX")" || exit 1
 trap 'rm -rf "$out"' EXIT
 run() { bash "$1" >"$out/$1.out" 2>&1; echo "$?" >"$out/$1.rc"; }
-serial=(test_sandbox.sh test_worker_sandbox.sh)
-(for t in "${serial[@]}"; do run "$t"; done) &
+# Each file can launch several Node and Git processes. Bound contention so
+# deadline and throughput probes still measure the operation under test.
+limit=${DS_TEST_JOBS:-4}
+[[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "DS_TEST_JOBS must be a positive integer" >&2; exit 2; }
 for t in test_*.sh; do
-  case " ${serial[*]} " in *" $t "*) continue ;; esac
+  # macOS Bash 3.2 lacks wait -n.
+  while [ "$(jobs -pr | wc -l)" -ge "$limit" ]; do sleep 0.25; done
   run "$t" &
 done
 wait
@@ -21,6 +21,7 @@ for t in test_*.sh; do
   if [ "$(cat "$out/$t.rc")" = 0 ]; then
     if grep -q '^SKIP' <<<"$o"; then
       printf 'SKIP %s\n' "$t"
+      if [ "${DS_STRICT_TESTS:-0}" = 1 ]; then failed=1; fi
     else
       printf 'PASS %s\n' "$t"
       grep -q '^NOTE SKIP' <<<"$o" && grep '^NOTE SKIP' <<<"$o" | sed 's/^/    /'

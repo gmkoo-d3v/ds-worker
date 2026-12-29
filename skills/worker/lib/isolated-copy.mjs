@@ -1,46 +1,127 @@
+import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { cleanGitEnv, git } from "./capture.mjs";
-import { absent, realPath } from "./io.mjs";
-export function hasGitEntry(dir) {
+import { canonicalPath, overlapsPi, pathsOverlap, realHome } from "./config.mjs";
+import { absent, fold, foldPath, realPath } from "./io.mjs";
+import { DeadlineExceeded } from "./process-watchdog.mjs";
+export class RepoRefusalError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "RepoRefusalError";
+    }
+}
+function excludedKind(stat) {
+    if (stat.isDirectory())
+        return "dir";
+    if (stat.isSymbolicLink())
+        return "link";
+    if (stat.isFile())
+        return "file";
+    if (stat.isFIFO())
+        return "fifo";
+    if (stat.isSocket())
+        return "socket";
+    if (stat.isCharacterDevice())
+        return "chr";
+    if (stat.isBlockDevice())
+        return "blk";
+    return "other";
+}
+export function findGitEntries(dir) {
+    let names;
     try {
-        lstatSync(join(dir, ".git"));
-        return true;
+        names = readdirSync(dir);
     }
     catch (error) {
         if (absent(error))
-            return false;
+            return [];
         throw error;
     }
+    const matches = names
+        .filter((name) => fold(name) === ".git")
+        .sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+    const entries = [];
+    for (const name of matches) {
+        try {
+            const entry = join(dir, name);
+            lstatSync(entry);
+            const stat = lstatSync(entry, { bigint: true });
+            entries.push({ name, kind: excludedKind(stat), ino: String(stat.ino), ctimeNs: stat.isDirectory() ? "" : String(stat.ctimeNs) });
+        }
+        catch (error) {
+            if (absent(error))
+                continue;
+            throw error;
+        }
+    }
+    return entries;
+}
+export function findGitEntry(dir) {
+    return findGitEntries(dir)[0] ?? null;
+}
+export function hasGitEntry(dir) {
+    return findGitEntries(dir).length > 0;
 }
 function normalize(path) {
     return realPath(path) ?? resolve(path);
 }
-function walk(root, skip, visit, excluded) {
+function checkDeadline(deadlineMs) {
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+        throw new DeadlineExceeded("max-runtime exceeded while preparing run");
+    }
+}
+function remainingMs(deadlineMs) {
+    if (deadlineMs === undefined)
+        return undefined;
+    const left = deadlineMs - performance.now();
+    if (left <= 0)
+        throw new DeadlineExceeded("max-runtime exceeded while preparing run");
+    return Math.max(1, Math.floor(left));
+}
+function throwIfGitTimedOut(error, deadlineMs) {
+    if (error instanceof DeadlineExceeded)
+        throw error;
+    if (error?.code === "ETIMEDOUT") {
+        throw new DeadlineExceeded("max-runtime exceeded while preparing run");
+    }
+    checkDeadline(deadlineMs);
+}
+function walk(root, skip, visit, excluded, deadlineMs, excludedMeta) {
     const skipped = new Set(skip.map(normalize));
+    const recordExcl = (path, reason, kind, ino = "", ctimeNs = "") => {
+        excluded.push({ path, reason });
+        excludedMeta?.set(path, `${reason}\0${kind}\0${ino}\0${ctimeNs}`);
+    };
     const descend = (rel, abs) => {
+        checkDeadline(deadlineMs);
         for (const raw of readdirSync(abs, { encoding: "buffer" })) {
+            checkDeadline(deadlineMs);
             const name = raw.toString("utf8");
             if (!Buffer.from(name, "utf8").equals(raw)) {
-                excluded.push({ path: rel === "" ? name : `${rel}/${name}`, reason: "name is not valid UTF-8" });
+                recordExcl(rel === "" ? name : `${rel}/${name}`, "name is not valid UTF-8", "invalid-utf8");
                 continue;
             }
             const childRel = rel === "" ? name : `${rel}/${name}`;
             const childAbs = join(abs, name);
-            if (rel === "" && name === ".git") {
-                excluded.push({ path: childRel, reason: "repository metadata" });
+            if (rel === "" && fold(name) === ".git") {
+                const gitStat = lstatSync(childAbs, { bigint: true });
+                const kind = excludedKind(gitStat);
+                recordExcl(childRel, "repository metadata", kind, String(gitStat.ino), kind === "dir" ? "" : String(gitStat.ctimeNs));
                 continue;
             }
             if (skipped.has(childAbs)) {
-                excluded.push({ path: childRel, reason: "ds-worker state" });
+                recordExcl(childRel, "ds-worker state", "dir");
                 continue;
             }
             const stat = lstatSync(childAbs, { bigint: true });
             if (stat.isDirectory()) {
-                if (hasGitEntry(childAbs)) {
-                    excluded.push({ path: childRel, reason: "a repository of its own" });
+                const innerGits = findGitEntries(childAbs);
+                if (innerGits.length > 0) {
+                    const sig = innerGits.map((g) => `${g.name}:${g.kind}:${g.ino}:${g.ctimeNs}`).join("\x1f");
+                    recordExcl(childRel, "a repository of its own", `dir:${sig}`, String(stat.ino), "");
                     continue;
                 }
                 visit(childRel, childAbs, stat);
@@ -50,13 +131,13 @@ function walk(root, skip, visit, excluded) {
                 visit(childRel, childAbs, stat);
             }
             else {
-                excluded.push({ path: childRel, reason: "not a regular file" });
+                recordExcl(childRel, "not a regular file", excludedKind(stat), String(stat.ino), String(stat.ctimeNs));
             }
         }
     };
     descend("", normalize(root));
 }
-export function copyTree(src, dst, skip) {
+export function copyTree(src, dst, skip, deadlineMs) {
     const excluded = [];
     const top = lstatSync(normalize(src));
     mkdirSync(dst, { recursive: true });
@@ -71,23 +152,27 @@ export function copyTree(src, dst, skip) {
         else if (stat.isSymbolicLink()) {
             symlinkSync(readlinkSync(abs, { encoding: "buffer" }), target);
         }
+        else if (stat.nlink > 1n) {
+            excluded.push({ path: rel, reason: "hard-linked file (nlink > 1)" });
+        }
         else {
             copyFileSync(abs, target, constants.COPYFILE_FICLONE);
             chmodSync(target, mode);
         }
-    }, excluded);
+    }, excluded, deadlineMs);
     for (const [dir, mode] of dirs.reverse())
         chmodSync(dir, mode);
     return excluded;
 }
-export function scanTree(root, skip) {
+export function scanTree(root, skip, deadlineMs) {
     const scan = new Map();
     const excluded = [];
+    const excludedMeta = new Map();
     walk(root, skip, (rel, _abs, stat) => {
         const type = stat.isDirectory() ? "d" : stat.isSymbolicLink() ? "l" : "f";
         scan.set(rel, `${type} ${stat.ino} ${stat.ctimeNs} ${stat.size} ${stat.mode}`);
-    }, excluded);
-    return { scan, excluded };
+    }, excluded, deadlineMs, excludedMeta);
+    return { scan, excluded, excludedMeta };
 }
 export function candidates(before, after) {
     const same = (a, b) => {
@@ -107,14 +192,24 @@ export function candidates(before, after) {
 const NO_PUSH = "/dev/null/ds-worker-copy";
 const pad2 = (value) => String(value).padStart(2, "0");
 export function runStamp(now = new Date()) {
-    return `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}-${process.pid}`;
+    return `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}-${process.pid}-${randomBytes(2).toString("hex")}`;
 }
-function writerRefusal(path) {
-    const here = normalize(path);
-    const rawHome = process.env.HOME || homedir();
-    const home = rawHome ? realPath(rawHome) ?? "" : "";
-    return here === "/" || (home !== "" && (home === here || home.startsWith(`${here}/`)));
+export function writerRefusal(path) {
+    const here = foldPath(canonicalPath(path));
+    if (here === "/")
+        return true;
+    const homes = [process.env.HOME || "", homedir(), realHome()].filter(Boolean);
+    return homes.some((raw) => {
+        const home = foldPath(canonicalPath(raw));
+        return home !== "" && (home === here || home.startsWith(`${here}/`));
+    });
 }
+const RUN_METADATA_FILES = new Set([
+    "lifecycle.json",
+    "result.json",
+    ".result.staged.json",
+    "detached.json",
+]);
 function entryName(entry) {
     return Buffer.isBuffer(entry) ? entry.toString("utf8") : entry;
 }
@@ -123,7 +218,30 @@ function joinEntry(dir, name) {
     const sep = prefix.length > 0 && prefix[prefix.length - 1] === 0x2f ? Buffer.alloc(0) : Buffer.from("/");
     return Buffer.concat([prefix, sep, name]);
 }
-function removeEntry(path) {
+function childEntryPath(dir, name) {
+    if (typeof dir === "string") {
+        const s = name.toString("utf8");
+        if (Buffer.from(s, "utf8").equals(name))
+            return join(dir, s);
+    }
+    return joinEntry(dir, name);
+}
+function isRunMetadataName(name) {
+    const s = name.toString("utf8");
+    return Buffer.from(s, "utf8").equals(name) && RUN_METADATA_FILES.has(s);
+}
+function metadataRemovalOrder(name) {
+    const s = name.toString("utf8");
+    if (s === ".result.staged.json")
+        return 0;
+    if (s === "result.json")
+        return 1;
+    if (s === "detached.json")
+        return 2;
+    // Unlink lifecycle.json strictly last so retry GC always sees valid lifecycle until all other files are gone.
+    return 3;
+}
+function removeEntry(path, keepRoot = false, deferMetadata = false) {
     let stat;
     try {
         stat = lstatSync(path);
@@ -132,6 +250,8 @@ function removeEntry(path) {
         return absent(error) ? [] : [entryName(path)];
     }
     if (!stat.isDirectory()) {
+        if (keepRoot)
+            return [entryName(path)];
         try {
             unlinkSync(path);
             return [];
@@ -151,16 +271,29 @@ function removeEntry(path) {
     catch {
         return [entryName(path)];
     }
-    const left = names.flatMap((name) => {
-        if (typeof path === "string") {
-            const s = name.toString("utf8");
-            if (Buffer.from(s, "utf8").equals(name))
-                return removeEntry(join(path, s));
+    const payload = [];
+    const metadata = [];
+    for (const name of names) {
+        if (deferMetadata && isRunMetadataName(name)) {
+            metadata.push(name);
         }
-        return removeEntry(joinEntry(path, name));
-    });
+        else {
+            payload.push(name);
+        }
+    }
+    const left = payload.flatMap((name) => removeEntry(childEntryPath(path, name), false, false));
     if (left.length > 0)
         return left;
+    if (metadata.length > 0) {
+        metadata.sort((a, b) => metadataRemovalOrder(a) - metadataRemovalOrder(b));
+        for (const name of metadata) {
+            const metaLeft = removeEntry(childEntryPath(path, name), false, false);
+            if (metaLeft.length > 0)
+                return metaLeft;
+        }
+    }
+    if (keepRoot)
+        return [];
     try {
         rmdirSync(path);
         return [];
@@ -169,34 +302,46 @@ function removeEntry(path) {
         return absent(error) ? [] : [entryName(path)];
     }
 }
-export function removeRun(path) {
-    return removeEntry(path);
+export function removeRun(path, keepRoot = false) {
+    return removeEntry(path, keepRoot, true);
 }
-function sourceTop(dir) {
+function sourceTop(dir, deadlineMs) {
+    const timeout = remainingMs(deadlineMs);
     const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
         cwd: dir,
         env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
         encoding: "utf8",
         maxBuffer: Infinity,
+        ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
     });
     const stderr = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
+    if (r.error !== undefined)
+        throwIfGitTimedOut(r.error, deadlineMs);
     if (r.status === 128 && /^fatal: not a git repository\b/m.test(stderr))
         return null;
     const top = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
-    if (top === "")
+    if (top === "") {
+        checkDeadline(deadlineMs);
         throw new Error(`git cannot tell whether ${dir} is in a repository: ${stderr === "" ? `exit ${r.status ?? "?"}` : stderr}`);
+    }
     return realpathSync.native(top);
 }
-function userExclude(top) {
+function userExclude(top, deadlineMs) {
+    const timeout = remainingMs(deadlineMs);
     const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
         cwd: top,
         env: cleanGitEnv(),
         encoding: "utf8",
         maxBuffer: Infinity,
+        ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
     });
+    if (r.error !== undefined)
+        throwIfGitTimedOut(r.error, deadlineMs);
     const path = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
-    if (path === "")
+    if (path === "") {
+        checkDeadline(deadlineMs);
         throw new Error(`git cannot name the repository's info/exclude: ${`${r.stderr ?? ""}${r.error?.message ?? ""}`.trim()}`);
+    }
     try {
         return readFileSync(path);
     }
@@ -206,27 +351,38 @@ function userExclude(top) {
         throw error;
     }
 }
-function mustGit(gitDir, args) {
-    const r = git(gitDir, args);
-    if (r.status !== 0)
+function mustGit(gitDir, args, deadlineMs) {
+    const r = git(gitDir, args, { timeoutMs: remainingMs(deadlineMs) });
+    if (r.status !== 0) {
+        checkDeadline(deadlineMs);
         throw new Error(`git ${args.find((arg) => !arg.startsWith("-")) ?? ""} failed: ${r.stderr.trim()}`);
+    }
 }
-function gitAt(cwd, args) {
-    return spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
+function gitAt(cwd, args, deadlineMs) {
+    const timeout = remainingMs(deadlineMs);
+    const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
         cwd,
         env: cleanGitEnv(),
         encoding: "utf8",
         maxBuffer: Infinity,
+        ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
     });
+    if (r.error !== undefined)
+        throwIfGitTimedOut(r.error, deadlineMs);
+    return r;
 }
-function workGit(source, run, work) {
-    const shallow = gitAt(source, ["rev-parse", "--is-shallow-repository"]).stdout?.trim() === "true";
-    const detached = gitAt(source, ["symbolic-ref", "-q", "HEAD"]).status !== 0;
-    const headSha = detached ? (gitAt(source, ["rev-parse", "--verify", "-q", "HEAD^{commit}"]).stdout ?? "").trim() : "";
+function workGit(source, run, work, deadlineMs) {
+    const detached = gitAt(source, ["symbolic-ref", "-q", "HEAD"], deadlineMs).status !== 0;
+    const headSha = detached ? (gitAt(source, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
     const clone = join(run, "clone");
-    const r = gitAt(run, ["clone", "--quiet", shallow ? "--no-local" : "--shared", "--no-checkout", "--", source, clone]);
-    if (r.status !== 0)
-        throw new Error(`git clone failed: ${`${r.stderr ?? ""}${r.error?.message ?? ""}`.trim()}`);
+    const r = gitAt(run, ["clone", "--quiet", "--no-local", "--no-checkout", "--", source, clone], deadlineMs);
+    if (r.status !== 0) {
+        const errMsg = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
+        if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
+            throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+        }
+        throw new Error(`git clone failed: ${errMsg}`);
+    }
     const mode = statSync(work).mode & 0o7777;
     chmodSync(work, mode | 0o700);
     renameSync(join(clone, ".git"), join(work, ".git"));
@@ -234,49 +390,100 @@ function workGit(source, run, work) {
     rmdirSync(clone);
     const gitDir = join(work, ".git");
     const tree = `--work-tree=${work}`;
-    mustGit(gitDir, [tree, "config", "remote.origin.pushurl", NO_PUSH]);
-    if (headSha !== "") {
-        if (git(gitDir, ["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
-            mustGit(gitDir, ["fetch", "--quiet", source, headSha]);
-        }
-        mustGit(gitDir, [tree, "update-ref", "--no-deref", "HEAD", headSha]);
+    mustGit(gitDir, [tree, "config", "remote.origin.pushurl", NO_PUSH], deadlineMs);
+    for (const key of ["remote.origin.promisor", "remote.origin.partialclonefilter", "extensions.partialclone"]) {
+        git(gitDir, ["config", "--unset-all", key], { timeoutMs: remainingMs(deadlineMs) });
     }
-    if (git(gitDir, [tree, "rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0)
-        mustGit(gitDir, [tree, "read-tree", "HEAD"]);
+    const alternatesPath = join(gitDir, "objects", "info", "alternates");
+    let alternates = "";
+    try {
+        alternates = readFileSync(alternatesPath, "utf8").trim();
+    }
+    catch (error) {
+        if (!absent(error))
+            throw error;
+    }
+    if (alternates !== "") {
+        throw new RepoRefusalError("cloned work/.git unexpectedly retains external alternates");
+    }
+    if (headSha !== "") {
+        if (git(gitDir, ["cat-file", "-e", `${headSha}^{commit}`], { timeoutMs: remainingMs(deadlineMs) }).status !== 0) {
+            mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
+        }
+        mustGit(gitDir, [tree, "update-ref", "--no-deref", "HEAD", headSha], deadlineMs);
+    }
+    if (git(gitDir, [tree, "rev-parse", "--verify", "-q", "HEAD^{commit}"], { timeoutMs: remainingMs(deadlineMs) }).status === 0) {
+        const revCheck = git(gitDir, ["rev-list", "--objects", "--missing=print", "HEAD"], { timeoutMs: remainingMs(deadlineMs) });
+        if (revCheck.status !== 0 || revCheck.stdout.split("\n").some((line) => line.startsWith("?"))) {
+            throw new RepoRefusalError("repository has missing offline/promisor objects; cannot run self-contained copy");
+        }
+        mustGit(gitDir, [tree, "read-tree", "HEAD"], deadlineMs);
+    }
 }
-export function prepareRun(stateDir, dir) {
+export function stateChild(stateDir, name, create = false) {
+    const path = join(stateDir, name);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error(`${path} must not be a symlink`);
+    if (overlapsPi(path))
+        throw new Error(`${path} overlaps ~/.pi`);
+    if (!create)
+        return path;
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+        fchmodSync(fd, 0o700);
+    }
+    finally {
+        closeSync(fd);
+    }
+    return path;
+}
+export function allocateRunPath(stateDir) {
+    return join(realpathSync.native(stateChild(stateDir, "runs", true)), `${runStamp()}-worker`);
+}
+export function prepareRunInto(run, stateDir, dir, protectedExtra = [], deadlineMs) {
+    checkDeadline(deadlineMs);
     const source = realpathSync.native(dir);
-    const top = sourceTop(source);
+    const top = sourceTop(source, deadlineMs);
     const target = top ?? source;
     if (writerRefusal(target))
         throw new Error(`${target}, the folder it would copy, is the home folder or above it`);
+    if (overlapsPi(target))
+        throw new Error(`${target}, the folder it would copy, overlaps ~/.pi`);
+    const targetCan = canonicalPath(target);
+    if (pathsOverlap(targetCan, canonicalPath(stateDir)))
+        throw new Error(`${target}, the folder it would copy, overlaps DS_STATE_DIR (${stateDir})`);
+    for (const prot of protectedExtra) {
+        if (pathsOverlap(targetCan, canonicalPath(prot)))
+            throw new Error(`${target}, the folder it would copy, overlaps protected path (${prot})`);
+    }
     const prefix = relative(target, source);
-    const runs = join(stateDir, "runs");
-    mkdirSync(runs, { recursive: true, mode: 0o700 });
-    chmodSync(runs, 0o700);
-    const run = join(realpathSync.native(runs), `${runStamp()}-worker`);
     mkdirSync(run, { mode: 0o700 });
     try {
         chmodSync(run, 0o700);
         const base = join(run, "base");
         const work = join(run, "work");
-        const excluded = copyTree(target, base, [realpathSync.native(stateDir)]);
-        copyTree(base, work, []);
-        for (const name of ["tmp", "opencode"])
+        const excluded = copyTree(target, base, [realpathSync.native(stateDir)], deadlineMs);
+        copyTree(base, work, [], deadlineMs);
+        for (const name of ["tmp", "home"])
             mkdirSync(join(run, name), { mode: 0o700 });
-        mustGit(join(run, "private.git"), ["init", "-q", "--bare"]);
+        mustGit(join(run, "private.git"), ["init", "-q", "--bare"], deadlineMs);
         if (top !== null) {
             mkdirSync(join(run, "private.git", "info"), { recursive: true });
-            writeFileSync(join(run, "private.git", "info", "exclude"), userExclude(target), { mode: 0o600 });
-            workGit(target, run, work);
+            writeFileSync(join(run, "private.git", "info", "exclude"), userExclude(target, deadlineMs), { mode: 0o600 });
+            workGit(target, run, work, deadlineMs);
         }
         const cwd = join(work, prefix);
         if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
             throw new Error(`${prefix} was not copied`);
-        return { run, work, cwd, base, before: scanTree(work, []).scan, excluded, target, prefix, ignoreRules: top !== null };
+        return { run, work, cwd, base, before: scanTree(work, [], deadlineMs).scan, excluded, target, prefix, ignoreRules: top !== null };
     }
     catch (error) {
         removeRun(run);
         throw error;
     }
+}
+export function prepareRun(stateDir, dir, protectedExtra = [], deadlineMs) {
+    const run = allocateRunPath(stateDir);
+    return prepareRunInto(run, stateDir, dir, protectedExtra, deadlineMs);
 }

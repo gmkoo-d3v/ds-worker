@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ds-worker apply: the only way a worker's change reaches the user's folder.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-stub_opencode
+stub_v3
 export HOME="$TMP/home" STUB_TEXT="$WORKER_REPORT" GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 mkdir -p "$HOME" "$TMP/outside"
 cd "$TMP/work" && git init -q . && echo 1 >a && echo c >c && mkdir ro d && echo k >ro/keep && echo k >d/k
@@ -42,7 +42,7 @@ check "the user's folder then equals the worker's copy" [ "$(state "$TMP/work")"
 check "an added executable stays executable, a link stays a link" eval '[ -x b ] && [ -L l ] && [ "$(readlink l)" = ../outside ] && [ ! -e c ]'
 check "the user's .git and its dirty index are left alone" [ "$(WITH_GIT=1 INO=1 state "$TMP/work/.git")" = "$gitdir" ]
 check "base/ and work/ are removed, the patch, result and logs stay" \
-  eval '[ ! -e "$R/base" ] && [ ! -e "$R/work" ] && [ -s "$R/change.patch" ] && [ -s "$R/result.json" ] && [ -e "$R/worker.ndjson" ]'
+  eval '[ ! -e "$R/base" ] && [ ! -e "$R/work" ] && [ -s "$R/change.patch" ] && [ -s "$R/result.json" ] && [ -e "$R/raw.json" ]'
 check "it lists what it wrote" eval 'grep -qxF "  b" <<<"$OUT" && grep -qxF "  c" <<<"$OUT"'
 check "no temporary file is left" [ -z "$(find . -name '.ds-worker-*')" ]
 ds apply "$RUN"; check "a run applied once is refused the second time" eval '[ "$RC" -eq 2 ] && grep -qF "applied already" <<<"$ERR_OUT"'
@@ -112,7 +112,7 @@ ds apply "$RUN"
 check "the bytes come from private.git, not from work/" eval '[ "$RC" -eq 0 ] && [ "$(cat a)" = fromgit ]'
 
 work 'echo unreadable >u; chmod 000 u'; chmod -R u+rwX "$R/work"
-ds apply "$RUN"; check "a run whose capture failed is refused as such" eval '[ "$RC" -eq 2 ] && grep -qF "capture failed or was not recorded" <<<"$ERR_OUT" && [ ! -e u ]'
+ds apply "$RUN"; check "a run whose capture failed is refused as such" eval '[ "$RC" -eq 2 ] && grep -qF "execution=failed (FAILED)" <<<"$ERR_OUT" && [ ! -e u ]'
 
 cat >"$TMP/sig-apply.cjs" <<'JS'
 const fs = require("node:fs"), lstat = fs.lstatSync;

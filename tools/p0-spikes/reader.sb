@@ -1,0 +1,64 @@
+(version 1)
+(deny default (with message "ds-worker"))
+(allow process-fork)
+(allow process-exec)
+(allow file-map-executable)
+(allow sysctl-read)
+(allow signal (target same-sandbox))
+(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))
+
+; Minimal read-only allowlist:
+; - NO blanket (allow file-read*)
+; - NO network-* rules
+; - NO /opt/homebrew/etc or /opt/homebrew/var
+; - NO /Library/Keychains, /Library/Application Support, /Library/Preferences
+; - NO /private/var/db/dslocal or /private/var/db listing
+(allow file-read*
+  (literal "/")
+  (subpath (param "WORK"))
+  (subpath (param "TMP"))
+  (subpath "/usr")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/System")
+  (subpath "/Library/Developer")
+  (subpath "/Library/Frameworks")
+  (subpath "/private/etc")
+  (subpath "/private/var/db/dyld")
+  (subpath "/private/var/db/timezone")
+  (subpath "/private/var/select")
+  (subpath "/opt/homebrew/bin")
+  (subpath "/opt/homebrew/opt")
+  (subpath "/opt/homebrew/Cellar")
+  (subpath "/opt/homebrew/lib")
+  (subpath (param "TOOLCHAIN"))
+  (literal "/dev/null")
+  (literal "/dev/urandom")
+  (literal "/dev/random")
+  (regex #"^/dev/fd/"))
+
+; Explicit defense-in-depth terminal denies
+(deny file-read* (regex #"^/dev/(tty|pty|ptmx)") (with message "ds-worker"))
+
+; Metadata-only on traversal ancestors; caller appends exact literal parents of WORK, TMP, TOOLCHAIN
+(allow file-read-metadata
+  (literal "/")
+  (literal "/opt")
+  (literal "/opt/homebrew")
+  (literal "/private")
+  (literal "/private/var")
+  (literal "/private/var/db")
+  (literal "/private/tmp")
+  (literal "/etc")
+  (literal "/var")
+  (literal "/tmp")
+  (literal "/Library"))
+
+(allow file-write*
+  (literal "/dev/null")
+  (regex #"^/dev/fd/"))
+
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(deny mach-lookup (global-name "com.apple.logd") (with no-log))
+(deny mach-lookup (global-name "com.apple.system.notification_center") (with no-log))
+(deny file-write-data (literal "/dev/dtracehelper") (with no-log))

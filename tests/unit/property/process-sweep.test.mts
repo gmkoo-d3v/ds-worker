@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import cp from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import fc from "fast-check";
-import { targets } from "../../../src/process-sweep.mts";
+import { finalSweep, parseTable, targets } from "../../../src/process-sweep.mts";
 import type { Row, Snapshot } from "../../../src/process-sweep.mts";
 
 const RUNS_2000 = { numRuns: 2000 };
@@ -9,6 +11,24 @@ const RUNS_1500 = { numRuns: 1500 };
 
 const TS_A = "Thu Dec 10 10:00:00 2026";
 const TS_B = "Thu Dec 10 10:05:00 2026";
+
+test("final sweep refuses dropped rows but tolerates an unknown session on another UID", (t) => {
+  let stdout = `42 1 42 -1 S ${TS_A}\n  \n`;
+  const leaders = new Set([100, 200]);
+  const spawn = t.mock.method(cp, "spawnSync", () => ({ status: 0, stdout }));
+  syncBuiltinESMExports();
+  try {
+    assert.equal(parseTable(stdout)?.degraded, true);
+    assert.equal(parseTable(stdout)?.malformed, false);
+    assert.deepEqual(finalSweep(leaders), { ok: true, survivors: [] });
+    stdout += "?\n";
+    assert.equal(parseTable(stdout)?.malformed, true);
+    assert.deepEqual(finalSweep(leaders), { ok: false, survivors: [100, 200] });
+  } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("property: targets never includes self, pid<=1, or zombies, and returns empty for invalid/own leaders", () => {
   const rowArb = fc.record({
@@ -87,4 +107,62 @@ test("property: PID reuse spares unrelated processes sharing reused leader pgid/
     ),
     RUNS_1500,
   );
+});
+
+test("Kimi F4: targets catches setsid descendants across exited leader or exited snapshot ancestors without breaking PID reuse", () => {
+  const selfPgid = 99999;
+  const selfSid = 99998;
+  const selfRow: Row = { pid: process.pid, ppid: 1, pgid: selfPgid, sid: selfSid, state: "S", started: TS_A };
+
+  // 1. Leader already exited (not in rows, !leaderReused), setsid child still has ppid=leader, plus grandchild in child's new session
+  {
+    const leader = 200;
+    const rows: Row[] = [
+      selfRow,
+      { pid: 210, ppid: leader, pgid: 210, sid: 210, state: "S", started: TS_A },
+      { pid: 211, ppid: 210, pgid: 210, sid: 210, state: "S", started: TS_A },
+      { pid: 212, ppid: 1, pgid: 210, sid: 210, state: "S", started: TS_A },
+      { pid: 300, ppid: 1, pgid: 300, sid: 300, state: "S", started: TS_A },
+    ];
+    const out = targets(rows, leader, new Map(), false).sort((a, b) => a - b);
+    assert.deepEqual(out, [210, 211, 212]);
+  }
+
+  // 2. Intermediate setsid parent was in snapshot and exited; orphan grandchild in its session/group or pointing to its ppid is caught
+  {
+    const leader = 200;
+    const mid = 220;
+    const snap: Snapshot = new Map([
+      [leader, TS_A],
+      [mid, TS_A],
+    ]);
+    const rows: Row[] = [
+      selfRow,
+      { pid: 221, ppid: mid, pgid: 221, sid: 221, state: "S", started: TS_B },
+      { pid: 222, ppid: 1, pgid: mid, sid: mid, state: "S", started: TS_B },
+      { pid: 223, ppid: 222, pgid: 223, sid: 223, state: "S", started: TS_B },
+      { pid: 400, ppid: 1, pgid: 400, sid: 400, state: "S", started: TS_A },
+    ];
+    const out = targets(rows, leader, snap, false).sort((a, b) => a - b);
+    assert.deepEqual(out, [221, 222, 223]);
+  }
+
+  // 3. Reused snapshot PID (present in rows with different start time) and its children are NOT targeted
+  {
+    const leader = 200;
+    const reusedMid = 220;
+    const snap: Snapshot = new Map([
+      [leader, TS_A],
+      [reusedMid, TS_A],
+    ]);
+    const rows: Row[] = [
+      selfRow,
+      { pid: leader, ppid: 1, pgid: leader, sid: leader, state: "S", started: TS_B },
+      { pid: 201, ppid: leader, pgid: leader, sid: leader, state: "S", started: TS_B },
+      { pid: reusedMid, ppid: 1, pgid: reusedMid, sid: reusedMid, state: "S", started: TS_B },
+      { pid: 221, ppid: reusedMid, pgid: reusedMid, sid: reusedMid, state: "S", started: TS_B },
+    ];
+    const out = targets(rows, leader, snap, true);
+    assert.deepEqual(out, []);
+  }
 });

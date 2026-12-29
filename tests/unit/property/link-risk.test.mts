@@ -88,3 +88,20 @@ test("property: targets resolving to .git* entries (such as .github, .gitignore,
     RUNS_1000,
   );
 });
+
+test("property: symlink targets traversing FLAGGED_DIRS (raw or resolved) are flagged while .pip is ok and .git refuses", () => {
+  const flaggedDirArb = fc.constantFrom(".pi", ".PI", ".\u200bpi", ".opencode", ".claude", ".codex");
+  fc.assert(
+    fc.property(fc.array(benignSegArb, { minLength: 1, maxLength: 3 }), flaggedDirArb, (segs, dir) => {
+      const repoPath = `${segs.join("/")}/link`;
+      assert.equal(linkRisk(repoPath, Buffer.from(`sub/${dir}/x`, "utf8")), "flag");
+      const up = Array.from({ length: segs.length }, () => "..").join("/");
+      assert.equal(linkRisk(repoPath, Buffer.from(`${up}/${dir}/config`, "utf8")), "flag");
+    }),
+    RUNS_1000,
+  );
+  assert.equal(linkRisk("a/link", Buffer.from("../.pip/x", "utf8")), "ok");
+  assert.equal(linkRisk("a/link", Buffer.from("../.pi/../.git/HEAD", "utf8")), "refuse");
+  assert.equal(linkRisk(".pi/sub/link", Buffer.from("../x", "utf8")), "flag");
+  assert.equal(linkRisk(".claude/sub/link", Buffer.from("../hooks", "utf8")), "flag");
+});

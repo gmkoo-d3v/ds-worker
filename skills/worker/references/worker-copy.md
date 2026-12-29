@@ -16,23 +16,22 @@ Each worker run gets `$DS_STATE_DIR/runs/<stamp>-worker/` (mode 700), for exampl
 - `private.git/` — a bare repository that only ds-worker uses: the blobs and trees of
   the capture.
 - `tmp/` — the run's `TMPDIR`, with the sandbox on or off.
-- `opencode/` — the run's OpenCode data and state (`XDG_DATA_HOME`, `XDG_STATE_HOME`),
-  with the sandbox on or off: each run's sessions and plugins stay in its own folder.
+- `home/` — the run's isolated fake `HOME` and `XDG_CONFIG_HOME`, read-only inside
+  the Seatbelt sandbox.
 - `bin/` — the `mktemp` shim (sandbox on).
-- `worker.ndjson`, `worker.stderr`, `worker.verify` — the logs.
-- `change.patch` and `result.json`.
+- `raw.json`, `stderr.log`, `worker.verify` — the run logs.
+- `change.patch`, `verify.patch` (for non-ignored changes made by `--verify`), `lifecycle.json`,
+  `scripts/`, and `result.json`.
 
 The read-only roles have no run folder; their logs are `runs/<stamp>-<role>.*`.
 
-`work/` holds what the worker wrote, so it is untrusted. OpenCode loads plugins and
-config from the folder it runs in, and project commands (`npm test`, `make`) run what
-the folder says. So every role refuses a `--dir` inside `DS_STATE_DIR`, `direct`
-refuses to run from a folder inside it, and `ds-doctor` skips its OpenCode checks
-there (found in review: a plugin planted in `work/` ran as the user when an explorer
-was pointed at the printed `work_dir`). Read the patch instead of running anything in
-`work_dir`. Paths are compared after `realpath` with the file system's own spelling
-(`realpathSync.native`): on APFS the JavaScript `realpath` keeps the case it was
-given, so `state/` and `State/` would not match.
+`work/` holds what the worker wrote, so it is untrusted. Project commands
+(`npm test`, `make`) run what the folder says. So every role refuses a `--dir`
+inside `DS_STATE_DIR`, and `direct` refuses to run from a folder inside it. Read
+the patch instead of running anything in `work_dir`. Paths are compared after
+`realpath` with the file system's own spelling (`realpathSync.native`): on APFS
+the JavaScript `realpath` keeps the case it was given, so `state/` and `State/`
+would not match.
 
 Every role also refuses a `--dir` with a path component that folds to `.git`
 (`repo/.git/hooks`): that folder would become the copied root, and a `pre-commit`
@@ -57,6 +56,7 @@ Not copied, and listed in `excluded` with a reason:
 | a folder that holds a `.git` entry (submodule, nested repository) | `a repository of its own` |
 | `DS_STATE_DIR`, when it lies inside the copied root | `ds-worker state` |
 | FIFOs, sockets, devices | `not a regular file` |
+| hard-linked regular files (`nlink > 1`) | `hard-linked file (nlink > 1)` |
 | a name that is not valid UTF-8 (Linux) | `name is not valid UTF-8` |
 
 Refused before anything is copied (exit 2): `--dir` equal to `/`, to `$HOME` or to an
@@ -75,8 +75,8 @@ stays the same.
 For every role, a `--dir` that names another folder than its real path (`..` after a
 link) is refused, so the folder that is checked is the folder that is used.
 
-For a git source, `work/.git` is a throwaway repository: a `git clone --shared` of the
-user's repository, with `HEAD` read into its index and its push URL set to
+For a git source, `work/.git` is a self-contained throwaway repository: a `git clone --no-local` of the
+user's repository (zero external alternates, verified offline with `rev-list --objects --missing=print`), with `HEAD` read into its index and its push URL set to
 `/dev/null/ds-worker-copy`. The worker sees the history and `git diff`. ds-worker never
 reads it after the worker has run: it can hold anything the worker wrote. A source
 outside git has no `work/.git`.
@@ -88,33 +88,29 @@ worker's and `--verify`'s git see none of them. Otherwise a caller's `GIT_DIR` o
 `--verify` that fetches private git dependencies may fail.
 
 `SIGINT`, `SIGTERM` or `SIGHUP` before the run starts removes the run folder and exits
-130; what cannot be removed is printed. A sandbox that cannot be applied, or a failed
-agent check, also removes it.
+130. A sandbox launch refusal exits 3. Both paths attempt cleanup and report leftovers.
 
 ds-worker owns the three signals for its whole life. A signal marks the run cancelled
-whenever it comes; the watchdog and the agent check only read that mark. During the
-agent check the watchdog stops the check first (`opencode-cli.md`, "Stopping a run
-ds-worker gave up on", says what that reaches). Then the run folder goes, and
-ds-worker exits 130 through its exit code, so the cancellation line drains, with a
-2 s forced exit if nobody reads stderr.
+whenever it comes; the watchdog stops active tool processes and cancels pending HTTP
+streams. Then the run folder goes, and ds-worker exits 130 through its exit code, so
+the cancellation line drains, with a 2 s forced exit if nobody reads stderr.
 
 Node runs the handler only when the event loop turns, so ds-worker lets it turn after
 the capture: a signal during the capture ends the run `INTERRUPTED`, exit 130, and
-`result.json` is kept. Before, a signal during the capture gave `CLEAN_RESULT`, and one
-during a failing agent check gave exit 2.
+`result.json` is kept. Before, a signal during the capture gave `CLEAN_RESULT`.
 
 ## Capture
 
-Capture runs after the run and `--verify` have ended and ds-worker has stopped what
-they started: their sessions, groups and descendants (`opencode-cli.md`, "Stopping a
-run ds-worker gave up on").
+The order is **Stage A → optional `--verify` → Stage B**. Before Stage A the
+worker checks the process groups and sessions it started. If a sweep cannot
+confirm termination, `sweep_ok` is false and apply is blocked. A daemon that
+detaches into another session may escape enumeration.
 
-Two kinds of process can still write `work/` while capture reads:
-- a daemon (below);
-- a process ds-worker named as still running, or as killed but not confirmed stopped,
-  when its 2 s budget ran out.
-
-What is applied is still the patch, read from `private.git`.
+On macOS with Seatbelt enabled, `helper.sb` confines each capture to its own run.
+Stage A freezes the patch and checks the post-A manifest in the same helper
+invocation. Only a successful verification proceeds to Stage B. Both stages
+keep the original runtime limit. Head sends the remaining milliseconds and
+the helper computes a deadline on its own monotonic clock.
 
 1. Candidates: `work/` is scanned again and compared with the scan taken right after
    the copy (type, inode, ctime, size, mode of every entry). This does not ask git, so
@@ -125,11 +121,17 @@ What is applied is still the patch, read from `private.git`.
    rename to another case or Unicode form shows as a delete plus an add.
 3. Two trees are written, and `change.patch` is `git diff --binary --full-index
    --no-renames` between them. `patch_sha256` is its hash; `result.json` records
-   `base_tree` and `work_tree` as well.
+   `base_tree` and `work_tree` as well. The on-disk patch contains raw Git diff
+   bytes, including any secrets in changed lines. Treat it as sensitive.
+   String values in JSON reports are redacted before serialization.
 
 `changed_files` is every path whose content, type or executable bit differs between
-`base/` and `work/`, `excluded` and `ignored` paths left out. Files that `--verify`
-wrote are in it, and are applied.
+`base/` and `work/` after Stage A (before `--verify`), `excluded` and `ignored` paths
+left out. Files that `--verify` wrote are captured separately in Stage B (`verify.patch`
+/ `verify_changes`, outcome `VERIFY_DIRTY`) and are never included in `change.patch`
+or applied. Stage B lists ignored verification changes separately in the
+optional `verify_changes.ignored` array. Ignored paths alone leave `dirty`
+false and `paths` empty, with no `verify.patch`.
 
 `ignored` lists the changed paths that the user's ignore rules match (owner decision,
 2026-12-06): `node_modules/`, `__pycache__/` and other build output that the worker or
@@ -162,7 +164,7 @@ print, so a run captured before such a change failed apply's sha256 check.
 
 Before the worker runs, `prepareRun` also runs git elsewhere, with the same clean
 environment and hooks and fsmonitor off: `rev-parse` (the top folder and the path of
-`info/exclude`) and `clone --shared` in the user's repository, and `config` and
+`info/exclude`) and `clone --no-local` in the user's repository, and `config` and
 `read-tree` on the fresh `work/.git`. After the worker has started, ds-worker never runs
 git in `work/`.
 
@@ -176,10 +178,10 @@ fields are null, and `result.json` is still written. Such a run cannot be applie
 without `--allow-flagged`:
 
 - any path component starting with `.git`: `.gitattributes`, `.gitmodules`, `.github/**`;
-- any component named `.opencode`, `.vscode`, `.idea`, `.claude`, `.husky`, `.cursor`,
+- any component named `.opencode`, `.pi`, `.vscode`, `.idea`, `.claude`, `.husky`, `.cursor`,
   `.devcontainer`, `.codex`, `.gemini`, `.agents`, `.lefthook`, `.lefthook-local`,
   `mise-tasks` or `.mise-tasks`;
-- a file named `opencode.json`, `opencode.jsonc`, `.envrc`, `.mcp.json`,
+- a file named `opencode.json`, `opencode.jsonc`, `.pi`, `.envrc`, `.mcp.json`,
   `.pre-commit-config.yaml`, `.npmrc`, `package.json`, `CLAUDE.md`, `CLAUDE.local.md`,
   `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.cursorrules`, `.devcontainer.json`,
   `.yarnrc`, `.yarnrc.yml`, `.pnpmfile.cjs`, `.pnpmfile.mjs`, `pnpmfile.js`, `.pnp.cjs`,
@@ -200,8 +202,9 @@ without `--allow-flagged`:
   Decode such a hunk before approving it: `git --git-dir=<run>/private.git cat-file -p
   <work_tree>:<path> | od -c | less`.
 - any new or edited symbolic link (`mode 120000`) whose target text is absolute, escapes
-  the copied root after normalizing with its parent folder, names a `.git*` component, or
-  is not valid UTF-8 (a target whose folded path components include exact `.git`, such as
+  the copied root after normalizing with its parent folder, names a `.git*` component
+  or any directory in `FLAGGED_DIRS` (including `.pi`) in the raw or normalized target,
+  or is not valid UTF-8 (a target whose folded path components include exact `.git`, such as
   `x/../.Git/hooks/...`, is never applied even with `--allow-flagged`). This inspects
   the link target text, not a chain of existing symlinks on disk.
 
@@ -214,13 +217,18 @@ counts as `s`, `K` (Kelvin sign) as `k`, and `ẞ`, `ß` and `ss` are one name, 
 The fold is lowercase, uppercase, lowercase, so that folding twice gives the same name
 (`tests/unit/property/fold.test.mts` checks every code point).
 
-## `ds-worker apply <run> [--allow-flagged]`
+## `ds-worker apply <run> [--allow-flagged] [--allow-verify-dirty]`
 
 `<run>` is the result's `run`, a folder name under `DS_STATE_DIR/runs`, or a path to such
 a folder (anything with a `/` is taken as a path). The target is the copied root that
 `result.json` names.
 
-First it takes two locks: one for the target folder and one for the run, each created
+A live worker holds its run lock until finalization. Apply exits 2 with
+`a worker run is active for <run>` while that lock is held. GC skips locked runs
+and reader logs, reporting `a worker run is active for <run>` or
+`a reader run is active for <stamp>` for a live log owner.
+
+Apply takes two locks: one for the target folder and one for the run, each created
 via an atomic `mkdtemp` and `rename` into `$DS_STATE_DIR/locks/<sha256 of the realpath>`
 holding the holder's pid and a random token. Only applies that share one `DS_STATE_DIR` and one process-id namespace
 exclude each other: a stale holder is found by asking the kernel about its pid.
@@ -244,12 +252,15 @@ runs while both locks are held, and they are released when apply ends.
 Before it writes anything, apply checks the following. Any failure is exit 2 with nothing
 written:
 
-- `result.json` is readable and names complete capture fields; `base/` and `work/` are
-  still there (a run that was applied has neither);
-- the recorded `outcome` is `CLEAN_RESULT`. Otherwise: "the run ended <OUTCOME>; it is
-  not applied", with no override (owner decision, 2026-12-06, reversing Ruling 21). A
-  run that failed its `--verify`, hit a time limit, was cancelled, lost its final report
-  or ran the unrestricted agent is not a reviewed, finished change;
+- `result.json` is readable (`schema_version === 2`), `sweep_ok === true`,
+  `lifecycle.json` is `finalized`, and complete capture fields are present; `base/` and
+  `work/` are still there (a run that was applied has neither);
+- the recorded `outcome` is `CLEAN_RESULT` with `verdict === "DONE"`. A `VERIFY_DIRTY`
+  run is refused by default and requires `--allow-verify-dirty` (which applies patch A
+  only, never `verify.patch`). Any other outcome (`VERIFY_FAILED`, `MAX_RUNTIME`,
+  `IDLE_TIMEOUT`, `INTERRUPTED`, `FAILED`, `FINAL_ARTIFACT_MISSING`,
+  `SANDBOX_NOT_APPLIED`, `UNRESTRICTED_AGENT`) or non-`DONE` verdict is refused with
+  no override;
 - `change.patch` hashes to `patch_sha256`, and the diff of the recorded trees in
   `private.git` hashes to it too; the tree's paths equal `changed_files`;
 - the target is still a folder at that path, not a link;
@@ -285,19 +296,26 @@ listing, after every write had succeeded, and the run could never be retried. Ex
 it failed part-way; it prints what it wrote and keeps the run. `SIGINT`, `SIGTERM` and `SIGHUP` are ignored while apply runs, so a write is not cut
 in half.
 
-Only a `CLEAN_RESULT` run is applied (see above).
+Only a `CLEAN_RESULT` (or `VERIFY_DIRTY` with `--allow-verify-dirty`, patch A only)
+run with `verdict === "DONE"` is applied (see above).
+
+## Cleanup
+
+On macOS with Seatbelt enabled, apply invokes the synchronous `remove-run`
+operation under `helper.sb` to remove only `base/` and `work/`. For an aborted
+run or GC quarantine, `RUN_DIR` names that exact container. The helper empties
+it and Head calls `rmdir` on the empty directory. A helper failure leaves a
+warning or a GC error with the quarantine path. Head never retries recursive
+cleanup outside Seatbelt. Linux and trusted sandbox-off runs use direct cleanup.
 
 ## The sandbox profile, rule by rule (macOS)
 
-`skills/worker/sandbox/worker.sb` denies everything, then allows one thing per line.
-The allowances are what the agent check, `opencode run` and `--verify` were measured
-to need on 2026-12-07 (macOS 27.2; OpenCode 2.4.5 with the local model, git, node
-and `npm test`, python3 and `python3 -m pytest`, the usual shell tools). The refusals
-were read from the system log; an allowance that a run used but did not need was
-removed (`file-ioctl` on `/dev/null`, free disk space, process facts: runs passed
-without them). What the sandbox does, and its limits, is in `opencode-cli.md` ("The
-worker sandbox"). `tests/test_sandbox_default_deny.sh` fails when a line of the profile
-has no reason below, or a reason names a line the profile lacks.
+The v3 zero-network Seatbelt profiles `skills/worker/sandbox/reader.sb`,
+`skills/worker/sandbox/worker.sb`, and `skills/worker/sandbox/helper.sb` deny
+everything by default and follow the canonical 6-stage emission order (`PLAN v1.7`
+§2.4). `tests/test_sandbox_default_deny.sh` fails when any rule line across the three
+profiles has no reason below, or when a reason names a rule none of the three profiles
+contain.
 
 Refusals are logged with the word ds-worker (`log show --last 10m --style compact
 --predicate 'eventMessage CONTAINS "ds-worker"'`), except three that every program
@@ -308,27 +326,32 @@ darwin notifications (`com.apple.system.notification_center`) and
 - `(deny default (with message "ds-worker"))` — everything not allowed below is refused, macOS services nobody has examined included.
 - `(allow process-fork)` — shells, git and test runners start other programs.
 - `(allow process-exec)` — the same; what they start stays in this sandbox (macOS refuses set-user-ID programs such as `ps` and `sudo` in any sandbox).
-- `(allow file-read*)` — reads stay open: the copy, the tools and their libraries (see the limits in `opencode-cli.md`).
-- `(deny file-read* (regex #"^/dev/(tty|pty|ptmx)") (with message "ds-worker"))` — terminals are devices, not files: reading the user's terminal (`/dev/ttys004`) takes the keys the user types, a password included.
 - `(allow file-map-executable)` — programs load libraries and native modules from wherever they can read them.
-- `(allow sysctl-read)` — runtimes read the system's facts (processor count, memory, OS version) at start; a broad allowance kept for compatibility, every key is readable, as outside a sandbox.
+- `(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.") (sysctl-name-prefix "vm.") (sysctl-name "kern.argmax") (sysctl-name "kern.boottime") (sysctl-name "kern.osversion") (sysctl-name "kern.osrelease") (sysctl-name "kern.ostype") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.usrstack64") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.wq_limit_cooperative_threads") (sysctl-name "kern.osproductversion") (sysctl-name "kern.bootsessionuuid") (sysctl-name "kern.hv_vmm_present") (sysctl-name "kern.memorystatus_level") (sysctl-name "kern.tcsm_available"))` — narrow named sysctl allowlist (no blanket `sysctl-read`, no `kern.` prefix) so runtimes start without exposing `KERN_PROCARGS2(ppid)`.
+- `(deny process-info* (with message "ds-worker"))` — blocks inspecting parent or sibling processes outside this sandbox (combined with the narrow `sysctl-read` allowlist, closes `KERN_PROCARGS2(ppid)` parent-env leaks).
+- `(allow process-info* (target same-sandbox))` — allows a sandboxed process to query itself and children it spawned inside the same sandbox.
 - `(allow signal (target same-sandbox))` — a program may stop what it started, never a program outside the sandbox (the supervising agent, ds-worker, the user's apps).
 - `(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))` — Python's `multiprocessing` (Pool, Lock, Queue) names its semaphores `/mp-...`; other names are refused, and an `/mp-...` name made outside could be opened or removed only by guessing it (random, not listable).
-- `(allow file-write* (subpath (param "WORK")))` — the copy, which the worker is there to change.
-- `(allow file-write* (subpath (param "TMP")))` — the run's own `$TMPDIR`.
-- `(allow file-write* (subpath (param "OPENCODE")))` — OpenCode's data and state for this run (`XDG_DATA_HOME`, `XDG_STATE_HOME`).
-- `(allow file-write* (literal "/dev/null"))` — programs throw output away there.
-- `(allow file-write* (regex #"^/dev/fd/"))` — `/dev/fd/N` reopens a descriptor the program already holds (`/dev/stdout`, a shell's `>(...)`); the kernel keeps its mode.
-- `(allow network-bind network-inbound (local ip "localhost:*"))` — OpenCode's own server, and servers that tests start, listen on this computer.
-- `(allow network-outbound (remote ip "localhost:*"))` — OpenCode talks to its own server, on a port that cannot be chosen.
-- `(allow network-outbound (remote ip (param "REMOTE")))` — the model server (`localhost:<port>` when the configured endpoint is `localhost`, `127.0.0.1` or `[::1]`, and `*:<port>` otherwise); Seatbelt accepts only `*` or `localhost` as a host.
-- `(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))` — name resolution, for an endpoint given by name; the port rule above still decides.
-- `(deny network-outbound (remote ip (string-append "localhost:" (param "SERVICEPORT"))) (with message "ds-worker"))` — OpenCode's background service runs outside any sandbox and runs agents for whoever asks it.
-- `(deny network-outbound (remote ip "localhost:49374") (with message "ds-worker"))` — its managed port, whatever `opencode service status` says.
-- `(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))` — user and group names (`id`, `ls -l`, Node's `os.userInfo()`, which throws without it); the only Mach service the worker needs, and it only answers lookups.
+- `(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))` — user and group names (`id`, `ls -l`, Node's `os.userInfo()`, which throws without it); the only Mach service the sandbox allows, and it only answers lookups.
 - `(deny mach-lookup (global-name "com.apple.logd") (with no-log))` — every program asks for the system log at start; refused without a log line, so the log shows the refusals that matter.
 - `(deny mach-lookup (global-name "com.apple.system.notification_center") (with no-log))` — the same for darwin notifications.
 - `(deny file-write-data (literal "/dev/dtracehelper") (with no-log))` — the same for the DTrace probes that programs register at start.
+- `(allow file-read* (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (regex #"^/dev/fd/"))` — minimal safe device reads and inherited descriptors.
+- `(allow file-write* (literal "/dev/null") (regex #"^/dev/fd/"))` — programs throw output away to `/dev/null` or reopen already-held descriptors via `/dev/fd/N`.
+- `(deny file-read* (regex #"^/dev/(tty|pty|ptmx)") (with message "ds-worker"))` — defense-in-depth terminal deny: reading the user's terminal takes keys the user types, a password included.
+- `(allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library/Developer") (subpath "/Library/Frameworks") (subpath "/private/etc") (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone") (subpath "/private/var/select") (subpath "/opt/homebrew/bin") (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/lib"))` — Stage 2 fixed system and Homebrew runtime read allowlist (plus non-recursive root literal for `dyld`).
+- `(allow file-read-metadata (literal "/") (literal "/opt") (literal "/opt/homebrew") (literal "/private") (literal "/private/var") (literal "/private/var/db") (literal "/private/tmp") (literal "/etc") (literal "/var") (literal "/tmp") (literal "/Library"))` — Stage 2 metadata-only traversal on fixed system ancestors (non-recursive).
+- `(deny file-read* (subpath (param "STATE_DIR")) (with message "ds-worker"))` — Stage 3 early deny on `DS_STATE_DIR` so sibling runs, `base/`, `private.git/`, and `result.json` stay blocked even when `DS_STATE_DIR` lies under an allowed outer root.
+- `(deny file-write* (subpath (param "STATE_DIR")) (with message "ds-worker"))` — Stage 3 early write deny on `DS_STATE_DIR` before Stage 4 opens only the current run's narrow subpaths.
+- `(allow file-read* (subpath (param "WORK")))` — Stage 4 read access to the isolated copy (`work/` or `--dir`).
+- `(allow file-write* (subpath (param "WORK")))` — Stage 4 write access to the worker's copy (`worker.sb` only).
+- `(allow file-read* (subpath (param "TMP")))` — Stage 4 read access to the worker run's own `$TMPDIR` (`worker.sb` only).
+- `(allow file-write* (subpath (param "TMP")))` — Stage 4 write access to the worker run's own `$TMPDIR` (`worker.sb` only).
+- `(allow file-read* (subpath (param "FAKE_HOME")))` — Stage 4 read-only isolated fake `HOME`/`XDG_CONFIG_HOME` separated from writable `TMP`.
+- `(allow file-read* (literal (param "MKTEMP_SHIM")))` — Stage 4 read-only `run/bin/mktemp` shim literal (`worker.sb` only).
+- `(allow file-read* (subpath (param "RUN_DIR")))` — Stage 4 read access scoped strictly to this single `<run>/` directory (`helper.sb` only, for capture A/B and cleanup).
+- `(allow file-write* (subpath (param "RUN_DIR")))` — Stage 4 write access scoped strictly to this single `<run>/` directory (`helper.sb` only).
+- `(deny file-read* (subpath "/usr/local/etc") (subpath "/usr/local/var") (subpath "/opt/homebrew/etc") (subpath "/opt/homebrew/var") (subpath "/Library/Keychains") (subpath "/Library/Application Support") (subpath "/Library/Preferences") (subpath "/private/var/db/dslocal") (with message "ds-worker"))` — Stage 6 terminal post-allow deny on sensitive system and Homebrew config/state directories (last-match-wins).
 
 No rule allows `/dev/tty`. ds-worker starts every sandboxed step in a session of its
 own (`detached`), so no step has a controlling terminal and `/dev/tty` cannot be
@@ -343,7 +366,6 @@ profile. Nothing was widened for them.
 
 | Toolchain | Check | This profile | Earlier profile |
 | --- | --- | --- | --- |
-| OpenCode 2.4.5 (Bun) | worker run: write, edit, shell tools | pass | pass |
 | git 2.x (Homebrew) | `git add`, `git commit`, `git status` | pass | pass |
 | node 26, npm 11 | `npm test` (`node --test`) | pass | pass |
 | pnpm | `pnpm test` | pass | pass |
@@ -361,16 +383,10 @@ A check that fails only inside the sandbox runs after `apply`, outside it.
 
 ### Certificate errors in `--verify`
 
-OpenCode (Bun) and Node verify HTTPS certificates themselves, so TLS to a hosted model
-works as outside (a stored login for one is a separate, untested matter, see
-`opencode-cli.md`). Programs whose TLS falls back to macOS's trust services (Apple's
-`/usr/bin/curl`, git, Xcode's `/usr/bin/python3`) cannot reach those services inside:
-some valid certificates then fail with `SSL certificate problem: unable to get local
-issuer certificate` (curl exit 60). Bad certificates are still refused. curl and git
-pass when given a current certificate bundle (`curl --cacert`, `GIT_SSL_CAINFO`;
-measured with Homebrew's `ca-certificates`). Set the variable inside the `--verify`
-command: ds-worker removes every inherited `GIT_*` variable. Xcode's python3 did not
-take `SSL_CERT_FILE`. Otherwise run that check after `apply`.
+Node verifies HTTPS certificates itself and the sandbox has zero network access by
+default (`DS_VERIFY_NETWORK=none`). When `DS_VERIFY_NETWORK=loopback` is enabled in
+trusted-home config, only loopback HTTP/TCP is allowed. External HTTPS commands run
+after `apply`, outside the sandbox.
 
 ## Known limits
 
