@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { type BigIntStats, chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { type BigIntStats, chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanGitEnv, git } from "./capture.mts";
@@ -371,12 +371,68 @@ export function removeRun(path: string, keepRoot = false): string[] {
   return removeEntry(path, keepRoot, true);
 }
 
+function resolveWin32GitDir(top: string): string | null {
+  const dotGit = join(top, ".git");
+  const st = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (st === undefined) return null;
+  if (st.isDirectory()) return dotGit;
+  if (st.isFile()) {
+    const raw = readFileSync(dotGit, "utf8");
+    const match = /^gitdir:\s*(.+?)\r?$/m.exec(raw);
+    if (match !== null && match[1] !== undefined) {
+      return resolve(top, match[1].trim());
+    }
+  }
+  return null;
+}
+
+function findShortAncestor(dir: string): string {
+  let anchor = dirname(dir);
+  while (anchor.length >= 248) {
+    const parent = dirname(anchor);
+    if (parent === anchor) break;
+    anchor = parent;
+  }
+  return anchor;
+}
+
 function win32GitCwdArgs(dir: string, args: string[]): { cwd: string; args: string[] } {
   if (IS_WIN32 && dir.length >= 248) {
+    const gitDir = resolveWin32GitDir(dir);
+    const anchor = findShortAncestor(dir);
+    if (gitDir !== null) {
+      const relGit = relative(anchor, gitDir) || ".";
+      const relWork = relative(anchor, dir) || ".";
+      return { cwd: anchor, args: [`--git-dir=${relGit}`, `--work-tree=${relWork}`, ...args] };
+    }
     const root = parse(dir).root || "C:\\";
     return { cwd: root, args: ["-C", dir, ...args] };
   }
   return { cwd: dir, args };
+}
+
+function withWin32ShortSource<T>(source: string, fn: (shortSource: string) => T): T {
+  if (!IS_WIN32 || source.length < 248 || /^\\\\/.test(source)) {
+    return fn(source);
+  }
+  let tmpDir: string | null = null;
+  let juncPath: string | null = null;
+  try {
+    tmpDir = mkdtempSync(join(tmpdir(), "ds-src-"));
+    juncPath = join(tmpDir, "r");
+    symlinkSync(source, juncPath, "junction");
+  } catch {
+    if (tmpDir !== null) {
+      try { rmdirSync(tmpDir); } catch {}
+    }
+    return fn(source);
+  }
+  try {
+    return fn(juncPath);
+  } finally {
+    try { rmdirSync(juncPath); } catch {}
+    try { rmdirSync(tmpDir); } catch {}
+  }
 }
 
 function sourceTop(dir: string, deadlineMs?: number): string | null {
@@ -411,6 +467,24 @@ function sourceTop(dir: string, deadlineMs?: number): string | null {
 }
 
 function userExclude(top: string, deadlineMs?: number): Buffer {
+  if (IS_WIN32 && top.length >= 248) {
+    const gitDir = resolveWin32GitDir(top);
+    if (gitDir !== null) {
+      let commonDir = gitDir;
+      try {
+        const rawCommon = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+        if (rawCommon !== "") commonDir = resolve(gitDir, rawCommon);
+      } catch (error) {
+        if (!absent(error)) throw error;
+      }
+      try {
+        return readFileSync(join(commonDir, "info", "exclude"));
+      } catch (error) {
+        if (absent(error)) return Buffer.alloc(0);
+        throw error;
+      }
+    }
+  }
   const timeout = remainingMs(deadlineMs);
   const call = win32GitCwdArgs(top, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]);
   const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
@@ -459,10 +533,11 @@ function gitAt(cwd: string, args: string[], deadlineMs?: number) {
 }
 
 function workGit(source: string, run: string, work: string, deadlineMs?: number): void {
-  const symRes = gitAt(source, ["symbolic-ref", "-q", "HEAD"], deadlineMs);
+  return withWin32ShortSource(source, (effSource) => {
+  const symRes = gitAt(effSource, ["symbolic-ref", "-q", "HEAD"], deadlineMs);
   const detached = symRes.status !== 0;
   const symRef = detached ? "" : (symRes.stdout ?? "").trim();
-  const headSha = detached ? (gitAt(source, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
+  const headSha = detached ? (gitAt(effSource, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
   const clone = join(run, "clone");
   if (IS_WIN32) {
     mkdirSync(clone, { recursive: true, mode: 0o700 });
@@ -474,8 +549,8 @@ function workGit(source: string, run: string, work: string, deadlineMs?: number)
     if (remRes.status !== 0) {
       throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
     }
-    const fileUrl = pathToFileURL(source).href;
-    const hasBranches = (gitAt(source, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
+    const fileUrl = pathToFileURL(effSource).href;
+    const hasBranches = (gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
     if (hasBranches) {
       const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
       if (fetchRes.status !== 0) {
@@ -545,7 +620,7 @@ function workGit(source: string, run: string, work: string, deadlineMs?: number)
   if (headSha !== "") {
     if (runWorkGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
       if (IS_WIN32) {
-        const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", pathToFileURL(source).href, headSha], deadlineMs);
+        const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", pathToFileURL(effSource).href, headSha], deadlineMs);
         if (f.status !== 0) throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
       } else {
         mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
@@ -560,6 +635,7 @@ function workGit(source: string, run: string, work: string, deadlineMs?: number)
     }
     mustWorkGit(["read-tree", "HEAD"]);
   }
+  });
 }
 
 export function stateChild(stateDir: string, name: "runs" | "locks", create = false): string {

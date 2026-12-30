@@ -1,18 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { runBashInHands, runFileToolInHands } from "../../src/hands.mts";
 import type { HandsContext } from "../../src/hands.mts";
-import { prepareRun } from "../../src/isolated-copy.mts";
+import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
 import { isAbsCleanPath } from "../../src/io.mts";
 import { validateWorkerResultV2 } from "../../src/outcome.mts";
 import { resolveContainedPath } from "../../src/tools.mts";
-import { isFlagged, linkRisk } from "../../src/capture.mts";
+import { isFlagged, linkRisk, capture } from "../../src/capture.mts";
 import { finalSweep } from "../../src/process-sweep.mts";
+import { applyRun, readLifecycle, writeLifecycle } from "../../src/apply.mts";
+import { runGc } from "../../src/gc.mts";
 
 const IS_WIN32 = process.platform === "win32";
 
@@ -244,6 +246,7 @@ test("F-06 (win32): gitattributes enforces LF on cmd shims and shell scripts eve
   assert.equal(raw.includes("skills/worker/prompts/*.md text eol=lf"), true);
   assert.equal(raw.includes("tests/**/*.sh text eol=lf"), true);
   assert.equal(raw.includes("tests/unit/**/*.mts text eol=lf"), true);
+  assert.equal(raw.startsWith("* text=auto eol=lf\n"), true);
   assert.equal(raw.includes("\r"), false);
   const attr = spawnSync(
     "git",
@@ -253,4 +256,99 @@ test("F-06 (win32): gitattributes enforces LF on cmd shims and shell scripts eve
   assert.equal(attr.status, 0);
   assert.equal(attr.stdout.includes("eol: lf"), true);
   assert.equal(attr.stdout.split("\n").filter((l) => l.includes("eol: lf")).length, 2);
+});
+
+test("R2-F01 (win32): prepareRun -> create + modify -> capture -> applyRun -> runGc succeeds on WSL UNC share", { skip: !IS_WIN32 }, () => {
+  const wslTmp = "\\\\wsl.localhost\\Ubuntu-26.04\\tmp";
+  if (!existsSync(wslTmp)) return;
+  const uncDir = join(wslTmp, `ds-r2f01-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  const stateDir = mkdtempSync(join(tmpdir(), "ds-r2f01-st-"));
+  mkdirSync(uncDir, { recursive: true });
+  writeFileSync(join(uncDir, "existing.txt"), "before\n");
+  try {
+    const prep = prepareRun(stateDir, uncDir, []);
+    writeFileSync(join(prep.work, "new_file.txt"), "created\n");
+    writeFileSync(join(prep.work, "existing.txt"), "after\n");
+    const cap = capture(prep.run, prep.before, prep.excluded);
+    assert.deepEqual([...cap.changed].sort(), ["existing.txt", "new_file.txt"]);
+    writeFileSync(join(prep.run, "result.json"), JSON.stringify({
+      schema_version: 2,
+      role: "worker",
+      outcome: "CLEAN_RESULT",
+      execution: "completed",
+      verdict: "DONE",
+      exit: 0,
+      status: "completed",
+      sweep_ok: true,
+      survivors: [],
+      verify: null,
+      verify_changes: null,
+      changed_files: cap.changed,
+      patch: cap.patch,
+      patch_sha256: cap.sha256,
+      target: prep.target,
+      run: basename(prep.run),
+      errors: [],
+      base_tree: cap.baseTree,
+      work_tree: cap.workTree,
+    }));
+    writeLifecycle(prep.run, "finalized");
+    const applied = applyRun(prep.run, prep.target, false, stateDir);
+    assert.equal(applied.code, 0, applied.message);
+    assert.equal(readFileSync(join(uncDir, "new_file.txt"), "utf8"), "created\n");
+    assert.equal(readFileSync(join(uncDir, "existing.txt"), "utf8"), "after\n");
+    assert.equal(readLifecycle(prep.run)?.state, "applied");
+    const gc = runGc(stateDir, { olderThanMs: 0, dryRun: false, includeUnapplied: false });
+    assert.equal(gc.deleted.length, 1);
+    assert.equal(gc.kept.length, 0);
+    assert.equal(gc.errors.length, 0);
+    assert.equal(existsSync(prep.run), false);
+  } finally {
+    rmSync(uncDir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("R2-F02 (win32): prepareRun succeeds when Git repository root itself is >= 290 chars, honors info/exclude, and leaks zero ds-src-* dirs", { skip: !IS_WIN32 }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r2f02-"));
+  const shortRepo = join(base, "r");
+  const stateDir = join(base, "st");
+  mkdirSync(shortRepo, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  try {
+    assert.equal(spawnSync("git", ["init", "-q"], { cwd: shortRepo, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["config", "user.email", "t@t"], { cwd: shortRepo, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["config", "user.name", "t"], { cwd: shortRepo, encoding: "utf8" }).status, 0);
+    writeFileSync(join(shortRepo, "tracked.txt"), "deep-ok\n");
+    writeFileSync(join(shortRepo, "ignored.log"), "skip-me\n");
+    mkdirSync(join(shortRepo, ".git", "info"), { recursive: true });
+    writeFileSync(join(shortRepo, ".git", "info", "exclude"), "*.log\n");
+    assert.equal(spawnSync("git", ["add", "tracked.txt"], { cwd: shortRepo, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["commit", "-qm", "init"], { cwd: shortRepo, encoding: "utf8" }).status, 0);
+    let deepParent = join(base, "dp");
+    while (join(deepParent, "repo_root").length < 290) {
+      deepParent = join(deepParent, "d1234567890123456789012345");
+    }
+    mkdirSync(deepParent, { recursive: true });
+    const deepRepoRoot = join(deepParent, "repo_root");
+    assert.ok(deepRepoRoot.length >= 290);
+    renameSync(shortRepo, deepRepoRoot);
+    const beforeTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-")));
+    const prep = prepareRun(stateDir, deepRepoRoot, []);
+    try {
+      assert.equal(readFileSync(join(prep.work, "tracked.txt"), "utf8"), "deep-ok\n");
+      assert.equal(readFileSync(join(prep.run, "private.git", "info", "exclude"), "utf8").includes("*.log"), true);
+      writeFileSync(join(prep.work, "new.log"), "skip-new\n");
+      const cap = capture(prep.run, prep.before, prep.excluded, prep.ignoreRules);
+      assert.equal(cap.ignored.includes("new.log"), true);
+      assert.equal(cap.changed.includes("new.log"), false);
+      assert.equal(readFileSync(join(deepRepoRoot, "tracked.txt"), "utf8"), "deep-ok\n");
+      const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-") && !beforeTmp.has(n));
+      assert.deepEqual(leaked, []);
+    } finally {
+      removeRun(prep.run);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

@@ -1229,9 +1229,18 @@ function restoreRescueLeaf(rescueTarget: string, finalTarget: string, isSymlink:
       try { unlinkSync(rescueTarget); } catch {}
       return true;
     }
-    linkSync(rescueTarget, finalTarget);
-    try { unlinkSync(rescueTarget); } catch {}
-    return true;
+    try {
+      linkSync(rescueTarget, finalTarget);
+      try { unlinkSync(rescueTarget); } catch {}
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && (code === "ENOTSUP" || code === "ENOSYS" || code === "EPERM" || code === "EACCES") && lstatSync(finalTarget, { throwIfNoEntry: false }) === undefined) {
+        renameWithWinRetry(rescueTarget, finalTarget);
+        return true;
+      }
+      throw error;
+    }
   } catch {
     return false;
   }
@@ -1543,21 +1552,35 @@ function put(
         }
       }
       if (change.before === null) {
+        let publishedByRename = false;
         try {
           linkSync(tempTarget, finalTarget);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException | null)?.code === "EEXIST") {
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          if (code === "EEXIST") {
             throw new Error(`${change.path} changed during apply (created after preflight)`);
           }
-          throw error;
+          if (IS_WIN32 && (code === "ENOTSUP" || code === "ENOSYS" || code === "EPERM" || code === "EACCES")) {
+            guard.verifyChain(parts, dirPin);
+            if (lstatSync(finalTarget, { throwIfNoEntry: false }) !== undefined) {
+              throw new Error(`${change.path} changed during apply (created after preflight)`);
+            }
+            renameWithWinRetry(tempTarget, finalTarget);
+            publishedByRename = true;
+          } else {
+            throw error;
+          }
         }
         onMutated();
-        cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
+        if (!publishedByRename) {
+          cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
+        }
       } else {
         if (existingStat === null) {
           throw new Error(`${change.path} changed during apply (missing before write)`);
         }
         moveLeafToRescue(finalTarget, rescueTarget, change.path, change.before, existingStat, hash, "write", onMutated);
+        let publishedByRename = false;
         try {
           if (after.mode === "120000") {
             symlinkSync(bytes, finalTarget);
@@ -1565,7 +1588,19 @@ function put(
             try {
               linkSync(tempTarget, finalTarget);
             } catch (linkErr) {
-              throw linkErr;
+              const linkCode = (linkErr as NodeJS.ErrnoException | null)?.code;
+              if (IS_WIN32 && (linkCode === "ENOTSUP" || linkCode === "ENOSYS" || linkCode === "EPERM" || linkCode === "EACCES")) {
+                guard.verifyChain(parts, dirPin);
+                if (lstatSync(finalTarget, { throwIfNoEntry: false }) !== undefined) {
+                  const err = new Error("EEXIST") as NodeJS.ErrnoException;
+                  err.code = "EEXIST";
+                  throw err;
+                }
+                renameWithWinRetry(tempTarget, finalTarget);
+                publishedByRename = true;
+              } else {
+                throw linkErr;
+              }
             }
           }
         } catch (pubErr) {
@@ -1580,7 +1615,7 @@ function put(
           throw pubErr;
         }
         onMutated();
-        if (after.mode !== "120000") {
+        if (after.mode !== "120000" && !publishedByRename) {
           cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
         }
         const archived = archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, change.before.mode === "120000", rescueDir, onMutated);

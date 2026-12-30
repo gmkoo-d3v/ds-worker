@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanGitEnv, git } from "./capture.mjs";
@@ -388,12 +388,79 @@ function removeEntry(path, keepRoot = false, deferMetadata = false) {
 export function removeRun(path, keepRoot = false) {
     return removeEntry(path, keepRoot, true);
 }
+function resolveWin32GitDir(top) {
+    const dotGit = join(top, ".git");
+    const st = lstatSync(dotGit, { throwIfNoEntry: false });
+    if (st === undefined)
+        return null;
+    if (st.isDirectory())
+        return dotGit;
+    if (st.isFile()) {
+        const raw = readFileSync(dotGit, "utf8");
+        const match = /^gitdir:\s*(.+?)\r?$/m.exec(raw);
+        if (match !== null && match[1] !== undefined) {
+            return resolve(top, match[1].trim());
+        }
+    }
+    return null;
+}
+function findShortAncestor(dir) {
+    let anchor = dirname(dir);
+    while (anchor.length >= 248) {
+        const parent = dirname(anchor);
+        if (parent === anchor)
+            break;
+        anchor = parent;
+    }
+    return anchor;
+}
 function win32GitCwdArgs(dir, args) {
     if (IS_WIN32 && dir.length >= 248) {
+        const gitDir = resolveWin32GitDir(dir);
+        const anchor = findShortAncestor(dir);
+        if (gitDir !== null) {
+            const relGit = relative(anchor, gitDir) || ".";
+            const relWork = relative(anchor, dir) || ".";
+            return { cwd: anchor, args: [`--git-dir=${relGit}`, `--work-tree=${relWork}`, ...args] };
+        }
         const root = parse(dir).root || "C:\\";
         return { cwd: root, args: ["-C", dir, ...args] };
     }
     return { cwd: dir, args };
+}
+function withWin32ShortSource(source, fn) {
+    if (!IS_WIN32 || source.length < 248 || /^\\\\/.test(source)) {
+        return fn(source);
+    }
+    let tmpDir = null;
+    let juncPath = null;
+    try {
+        tmpDir = mkdtempSync(join(tmpdir(), "ds-src-"));
+        juncPath = join(tmpDir, "r");
+        symlinkSync(source, juncPath, "junction");
+    }
+    catch {
+        if (tmpDir !== null) {
+            try {
+                rmdirSync(tmpDir);
+            }
+            catch { }
+        }
+        return fn(source);
+    }
+    try {
+        return fn(juncPath);
+    }
+    finally {
+        try {
+            rmdirSync(juncPath);
+        }
+        catch { }
+        try {
+            rmdirSync(tmpDir);
+        }
+        catch { }
+    }
 }
 function sourceTop(dir, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
@@ -430,6 +497,29 @@ function sourceTop(dir, deadlineMs) {
     return realpathSync.native(top);
 }
 function userExclude(top, deadlineMs) {
+    if (IS_WIN32 && top.length >= 248) {
+        const gitDir = resolveWin32GitDir(top);
+        if (gitDir !== null) {
+            let commonDir = gitDir;
+            try {
+                const rawCommon = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+                if (rawCommon !== "")
+                    commonDir = resolve(gitDir, rawCommon);
+            }
+            catch (error) {
+                if (!absent(error))
+                    throw error;
+            }
+            try {
+                return readFileSync(join(commonDir, "info", "exclude"));
+            }
+            catch (error) {
+                if (absent(error))
+                    return Buffer.alloc(0);
+                throw error;
+            }
+        }
+    }
     const timeout = remainingMs(deadlineMs);
     const call = win32GitCwdArgs(top, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]);
     const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
@@ -479,115 +569,117 @@ function gitAt(cwd, args, deadlineMs) {
     return r;
 }
 function workGit(source, run, work, deadlineMs) {
-    const symRes = gitAt(source, ["symbolic-ref", "-q", "HEAD"], deadlineMs);
-    const detached = symRes.status !== 0;
-    const symRef = detached ? "" : (symRes.stdout ?? "").trim();
-    const headSha = detached ? (gitAt(source, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
-    const clone = join(run, "clone");
-    if (IS_WIN32) {
-        mkdirSync(clone, { recursive: true, mode: 0o700 });
-        const initRes = gitAt(clone, ["init", "-q"], deadlineMs);
-        if (initRes.status !== 0) {
-            throw new Error(`git init failed: ${`${initRes.stderr ?? ""}${initRes.error?.message ?? ""}`.trim()}`);
+    return withWin32ShortSource(source, (effSource) => {
+        const symRes = gitAt(effSource, ["symbolic-ref", "-q", "HEAD"], deadlineMs);
+        const detached = symRes.status !== 0;
+        const symRef = detached ? "" : (symRes.stdout ?? "").trim();
+        const headSha = detached ? (gitAt(effSource, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
+        const clone = join(run, "clone");
+        if (IS_WIN32) {
+            mkdirSync(clone, { recursive: true, mode: 0o700 });
+            const initRes = gitAt(clone, ["init", "-q"], deadlineMs);
+            if (initRes.status !== 0) {
+                throw new Error(`git init failed: ${`${initRes.stderr ?? ""}${initRes.error?.message ?? ""}`.trim()}`);
+            }
+            const remRes = gitAt(clone, ["remote", "add", "origin", source], deadlineMs);
+            if (remRes.status !== 0) {
+                throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
+            }
+            const fileUrl = pathToFileURL(effSource).href;
+            const hasBranches = (gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
+            if (hasBranches) {
+                const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
+                if (fetchRes.status !== 0) {
+                    const errMsg = `${fetchRes.stderr ?? ""}${fetchRes.error?.message ?? ""}`.trim();
+                    if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
+                        throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+                    }
+                    throw new Error(`git fetch failed: ${errMsg}`);
+                }
+            }
+            if (symRef !== "") {
+                const branchName = symRef.replace(/^refs\/heads\//, "");
+                const remoteRef = `refs/remotes/origin/${branchName}`;
+                if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
+                    const u1 = gitAt(clone, ["update-ref", symRef, remoteRef], deadlineMs);
+                    if (u1.status !== 0)
+                        throw new Error(`git update-ref failed: ${(u1.stderr ?? "").trim()}`);
+                }
+                const u2 = gitAt(clone, ["symbolic-ref", "HEAD", symRef], deadlineMs);
+                if (u2.status !== 0)
+                    throw new Error(`git symbolic-ref failed: ${(u2.stderr ?? "").trim()}`);
+            }
         }
-        const remRes = gitAt(clone, ["remote", "add", "origin", source], deadlineMs);
-        if (remRes.status !== 0) {
-            throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
-        }
-        const fileUrl = pathToFileURL(source).href;
-        const hasBranches = (gitAt(source, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
-        if (hasBranches) {
-            const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
-            if (fetchRes.status !== 0) {
-                const errMsg = `${fetchRes.stderr ?? ""}${fetchRes.error?.message ?? ""}`.trim();
+        else {
+            const r = gitAt(run, ["clone", "--quiet", "--no-local", "--no-checkout", "--", source, clone], deadlineMs);
+            if (r.status !== 0) {
+                const errMsg = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
                 if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
                     throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
                 }
-                throw new Error(`git fetch failed: ${errMsg}`);
+                throw new Error(`git clone failed: ${errMsg}`);
             }
         }
-        if (symRef !== "") {
-            const branchName = symRef.replace(/^refs\/heads\//, "");
-            const remoteRef = `refs/remotes/origin/${branchName}`;
-            if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
-                const u1 = gitAt(clone, ["update-ref", symRef, remoteRef], deadlineMs);
-                if (u1.status !== 0)
-                    throw new Error(`git update-ref failed: ${(u1.stderr ?? "").trim()}`);
-            }
-            const u2 = gitAt(clone, ["symbolic-ref", "HEAD", symRef], deadlineMs);
-            if (u2.status !== 0)
-                throw new Error(`git symbolic-ref failed: ${(u2.stderr ?? "").trim()}`);
-        }
-    }
-    else {
-        const r = gitAt(run, ["clone", "--quiet", "--no-local", "--no-checkout", "--", source, clone], deadlineMs);
-        if (r.status !== 0) {
-            const errMsg = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
-            if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
-                throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
-            }
-            throw new Error(`git clone failed: ${errMsg}`);
-        }
-    }
-    const mode = statSync(work).mode & 0o7777;
-    chmodSync(work, mode | 0o700);
-    renameSync(join(clone, ".git"), join(work, ".git"));
-    chmodSync(work, mode);
-    rmdirSync(clone);
-    const gitDir = join(work, ".git");
-    const tree = `--work-tree=${work}`;
-    const runWorkGit = (args) => {
-        if (IS_WIN32) {
-            const r = gitAt(work, args, deadlineMs);
-            return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
-        }
-        return git(gitDir, [tree, ...args], { timeoutMs: remainingMs(deadlineMs) });
-    };
-    const mustWorkGit = (args) => {
-        if (IS_WIN32) {
-            const r = gitAt(work, args, deadlineMs);
-            if (r.status !== 0)
-                throw new Error(`git ${args[0]} failed: ${`${r.stderr ?? ""}${r.error ? r.error.message : ""}`.trim()}`);
-            return;
-        }
-        mustGit(gitDir, [tree, ...args], deadlineMs);
-    };
-    mustWorkGit(["config", "remote.origin.pushurl", NO_PUSH]);
-    for (const key of ["remote.origin.promisor", "remote.origin.partialclonefilter", "extensions.partialclone"]) {
-        runWorkGit(["config", "--unset-all", key]);
-    }
-    const alternatesPath = join(gitDir, "objects", "info", "alternates");
-    let alternates = "";
-    try {
-        alternates = readFileSync(alternatesPath, "utf8").trim();
-    }
-    catch (error) {
-        if (!absent(error))
-            throw error;
-    }
-    if (alternates !== "") {
-        throw new RepoRefusalError("cloned work/.git unexpectedly retains external alternates");
-    }
-    if (headSha !== "") {
-        if (runWorkGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
+        const mode = statSync(work).mode & 0o7777;
+        chmodSync(work, mode | 0o700);
+        renameSync(join(clone, ".git"), join(work, ".git"));
+        chmodSync(work, mode);
+        rmdirSync(clone);
+        const gitDir = join(work, ".git");
+        const tree = `--work-tree=${work}`;
+        const runWorkGit = (args) => {
             if (IS_WIN32) {
-                const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", pathToFileURL(source).href, headSha], deadlineMs);
-                if (f.status !== 0)
-                    throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
+                const r = gitAt(work, args, deadlineMs);
+                return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
             }
-            else {
-                mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
+            return git(gitDir, [tree, ...args], { timeoutMs: remainingMs(deadlineMs) });
+        };
+        const mustWorkGit = (args) => {
+            if (IS_WIN32) {
+                const r = gitAt(work, args, deadlineMs);
+                if (r.status !== 0)
+                    throw new Error(`git ${args[0]} failed: ${`${r.stderr ?? ""}${r.error ? r.error.message : ""}`.trim()}`);
+                return;
             }
+            mustGit(gitDir, [tree, ...args], deadlineMs);
+        };
+        mustWorkGit(["config", "remote.origin.pushurl", NO_PUSH]);
+        for (const key of ["remote.origin.promisor", "remote.origin.partialclonefilter", "extensions.partialclone"]) {
+            runWorkGit(["config", "--unset-all", key]);
         }
-        mustWorkGit(["update-ref", "--no-deref", "HEAD", headSha]);
-    }
-    if (runWorkGit(["rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0) {
-        const revCheck = runWorkGit(["rev-list", "--objects", "--missing=print", "HEAD"]);
-        if (revCheck.status !== 0 || revCheck.stdout.split("\n").some((line) => line.startsWith("?"))) {
-            throw new RepoRefusalError("repository has missing offline/promisor objects; cannot run self-contained copy");
+        const alternatesPath = join(gitDir, "objects", "info", "alternates");
+        let alternates = "";
+        try {
+            alternates = readFileSync(alternatesPath, "utf8").trim();
         }
-        mustWorkGit(["read-tree", "HEAD"]);
-    }
+        catch (error) {
+            if (!absent(error))
+                throw error;
+        }
+        if (alternates !== "") {
+            throw new RepoRefusalError("cloned work/.git unexpectedly retains external alternates");
+        }
+        if (headSha !== "") {
+            if (runWorkGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
+                if (IS_WIN32) {
+                    const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", pathToFileURL(effSource).href, headSha], deadlineMs);
+                    if (f.status !== 0)
+                        throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
+                }
+                else {
+                    mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
+                }
+            }
+            mustWorkGit(["update-ref", "--no-deref", "HEAD", headSha]);
+        }
+        if (runWorkGit(["rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0) {
+            const revCheck = runWorkGit(["rev-list", "--objects", "--missing=print", "HEAD"]);
+            if (revCheck.status !== 0 || revCheck.stdout.split("\n").some((line) => line.startsWith("?"))) {
+                throw new RepoRefusalError("repository has missing offline/promisor objects; cannot run self-contained copy");
+            }
+            mustWorkGit(["read-tree", "HEAD"]);
+        }
+    });
 }
 export function stateChild(stateDir, name, create = false) {
     const path = join(stateDir, name);
