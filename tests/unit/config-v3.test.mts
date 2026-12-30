@@ -805,3 +805,48 @@ test("P5.9 L9 + L5: rejected lower-layer endpoint (userinfo/query secret) cannot
   assert.equal((redacted.verify_changes as { error: string }).error, "b[REDACTED]d p[REDACTED]th");
   assert.deepEqual(redacted.errors, ["verify_changes failed: b[REDACTED]d p[REDACTED]th"]);
 });
+
+test("buildRedactor redacts high-confidence credential patterns", () => {
+  const redactors = [buildRedactor([]), buildRedactor(["my-explicit-secret"])];
+  const credentialCases: Array<{ input: string; secret: string }> = [
+    { input: "sk-1234567890abcdefghijKLMN", secret: "sk-1234567890abcdefghijKLMN" },
+    { input: "sk-proj-abcdefghijklmnop1234", secret: "sk-proj-abcdefghijklmnop1234" },
+    { input: "sk-ant-api03-abcdefghijklmnop", secret: "sk-ant-api03-abcdefghijklmnop" },
+    { input: "fw_abcdefghijklmnop1234", secret: "fw_abcdefghijklmnop1234" },
+    { input: "ghp_abcdefghijklmnopqrstuvwxyz0123", secret: "ghp_abcdefghijklmnopqrstuvwxyz0123" },
+    { input: "gho_abcdefghijklmnopqrstuvwxyz0123", secret: "gho_abcdefghijklmnopqrstuvwxyz0123" },
+    { input: "github_pat_abcdefghijklmnopqrstuvwxyz0123456789", secret: "github_pat_abcdefghijklmnopqrstuvwxyz0123456789" },
+    { input: "AKIAIOSFODNN7EXAMPLE", secret: "AKIAIOSFODNN7EXAMPLE" },
+  ];
+  const pemBlock = [
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "MIIEpAIBAAKCAQEAvJ8b",
+    "-----END RSA PRIVATE KEY-----",
+  ].join("\n");
+  const benignStrings = [
+    "sk-short",
+    "fw_tiny",
+    "disk-1234567890abcdef1234",
+    "Bearer hi",
+    "/usr/local/bin/node",
+    "normal prose about nothing sensitive",
+  ];
+  for (const redactor of redactors) {
+    assert.equal(redactor("Bearer abcdefghijklmnop1234"), "Bearer [REDACTED]");
+    assert.equal(redactor("Bearer [REDACTED]"), "Bearer [REDACTED]");
+    for (const { input, secret } of credentialCases) {
+      const output = redactor(input);
+      assert.ok(output.includes("[REDACTED]"), `expected redaction marker for ${input}`);
+      assert.ok(!output.includes(secret), `expected ${secret} to be removed from ${input}`);
+    }
+    const pemOutput = redactor(pemBlock);
+    assert.ok(pemOutput.includes("[REDACTED]"), "expected PEM block to be redacted");
+    assert.ok(!pemOutput.includes("MIIEpAIBAAKCAQEAvJ8b"), "expected PEM body to be redacted");
+    for (const benign of benignStrings) {
+      assert.equal(redactor(benign), benign);
+    }
+  }
+  const explicit = buildRedactor(["my-explicit-secret"])("value my-explicit-secret end");
+  assert.ok(explicit.includes("[REDACTED]"), "expected explicit secret to be masked");
+  assert.ok(!explicit.includes("my-explicit-secret"), "expected explicit secret to be removed");
+});
