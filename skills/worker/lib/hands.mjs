@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { configPath, sandboxPolicy } from "./config.mjs";
 import { snapshotOf, sweep } from "./process-sweep.mjs";
 import { DeadlineExceeded, armDeadlineTimer } from "./process-watchdog.mjs";
-import { buildSanitizedPath, buildV3SandboxCommand, deriveToolchains, ensureMktempShim, launchRefusal, } from "./sandbox.mjs";
+import { buildSanitizedPath, buildV3SandboxCommand, deriveToolchains, ensureMktempShim, isOsSandboxSupportedPlatform, launchRefusal, } from "./sandbox.mjs";
 import { MAX_HANDS_REQ_BYTES, MAX_TOOL_OUTPUT_BYTES, truncateUtf8 } from "./tools.mjs";
 import { capture, captureVerifyChanges } from "./capture.mjs";
 import { removeRun } from "./isolated-copy.mjs";
@@ -266,14 +266,14 @@ export async function runFileToolInHands(ctx, toolName, args) {
     mkdirSync(ctx.fakeHome, { recursive: true, mode: 0o700 });
     if (ctx.role === "worker")
         mkdirSync(ctx.tmpDir, { recursive: true, mode: 0o700 });
-    const useSeatbelt = ctx.sandbox === "on" && process.platform === "darwin";
+    const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
     const runnerPath = resolveBuiltModule("hands-runner");
     const baseCmd = [process.execPath, runnerPath, toolName];
     let cmd = baseCmd;
     let env;
-    if (useSeatbelt) {
+    if (useOsSandbox) {
         const kind = ctx.role === "worker" ? "worker" : "reader";
-        const mktempShim = kind === "worker" ? ensureMktempShim(ctx.runDir) : undefined;
+        const mktempShim = kind === "worker" && process.platform === "darwin" ? ensureMktempShim(ctx.runDir) : undefined;
         const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath);
         const built = buildV3SandboxCommand(baseCmd, {
             kind,
@@ -282,6 +282,7 @@ export async function runFileToolInHands(ctx, toolName, args) {
             workDir: ctx.rootDir,
             tmpDir: ctx.tmpDir,
             fakeHome: ctx.fakeHome,
+            cwd: ctx.cwd,
             mktempShim,
             trustedCodeFiles: trustedRunnerFiles("hands-runner"),
             extraRoots: tc.extraRoots,
@@ -344,7 +345,7 @@ export async function runFileToolInHands(ctx, toolName, args) {
         streams,
     });
     const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
-    const refusal = useSeatbelt ? launchRefusal(waited.exitCode, errBuf.toString("utf8")) : null;
+    const refusal = useOsSandbox ? launchRefusal(waited.exitCode, errBuf.toString("utf8")) : null;
     if (refusal !== null) {
         return {
             ok: false,
@@ -464,12 +465,12 @@ export async function runBashInHands(ctx, command, opts = {}) {
             closeSync(sFd);
         }
         readScriptFd = openSync(scriptPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-        const useSeatbelt = ctx.sandbox === "on" && process.platform === "darwin";
+        const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
         const baseCmd = ["/bin/bash", "/dev/fd/3"];
         let cmd = baseCmd;
         let env;
-        if (useSeatbelt) {
-            const mktempShim = ensureMktempShim(ctx.runDir);
+        if (useOsSandbox) {
+            const mktempShim = process.platform === "darwin" ? ensureMktempShim(ctx.runDir) : undefined;
             const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath);
             const built = buildV3SandboxCommand(baseCmd, {
                 kind: "worker",
@@ -478,6 +479,7 @@ export async function runBashInHands(ctx, command, opts = {}) {
                 workDir: ctx.rootDir,
                 tmpDir: ctx.tmpDir,
                 fakeHome: ctx.fakeHome,
+                cwd: ctx.cwd,
                 mktempShim,
                 stagedScript: scriptPath,
                 extraRoots: tc.extraRoots,
@@ -564,7 +566,7 @@ export async function runBashInHands(ctx, command, opts = {}) {
         writeFileSync(opts.combinedLogPath, combined.endsWith("\n") || combined === "" ? combined : `${combined}\n`, { mode: 0o600 });
     }
     const code = waited.interrupted ? 130 : waited.timedOut ? 124 : (waited.exitCode ?? 127);
-    const refused = ctx.sandbox === "on" && process.platform === "darwin" && launchRefusal(waited.exitCode, rawErr) !== null;
+    const refused = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform) && launchRefusal(waited.exitCode, rawErr) !== null;
     const output = formatBashToolOutput(combined, code, waited.timedOut, waited.interrupted);
     return {
         ok: !waited.interrupted && !waited.timedOut && code === 0,
@@ -587,6 +589,7 @@ function helperCommand(ctx, op) {
         stateDir: ctx.stateDir,
         runDir: ctx.runDir,
         fakeHome: ctx.fakeHome,
+        cwd: ctx.runDir,
         activeConfigPath: ctx.activeConfigPath,
         trustedCodeFiles: trustedRunnerFiles("helper-runner"),
         verifyNetwork: "none",
@@ -594,7 +597,7 @@ function helperCommand(ctx, op) {
 }
 // Keep cleanup synchronous for apply/gc locks. Never retry a failed helper in Head.
 export function removeRunInHelperSandboxSync(runDir, stateDir, scope, sandbox = sandboxPolicy(stateDir).value) {
-    if (process.platform !== "darwin" || sandbox === "off") {
+    if (!isOsSandboxSupportedPlatform(process.platform) || sandbox === "off") {
         return scope === "copies" ? ["base", "work"].flatMap((name) => removeRun(join(runDir, name))) : removeRun(runDir);
     }
     if (!lstatSync(runDir).isDirectory())
@@ -625,8 +628,8 @@ export function removeRunInHelperSandboxSync(runDir, stateDir, scope, sandbox = 
     return reply.remaining;
 }
 export async function runHelperInSandbox(ctx, op, payload) {
-    const useSeatbelt = ctx.sandbox === "on" && process.platform === "darwin";
-    if (!useSeatbelt) {
+    const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
+    if (!useOsSandbox) {
         if (op === "capture-a") {
             const p = payload;
             const c = capture(p.run, new Map(p.before), p.excluded, p.ignoreRules, ctx.deadlineMs);

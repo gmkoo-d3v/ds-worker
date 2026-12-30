@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { V3_ALL_KEYS, V3_LEGACY_KEY_MAP, V3_ROLES, buildRedactor, collectSecretValues, configPath, detectLegacyV2Config, findDummyOrShortApiKeyReason, isSecretLikeEnvName, maskApiKeyEnvName, normalizeEffort, overlapsPi, parseAllowDotenv, readConfigSnapshot, realHome, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
 import { HttpClientError, ProtocolError, callChatCompletions, callResponses, describeV3Endpoint, probeModels, validateV3Endpoint, } from "./http-client.mjs";
 import { callerDir, onPath, settle } from "./io.mjs";
-import { ensureMktempShim, v3SandboxProblem } from "./sandbox.mjs";
+import { ensureMktempShim, isOsSandboxSupportedPlatform, resolveBwrapPath, sandboxBackendForPlatform, v3SandboxProblem } from "./sandbox.mjs";
 const OFF = "run ds-doctor outside any outer sandbox; disabling the sandbox is trusted-home-config only and removes every boundary";
 const INITIAL_LIVE_PROBE_MAX_TOKENS = 512;
 const RETRY_LIVE_PROBE_MAX_TOKENS = 2048;
@@ -235,12 +235,22 @@ async function doctorV3(args, snapshot) {
     if (configOnly)
         return failed ? 1 : 0;
     report("git is on PATH", onPath("git"));
-    if (sbPolicy.value === "on" && process.platform !== "darwin" && sbPolicy.error === null) {
-        report("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)", false);
+    const sbBackend = sandboxBackendForPlatform(process.platform);
+    if (sbPolicy.value === "on" && !isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
+        report("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", false);
     }
-    else if (sbPolicy.value === "on" && process.platform === "darwin" && sbPolicy.error === null) {
+    else if (sbPolicy.value === "on" && isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
         const tempBase = mkdtempSync(join(tmpdir(), "ds-doctor-v3-"));
         try {
+            if (sbBackend === "bwrap") {
+                const bwrapBin = resolveBwrapPath();
+                if (bwrapBin !== null) {
+                    out(`ok    bwrap binary: ${bwrapBin}`);
+                }
+                else {
+                    report("bwrap binary not found on PATH (install bubblewrap or set DS_WORKER_SANDBOX=off in trusted home config)", false);
+                }
+            }
             const fakeState = join(tempBase, "state");
             const runDir = join(fakeState, "run");
             const workDir = join(runDir, "work");
@@ -249,16 +259,18 @@ async function doctorV3(args, snapshot) {
             for (const d of [fakeState, runDir, workDir, tmpDir, fakeHome]) {
                 mkdirSync(d, { recursive: true, mode: 0o700 });
             }
+            const labelFor = (kind) => sbBackend === "bwrap" ? `${kind} (bwrap)` : `${kind}.sb`;
             const readerProb = v3SandboxProblem({
                 kind: "reader",
                 stateDir: fakeState,
                 runDir,
                 workDir,
                 fakeHome,
+                cwd: workDir,
                 activeConfigPath: snapshot.path,
             });
-            report(`reader.sb sandbox probe${readerProb === null ? "" : `: ${readerProb} (${OFF})`}`, readerProb === null);
-            const mktempShim = ensureMktempShim(runDir);
+            report(`${labelFor("reader")} sandbox probe${readerProb === null ? "" : `: ${readerProb} (${OFF})`}`, readerProb === null);
+            const mktempShim = sbBackend === "seatbelt" ? ensureMktempShim(runDir) : undefined;
             const workerProb = v3SandboxProblem({
                 kind: "worker",
                 stateDir: fakeState,
@@ -266,19 +278,21 @@ async function doctorV3(args, snapshot) {
                 workDir,
                 tmpDir,
                 fakeHome,
+                cwd: workDir,
                 mktempShim,
                 verifyNetwork: netPolicy.value,
                 activeConfigPath: snapshot.path,
             });
-            report(`worker.sb sandbox probe${workerProb === null ? "" : `: ${workerProb} (${OFF})`}`, workerProb === null);
+            report(`${labelFor("worker")} sandbox probe${workerProb === null ? "" : `: ${workerProb} (${OFF})`}`, workerProb === null);
             const helperProb = v3SandboxProblem({
                 kind: "helper",
                 stateDir: fakeState,
                 runDir,
                 fakeHome,
+                cwd: runDir,
                 activeConfigPath: snapshot.path,
             });
-            report(`helper.sb sandbox probe${helperProb === null ? "" : `: ${helperProb} (${OFF})`}`, helperProb === null);
+            report(`${labelFor("helper")} sandbox probe${helperProb === null ? "" : `: ${helperProb} (${OFF})`}`, helperProb === null);
         }
         catch (error) {
             report(`v3 sandbox probe error: ${error instanceof Error ? error.message : String(error)}`, false);
@@ -289,6 +303,9 @@ async function doctorV3(args, snapshot) {
     }
     else if (sbPolicy.value === "off") {
         out("--    v3 sandbox: off");
+        if (sbBackend === "bwrap" && resolveBwrapPath() !== null) {
+            out("      bwrap available; set DS_WORKER_SANDBOX=on in trusted home config to enable");
+        }
     }
     if (offline)
         return failed ? 1 : 0;

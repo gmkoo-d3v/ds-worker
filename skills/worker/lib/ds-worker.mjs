@@ -18,7 +18,7 @@ import { executionOf, exitWithFailOnVerdict, outcomeOf, totalReserveMs } from ".
 import { DeadlineExceeded, armDeadlineTimer } from "./process-watchdog.mjs";
 import { finalSweep } from "./process-sweep.mjs";
 import { buildUserMessage, getRolePrompt } from "./prompts.mjs";
-import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, ensureMktempShim, v3SandboxProblem } from "./sandbox.mjs";
+import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, ensureMktempShim, isOsSandboxSupportedPlatform, sandboxBackendForPlatform, v3SandboxProblem } from "./sandbox.mjs";
 import { isProjectSecretPath, projectSecretBlockedMessage } from "./tools.mjs";
 import { runConnect } from "./connect.mjs";
 import { runMcp } from "./mcp.mjs";
@@ -796,8 +796,8 @@ function validateRunInputs(options, stateDir, snapshot, policy, expectedBlockPro
         }
     }
     if ((options.role === "worker" || options.role === "explorer" || options.role === "reviewer")
-        && policy.value === "on" && process.platform !== "darwin") {
-        throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)", 2);
+        && policy.value === "on" && !isOsSandboxSupportedPlatform(process.platform)) {
+        throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", 2);
     }
     return { resolved, redact, netPolicy, attachments, blockProjectSecrets };
 }
@@ -807,8 +807,9 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
     const runsDir = stateChild(stateDir, "runs", true);
     if (options.role === "worker") {
         const sandboxMode = policy.value === "on" ? "on" : "off";
-        if (sandboxMode === "on" && process.platform !== "darwin") {
-            throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)", 2);
+        const sandboxBackend = sandboxBackendForPlatform(process.platform);
+        if (sandboxMode === "on" && sandboxBackend === "none") {
+            throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", 2);
         }
         let prepared = null;
         let releaseWorkerLock = null;
@@ -842,10 +843,10 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
             const tmpDir = join(prepared.run, "tmp");
             mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
             mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-            if (sandboxMode === "on" && process.platform === "darwin") {
+            if (sandboxMode === "on" && sandboxBackend !== "none") {
                 let prob = null;
                 try {
-                    const mktempShim = ensureMktempShim(prepared.run);
+                    const mktempShim = sandboxBackend === "seatbelt" ? ensureMktempShim(prepared.run) : undefined;
                     prob = v3SandboxProblem({
                         kind: "worker",
                         stateDir,
@@ -853,6 +854,7 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
                         workDir: prepared.work,
                         tmpDir,
                         fakeHome,
+                        cwd: prepared.cwd,
                         mktempShim,
                         verifyNetwork: netPolicy.value,
                         activeConfigPath: snapshot.path,
@@ -1137,7 +1139,7 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
                     stderr_log: logs.err,
                     verify: verifyResult,
                     verify_changes: verifyChanges,
-                    sandbox: sandboxMode === "on" && process.platform === "darwin" ? "v3-seatbelt" : "none",
+                    sandbox: sandboxMode === "on" && sandboxBackend !== "none" ? `v3-${sandboxBackend}` : "none",
                 };
                 writeV3Log(logs.raw, safeJson({
                     engine: "v3",
@@ -1261,16 +1263,17 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
     try {
         let hands;
         const isFileReader = options.role === "explorer" || options.role === "reviewer";
+        const readerBackend = sandboxBackendForPlatform(process.platform);
         if (isFileReader) {
             const readerSandboxMode = policy.value === "on" ? "on" : "off";
-            if (readerSandboxMode === "on" && process.platform !== "darwin") {
-                throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)", 2);
+            if (readerSandboxMode === "on" && readerBackend === "none") {
+                throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", 2);
             }
             readerTemp = mkdtempSync(join(tmpdir(), "ds-v3-reader-"));
             chmodSync(readerTemp, 0o700);
             const fakeHome = join(readerTemp, "home");
             mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
-            if (readerSandboxMode === "on" && process.platform === "darwin") {
+            if (readerSandboxMode === "on" && readerBackend !== "none") {
                 let prob = null;
                 try {
                     prob = v3SandboxProblem({
@@ -1279,6 +1282,7 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
                         runDir: readerTemp,
                         workDir: options.realDir,
                         fakeHome,
+                        cwd: options.realDir,
                         activeConfigPath: snapshot.path,
                     }, options.deadlineMs);
                 }
@@ -1389,7 +1393,7 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
             stderr_log: logs.err,
             verify: null,
             verify_changes: null,
-            sandbox: isFileReader && policy.value === "on" && process.platform === "darwin" ? "v3-seatbelt" : "none",
+            sandbox: isFileReader && policy.value === "on" && readerBackend !== "none" ? `v3-${readerBackend}` : "none",
         };
         writeV3Log(logs.raw, safeJson({
             engine: "v3",

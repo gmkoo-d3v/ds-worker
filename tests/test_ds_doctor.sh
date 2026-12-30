@@ -88,11 +88,17 @@ if [ "$(uname)" = Darwin ] && sandbox-exec -p '(version 1)(allow default)' /usr/
   RC=0; env -u FAKE_LAUNCHER NODE_OPTIONS="--require=$THOOK" sandbox-exec -p '(version 1)(allow default)(deny file-write* (subpath "/private/var/empty/ds-none"))' "$DOC" --offline >"$TMP/out" 2>"$TMP/err" || RC=$?
   check "nested sandbox-exec failure reports sandbox probe failure" \
     eval '[ "$RC" -eq 1 ] && grep -q "^FAIL  reader.sb sandbox probe:.*sandbox_apply: Operation not permitted" "$TMP/out" && grep -q "trusted-home-config only" "$TMP/out"'
-elif [ "$(uname)" != Darwin ]; then
+elif [ "$(uname)" = Linux ]; then
   mkdir -p "$TMP/doc-lin/.config/ds-worker" && printf 'DS_WORKER_SANDBOX=on\n' >"$TMP/doc-lin/.config/ds-worker/config"
-  TEST_REAL_HOME="$TMP/doc-lin" NODE_OPTIONS="--require=$THOOK" "$DOC" --offline >"$TMP/out" 2>"$TMP/err"; RC=$?
-  check "DS_WORKER_SANDBOX=on reports macOS sandbox-exec requirement off-macOS" \
-    eval '[ "$RC" -eq 1 ] && grep -q "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)" "$TMP/out"'
+  if command -v bwrap >/dev/null 2>&1 && bwrap --unshare-user --unshare-pid --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc -- /usr/bin/true 2>/dev/null; then
+    TEST_REAL_HOME="$TMP/doc-lin" NODE_OPTIONS="--require=$THOOK" "$DOC" --offline >"$TMP/out" 2>"$TMP/err"; RC=$?
+    check "Linux v3 bwrap sandbox probes pass" \
+      eval '[ "$RC" -eq 0 ] && grep -q "^ok    reader (bwrap) sandbox probe" "$TMP/out" && grep -q "^ok    worker (bwrap) sandbox probe" "$TMP/out" && grep -q "^ok    helper (bwrap) sandbox probe" "$TMP/out"'
+  else
+    TEST_REAL_HOME="$TMP/doc-lin" NODE_OPTIONS="--require=$THOOK" "$DOC" --offline >"$TMP/out" 2>"$TMP/err"; RC=$?
+    check "Linux DS_WORKER_SANDBOX=on reports actionable bwrap error when unavailable" \
+      eval '[ "$RC" -eq 1 ] && grep -qi "bwrap\|bubblewrap" "$TMP/out"'
+  fi
 fi
 
 # ---- Default GET /models ----

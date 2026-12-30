@@ -418,3 +418,31 @@ after `apply`, outside the sandbox.
   file is tracked, so a tracked file under an ignored folder (force-added `dist/`) is
   listed in `ignored` and not applied. It is listed, so nothing is hidden; apply it by
   hand.
+
+## Linux and WSL2 sandbox (`bwrap`)
+
+On Linux and WSL2, setting `DS_WORKER_SANDBOX=on` in `~/.config/ds-worker/config`
+enables the bubblewrap (`bwrap`) OS sandbox backend (`result.sandbox = "v3-bwrap"`).
+The default on Linux remains `off` unless explicitly enabled in trusted home config;
+`ds-doctor --offline` probes `reader (bwrap)`, `worker (bwrap)`, and `helper (bwrap)`
+when enabled, and prints an informational hint when `bwrap` is on `PATH` while off.
+
+- **Default-deny filesystem layout**: `bwrap` mounts explicit read-only system roots
+  (`/usr`, `/etc`, and adaptive `--symlink` or `--ro-bind` for `/bin`, `/sbin`, `/lib`,
+  `/lib64`), minimal `/dev`, private `/proc`, private `--tmpfs /tmp`, derived
+  user-space toolchains (read-only), trusted runner files (read-only), and role-scoped
+  binds (`reader`: read-only `work` and `fakeHome`; `worker`: read-write `work`, `tmp`,
+  and `fakeHome`; `helper`: read-write `runDir`), followed by `--remount-ro /`. Host
+  `$HOME`, sibling runs, `base/`, and `private.git/` are hidden (`ENOENT`) and writes
+  outside allowed binds fail with `EROFS`.
+- **Namespace and network isolation**: Every profile runs with `--die-with-parent`,
+  `--new-session`, `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`,
+  `--unshare-cgroup-try`, `--unshare-net`, and `--clearenv`. Because `--unshare-net`
+  creates a private network namespace, external network and host `127.0.0.1` are
+  unreachable while in-sandbox loopback tests can still bind and connect to their own
+  ephemeral `127.0.0.1` ports.
+- **Troubleshooting**: If `bwrap` is missing, install `bubblewrap` (for example
+  `sudo apt install bubblewrap`). On Ubuntu 24.04+ hosts where
+  `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged user namespaces,
+  install or enable the `bubblewrap` AppArmor profile, or set `DS_WORKER_SANDBOX=off`
+  in `~/.config/ds-worker/config`.

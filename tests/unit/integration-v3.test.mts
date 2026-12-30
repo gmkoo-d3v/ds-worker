@@ -450,21 +450,26 @@ test("an unconfirmed helper blocks apply, GC respects its lock and quarantines r
   const spawn = cp.spawn;
   const sync = cp.spawnSync;
   const darwin = process.platform === "darwin";
+  const linux = process.platform === "linux";
+  const supported = darwin || linux;
+  const isLauncher = (file: string): boolean => darwin ? file === "/usr/bin/sandbox-exec" : (file === "bwrap" || file.endsWith("/bwrap"));
   const child = t.mock.method(cp, "spawn", (file: string, _args: string[], opts: cp.SpawnOptions) => {
-    assert.equal(file, "/usr/bin/sandbox-exec");
+    assert.equal(isLauncher(file), true, `unexpected launcher: ${file}`);
     return spawn(process.execPath, ["-e", "process.stdin.resume()"], opts);
   });
   const probe = t.mock.method(cp, "spawnSync", (file: string, args: string[], opts: cp.SpawnSyncOptions) => {
     if (file === "perl" || file === "ps") return { status: 0, stdout: "42 1 42 -1 S Thu Dec 10 10:00:00 2026\n?\n" };
-    if (file === "/usr/bin/sandbox-exec") return { status: 71, stderr: Buffer.from("sandbox-exec: refused") };
+    if (isLauncher(file)) {
+      return darwin
+        ? { status: 71, stderr: Buffer.from("sandbox-exec: refused") }
+        : { status: 1, stderr: Buffer.from("bwrap: refused") };
+    }
     return sync(file, args, opts);
   });
   syncBuiltinESMExports();
   try {
-    // Linux has no Seatbelt launcher. Replay the same failed helper result
-    // there, still exercising the real result validator, apply and GC.
     let failure = new HelperSweepError("capture-b", [999999]);
-    if (darwin) {
+    if (supported) {
       await assert.rejects(runHelperInSandbox(ctx, "capture-b", {}), (e) => {
         assert.ok(e instanceof HelperSweepError);
         assert.ok(e.survivors.length > 0);
@@ -491,9 +496,9 @@ test("an unconfirmed helper blocks apply, GC respects its lock and quarantines r
       release();
     }
     const result = gc();
-    if (darwin) {
+    if (supported) {
       assert.deepEqual(result.deleted, []);
-      assert.match(result.errors[0]!.reason, /sandbox-exec: refused/);
+      assert.match(result.errors[0]!.reason, darwin ? /sandbox-exec: refused/ : /bwrap: refused/);
       const quarantined = result.errors[0]!.path;
       assert.match(quarantined, /\/\.gc-/);
       assert.ok(existsSync(join(quarantined, "work")));

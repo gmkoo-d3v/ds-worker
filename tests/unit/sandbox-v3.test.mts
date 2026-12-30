@@ -6,11 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ToolchainRefusalError,
+  buildBwrapSandboxCommand,
   buildSanitizedPath,
+  buildSeatbeltSandboxCommand,
   buildV3SandboxCommand,
   deriveToolchains,
   escapeSbplString,
+  isOsSandboxSupportedPlatform,
+  launchRefusal,
   loadV3Profile,
+  sandboxBackendForPlatform,
   userSecretDenyPaths,
 } from "../../src/sandbox.mts";
 
@@ -81,9 +86,8 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
     const nvmTc = deriveToolchains({ stateDir, execPath: nvmNode, envPath: "/usr/bin:/bin", platform: "darwin" });
     assert.ok(nvmTc.extraRoots.includes(nvmRoot));
 
-    // Linux never emits Seatbelt extra roots
     const linuxTc = deriveToolchains({ stateDir, execPath: nvmNode, envPath: "/usr/bin:/bin", platform: "linux" });
-    assert.deepEqual(linuxTc.extraRoots, []);
+    assert.ok(linuxTc.extraRoots.includes(nvmRoot));
 
     // buildSanitizedPath excludes work/tmp/fakeHome and preserves fixed/extra bins
     const workDir = join(root, "work");
@@ -101,8 +105,7 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
     assert.ok(!p.includes(workDir));
     assert.ok(p.endsWith("/usr/bin:/bin:/usr/sbin:/sbin"));
 
-    // buildV3SandboxCommand emits loopback rules ONLY when worker + verifyNetwork=loopback
-    const builtNone = buildV3SandboxCommand(["/usr/bin/true"], {
+    const builtNone = buildSeatbeltSandboxCommand(["/usr/bin/true"], {
       kind: "worker",
       stateDir,
       runDir: join(stateDir, "runs", "r1"),
@@ -115,7 +118,7 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
     assert.ok(!builtNone.profileText.includes("network-outbound"));
     assert.ok(userSecretDenyPaths().some((d) => d.endsWith("/.ssh")));
 
-    const builtLoop = buildV3SandboxCommand(["/usr/bin/true"], {
+    const builtLoop = buildSeatbeltSandboxCommand(["/usr/bin/true"], {
       kind: "worker",
       stateDir,
       runDir: join(stateDir, "runs", "r1"),
@@ -128,10 +131,8 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
     });
     assert.ok(builtLoop.profileText.includes('(allow network-outbound (remote tcp "localhost:*"))'));
 
-    // r02 regressions:
-    // 1. '$' replacement patterns in extraRoots must NOT duplicate SBPL rules or leak markers
     const trickyRoot = join(root, "dir$&p$`q$'r");
-    const builtTricky = buildV3SandboxCommand(["/usr/bin/true"], {
+    const builtTricky = buildSeatbeltSandboxCommand(["/usr/bin/true"], {
       kind: "worker",
       stateDir,
       runDir: join(stateDir, "runs", "r1"),
@@ -171,6 +172,140 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
       seatbeltActive: true,
     });
     assert.equal(symPath.includes(symExtra), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandboxCommand, launchRefusal, and path safety", () => {
+  assert.equal(sandboxBackendForPlatform("darwin"), "seatbelt");
+  assert.equal(sandboxBackendForPlatform("linux"), "bwrap");
+  assert.equal(sandboxBackendForPlatform("win32"), "none");
+  assert.equal(isOsSandboxSupportedPlatform("darwin"), true);
+  assert.equal(isOsSandboxSupportedPlatform("linux"), true);
+  assert.equal(isOsSandboxSupportedPlatform("win32"), false);
+
+  assert.equal(launchRefusal(1, "bwrap: setting up uid map: Permission denied\n", "linux"), "bwrap: setting up uid map: Permission denied");
+  assert.equal(launchRefusal(0, "bwrap: ignored\n", "linux"), null);
+  assert.equal(launchRefusal(1, "normal child stderr\n", "linux"), null);
+  assert.equal(launchRefusal(71, "sandbox-exec: refused\n", "darwin"), "sandbox-exec: refused");
+
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-bwrap-unit-")));
+  try {
+    const stateDir = join(root, "state");
+    const runDir = join(stateDir, "runs", "r1");
+    const workDir = join(runDir, "work");
+    const tmpDir = join(runDir, "tmp");
+    const fakeHome = join(runDir, "home");
+    const optNode = join(root, "opt-node");
+    const localBin = join(root, "local-bin");
+    const npmCliDir = join(optNode, "lib", "node_modules", "npm", "bin");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(join(optNode, "bin"), { recursive: true });
+    mkdirSync(npmCliDir, { recursive: true });
+    mkdirSync(localBin, { recursive: true });
+    const realNode = join(optNode, "bin", "node");
+    const realNpm = join(npmCliDir, "npm-cli.js");
+    writeFileSync(realNode, "#!/bin/sh\n");
+    writeFileSync(realNpm, "#!/bin/sh\n");
+    chmodSync(realNode, 0o755);
+    chmodSync(realNpm, 0o755);
+    symlinkSync(realNode, join(localBin, "node"));
+    symlinkSync(realNpm, join(localBin, "npm"));
+
+    const tc = deriveToolchains({
+      stateDir,
+      execPath: join(localBin, "node"),
+      envPath: `${localBin}:/usr/bin:/bin`,
+      platform: "linux",
+    });
+    assert.deepEqual(tc.extraRoots, [optNode]);
+
+    const sysOnly = deriveToolchains({
+      stateDir,
+      execPath: "/usr/bin/node",
+      envPath: "/usr/bin:/bin",
+      platform: "linux",
+    });
+    assert.deepEqual(sysOnly.extraRoots, []);
+
+    const insideState = join(stateDir, "bad-tc", "bin");
+    mkdirSync(insideState, { recursive: true });
+    const badBin = join(insideState, "node");
+    writeFileSync(badBin, "#!/bin/sh\n");
+    chmodSync(badBin, 0o755);
+    assert.throws(
+      () => deriveToolchains({ stateDir, execPath: badBin, envPath: "/usr/bin:/bin", platform: "linux" }),
+      ToolchainRefusalError,
+    );
+
+    if (process.platform === "linux" || process.platform === "darwin") {
+      const common = {
+        stateDir,
+        runDir,
+        workDir,
+        tmpDir,
+        fakeHome,
+        cwd: workDir,
+        bwrapPath: "/usr/bin/bwrap",
+        extraRoots: [optNode],
+        resolvedBins: [join(localBin, "node")],
+      };
+
+      const reader = buildBwrapSandboxCommand(["/usr/bin/true"], { ...common, kind: "reader" });
+      assert.equal(reader.command[0], "/usr/bin/bwrap");
+      assert.ok(reader.command.includes("--die-with-parent"));
+      assert.ok(reader.command.includes("--new-session"));
+      assert.ok(reader.command.includes("--unshare-pid"));
+      assert.ok(reader.command.includes("--unshare-net"));
+      assert.ok(reader.command.includes("--clearenv"));
+      const remountIdx = reader.command.indexOf("--remount-ro");
+      assert.ok(remountIdx > 0 && reader.command[remountIdx + 1] === "/");
+      const workBindIdx = reader.command.lastIndexOf(workDir);
+      assert.ok(workBindIdx > 0);
+      assert.equal(reader.command.includes("--tmpfs") && reader.command[reader.command.indexOf("--tmpfs") + 1] === stateDir, false);
+      assert.ok(reader.command.join(" ").includes(`--ro-bind ${workDir} ${workDir}`));
+      assert.ok(reader.command.join(" ").includes(`--ro-bind ${fakeHome} ${fakeHome}`));
+      assert.ok(reader.command.indexOf("--ro-bind") < remountIdx);
+      assert.ok((reader.env.PATH ?? "").includes(`${optNode}/bin`));
+      assert.equal((reader.env.PATH ?? "").includes(localBin), false);
+
+      const worker = buildBwrapSandboxCommand(["/bin/bash", "/dev/fd/3"], { ...common, kind: "worker" });
+      const workerStr = worker.command.join(" ");
+      assert.ok(workerStr.includes(`--bind ${workDir} ${workDir}`));
+      assert.ok(workerStr.includes(`--bind ${tmpDir} ${tmpDir}`));
+      assert.ok(workerStr.includes(`--bind ${fakeHome} ${fakeHome}`));
+      assert.ok(worker.command.lastIndexOf("--bind") < worker.command.indexOf("--remount-ro"));
+
+      const helper = buildBwrapSandboxCommand(["/usr/bin/node", "/opt/h.mjs"], { ...common, kind: "helper", cwd: runDir });
+      const helperStr = helper.command.join(" ");
+      assert.ok(helperStr.includes(`--bind ${runDir} ${runDir}`));
+      assert.ok(helperStr.includes(`--chdir ${runDir}`));
+
+      assert.throws(
+        () => buildBwrapSandboxCommand(["/usr/bin/true"], { ...common, kind: "reader", workDir: "/tmp/bad\npath" }),
+        ToolchainRefusalError,
+      );
+      assert.throws(
+        () => buildBwrapSandboxCommand(["/usr/bin/true"], { ...common, kind: "reader", workDir: "/tmp/bad\0path" }),
+        ToolchainRefusalError,
+      );
+    }
+
+    if (process.platform === "linux") {
+      const dispatched = buildV3SandboxCommand(["/usr/bin/true"], {
+        kind: "reader",
+        stateDir,
+        runDir,
+        workDir,
+        tmpDir,
+        fakeHome,
+        extraRoots: [],
+        resolvedBins: [],
+      });
+      assert.equal(dispatched.profileText, "");
+      assert.ok(dispatched.command.includes("--remount-ro"));
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalPath, pathsOverlap, realHome } from "./config.mts";
@@ -9,7 +9,40 @@ import { DeadlineExceeded } from "./process-watchdog.mts";
 const LAUNCHER = "/usr/bin/sandbox-exec";
 const PROBE_TIMEOUT = 10000;
 
-export function launchRefusal(status: number | null, stderr: string): string | null {
+export type SandboxBackend = "seatbelt" | "bwrap" | "none";
+
+export const FIXED_LINUX_SYSTEM_READ_ROOTS: readonly string[] = [
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/etc",
+];
+
+export function sandboxBackendForPlatform(platform: NodeJS.Platform = process.platform): SandboxBackend {
+  if (platform === "darwin") return "seatbelt";
+  if (platform === "linux") return "bwrap";
+  return "none";
+}
+
+export function isOsSandboxSupportedPlatform(platform: NodeJS.Platform = process.platform): boolean {
+  return sandboxBackendForPlatform(platform) !== "none";
+}
+
+export function resolveBwrapPath(envPath?: string): string | null {
+  return findBinaryOnPath("bwrap", envPath ?? process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin");
+}
+
+export function launchRefusal(status: number | null, stderr: string, platform: NodeJS.Platform = process.platform): string | null {
+  if (platform === "linux") {
+    if (status === 0 || status === null) return null;
+    for (const raw of stderr.split("\n")) {
+      const line = raw.replace(/\r$/, "").trim();
+      if (/^bwrap:/.test(line)) return line;
+    }
+    return null;
+  }
   if (status !== 71) return null;
   for (const raw of stderr.split("\n")) {
     const line = raw.replace(/\r$/, "").trim();
@@ -164,8 +197,9 @@ function findBinaryOnPath(name: string, pathEnv: string): string | null {
   return null;
 }
 
-function isInsideFixedRoots(p: string): boolean {
-  return FIXED_SYSTEM_READ_ROOTS.some((root) => isInsideOrEqual(p, root));
+function isInsideFixedRoots(p: string, platform: NodeJS.Platform = process.platform): boolean {
+  const roots = platform === "linux" ? FIXED_LINUX_SYSTEM_READ_ROOTS : FIXED_SYSTEM_READ_ROOTS;
+  return roots.some((root) => isInsideOrEqual(p, root));
 }
 
 function isForbiddenBroadOrSensitiveRoot(root: string, stateDir: string, activeConfigPath?: string): boolean {
@@ -209,38 +243,45 @@ export function deriveToolchains(opts: {
     if (found !== null) candidates.push(found);
   }
   const resolvedBins = [...new Set(candidates)];
-  if (platform !== "darwin") {
+  if (platform !== "darwin" && platform !== "linux") {
     return { extraRoots: [], resolvedBins };
   }
 
-  const extraRoots = new Set<string>();
+  const rawRoots = new Set<string>();
+  const nmMarker = `${sep}lib${sep}node_modules${sep}`;
   for (const bin of resolvedBins) {
     const realBin = safeRealpath(bin);
-    // Short-circuit: if BOTH resolved path and realpath are inside fixed system roots,
-    // skip ascension so we never widen /opt/homebrew/Cellar/git/<ver> to /opt/homebrew.
-    if (isInsideFixedRoots(bin) && isInsideFixedRoots(realBin)) {
+    if (isInsideFixedRoots(bin, platform) && isInsideFixedRoots(realBin, platform)) {
       continue;
     }
-    const startDir = dirname(realBin);
+    const nmIdx = realBin.indexOf(nmMarker);
     let picked: string | null = null;
-    if (existsSync(join(startDir, "lib"))) {
-      picked = startDir;
-    } else if (startDir.endsWith(`${sep}bin`)) {
-      const parent = dirname(startDir);
-      if (existsSync(join(parent, "lib"))) picked = parent;
-      else picked = startDir;
+    if (nmIdx > 0) {
+      picked = realBin.slice(0, nmIdx);
     } else {
-      picked = startDir;
+      const startDir = dirname(realBin);
+      if (existsSync(join(startDir, "lib"))) {
+        picked = startDir;
+      } else if (startDir.endsWith(`${sep}bin`)) {
+        const parent = dirname(startDir);
+        if (existsSync(join(parent, "lib"))) picked = parent;
+        else picked = startDir;
+      } else {
+        picked = startDir;
+      }
     }
-    if (picked === null || isInsideFixedRoots(picked)) continue;
+    if (picked === null || isInsideFixedRoots(picked, platform)) continue;
     if (isForbiddenBroadOrSensitiveRoot(picked, opts.stateDir, opts.activeConfigPath)) {
       throw new ToolchainRefusalError(
         `refusing derived TOOLCHAIN root '${picked}' for '${bin}': overlaps broad or sensitive directory`,
       );
     }
-    extraRoots.add(picked);
+    rawRoots.add(picked);
   }
-  return { extraRoots: [...extraRoots], resolvedBins };
+  const deduped = [...rawRoots].filter((root) =>
+    ![...rawRoots].some((other) => foldPath(other) !== foldPath(root) && isInsideOrEqual(root, other)),
+  );
+  return { extraRoots: deduped, resolvedBins };
 }
 
 export function buildSanitizedPath(opts: {
@@ -251,7 +292,9 @@ export function buildSanitizedPath(opts: {
   tmpDir?: string;
   fakeHome?: string;
   seatbeltActive: boolean;
+  platform?: NodeJS.Platform;
 }): string {
+  const platform = opts.platform ?? process.platform;
   const out: string[] = [];
   const seen = new Set<string>();
   const home = realHome();
@@ -272,7 +315,7 @@ export function buildSanitizedPath(opts: {
       if (home !== "" && dir === home) return;
       if (homeCan !== "" && can === homeCan) return;
       if (opts.seatbeltActive) {
-        const okFixed = isInsideFixedRoots(dir) && isInsideFixedRoots(can);
+        const okFixed = isInsideFixedRoots(dir, platform) && isInsideFixedRoots(can, platform);
         const okExtra = opts.extraRoots.some((r) => isInsideOrEqual(can, r) && isInsideOrEqual(dir, r));
         if (!okFixed && !okExtra) return;
       }
@@ -355,6 +398,7 @@ export type V3SandboxOptions = {
   workDir?: string;
   tmpDir?: string;
   fakeHome: string;
+  cwd?: string;
   shimsDir?: string;
   mktempShim?: string;
   stagedScript?: string;
@@ -365,7 +409,125 @@ export type V3SandboxOptions = {
   verifyNetwork?: "none" | "loopback";
 };
 
-export function buildV3SandboxCommand(
+const BWRAP_PATH_BAD_RE = /[\0\r\n]/;
+
+function validateBwrapPath(value: string, label: string): string {
+  if (!value || !value.startsWith("/") || BWRAP_PATH_BAD_RE.test(value)) {
+    throw new ToolchainRefusalError(`bwrap ${label} must be a safe absolute path`);
+  }
+  return value;
+}
+
+export function buildBwrapSandboxCommand(
+  command: string[],
+  opts: V3SandboxOptions & { bwrapPath?: string; cwd?: string },
+): { command: string[]; profileText: string; env: Record<string, string> } {
+  const bwrapBin = opts.bwrapPath ?? resolveBwrapPath() ?? "/usr/bin/bwrap";
+  const stateReal = validateBwrapPath(safeRealpath(opts.stateDir), "stateDir");
+  const runReal = validateBwrapPath(safeRealpath(opts.runDir), "runDir");
+  const workReal = validateBwrapPath(opts.workDir ? safeRealpath(opts.workDir) : runReal, "workDir");
+  const tmpReal = validateBwrapPath(opts.tmpDir ? safeRealpath(opts.tmpDir) : join(runReal, "tmp"), "tmpDir");
+  const fakeHomeReal = validateBwrapPath(safeRealpath(opts.fakeHome), "fakeHome");
+  const cwdReal = validateBwrapPath(
+    opts.cwd ? safeRealpath(opts.cwd) : (opts.kind === "helper" ? runReal : workReal),
+    "cwd",
+  );
+  const tc = opts.extraRoots !== undefined && opts.resolvedBins !== undefined
+    ? { extraRoots: opts.extraRoots, resolvedBins: opts.resolvedBins }
+    : deriveToolchains({ stateDir: stateReal, activeConfigPath: opts.activeConfigPath, platform: "linux" });
+
+  const extraRoots = [...new Set(tc.extraRoots.map((r) => validateBwrapPath(safeRealpath(r), "extraRoot")))];
+  const trustedFiles = [...new Set((opts.trustedCodeFiles ?? []).map((f) => validateBwrapPath(safeRealpath(f), "trustedCodeFile")))];
+
+  const pathValue = buildSanitizedPath({
+    resolvedBins: tc.resolvedBins,
+    extraRoots,
+    workDir: workReal,
+    tmpDir: tmpReal,
+    fakeHome: fakeHomeReal,
+    seatbeltActive: true,
+    platform: "linux",
+  });
+
+  const env: Record<string, string> = {
+    PATH: pathValue,
+    HOME: fakeHomeReal,
+    XDG_CONFIG_HOME: join(fakeHomeReal, ".config"),
+    TMPDIR: opts.kind === "reader" ? fakeHomeReal : tmpReal,
+    LANG: process.env.LANG || "C.UTF-8",
+    GIT_CONFIG_NOSYSTEM: "1",
+    OPENSSL_CONF: "/dev/null",
+    ...(opts.kind === "worker"
+      ? {
+          XDG_CACHE_HOME: join(tmpReal, "cache"),
+          npm_config_cache: join(tmpReal, "npm-cache"),
+        }
+      : {}),
+  };
+
+  const args: string[] = [
+    "--die-with-parent",
+    "--new-session",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--unshare-cgroup-try",
+    "--unshare-net",
+    "--ro-bind", "/usr", "/usr",
+  ];
+
+  for (const sysPath of ["/bin", "/sbin", "/lib", "/lib64"]) {
+    if (process.platform === "linux") {
+      try {
+        const st = lstatSync(sysPath);
+        if (st.isSymbolicLink()) {
+          args.push("--symlink", readlinkSync(sysPath, "utf8"), sysPath);
+        } else if (st.isDirectory()) {
+          args.push("--ro-bind", sysPath, sysPath);
+        }
+      } catch {}
+    } else {
+      args.push("--symlink", `usr${sysPath}`, sysPath);
+    }
+  }
+
+  args.push(
+    "--ro-bind", "/etc", "/etc",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--tmpfs", "/tmp",
+  );
+
+  for (const r of extraRoots) {
+    args.push("--ro-bind", r, r);
+  }
+  for (const f of trustedFiles) {
+    args.push("--ro-bind", f, f);
+  }
+
+  if (opts.kind === "reader") {
+    args.push("--ro-bind", workReal, workReal);
+    args.push("--ro-bind", fakeHomeReal, fakeHomeReal);
+  } else if (opts.kind === "worker") {
+    args.push("--bind", workReal, workReal);
+    args.push("--bind", tmpReal, tmpReal);
+    args.push("--bind", fakeHomeReal, fakeHomeReal);
+  } else {
+    args.push("--bind", runReal, runReal);
+  }
+
+  args.push("--remount-ro", "/");
+  args.push("--chdir", cwdReal);
+  args.push("--clearenv");
+  for (const [k, v] of Object.entries({ ...env, PWD: cwdReal })) {
+    args.push("--setenv", k, v);
+  }
+  args.push("--", ...command);
+
+  return { command: [bwrapBin, ...args], profileText: "", env };
+}
+
+export function buildSeatbeltSandboxCommand(
   command: string[],
   opts: V3SandboxOptions,
 ): { command: string[]; profileText: string; env: Record<string, string> } {
@@ -494,13 +656,33 @@ export function buildV3SandboxCommand(
   return { command: cmd, profileText, env };
 }
 
+export function buildV3SandboxCommand(
+  command: string[],
+  opts: V3SandboxOptions,
+): { command: string[]; profileText: string; env: Record<string, string> } {
+  if (sandboxBackendForPlatform(process.platform) === "bwrap") {
+    return buildBwrapSandboxCommand(command, opts);
+  }
+  return buildSeatbeltSandboxCommand(command, opts);
+}
+
+const BWRAP_INSTALL_HINT = "DS_WORKER_SANDBOX=on on Linux requires bubblewrap (bwrap); install it (e.g. sudo apt install bubblewrap) or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config";
+
 export function v3SandboxProblem(
   opts: V3SandboxOptions,
   deadlineMs?: number,
 ): string | null {
+  const backend = sandboxBackendForPlatform(process.platform);
+  if (backend === "none") {
+    return "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)";
+  }
+  if (backend === "bwrap" && resolveBwrapPath() === null) {
+    return BWRAP_INSTALL_HINT;
+  }
+  const probeBin = backend === "bwrap" && !existsSync("/usr/bin/true") ? "/bin/true" : "/usr/bin/true";
   let built: { command: string[]; profileText: string; env: Record<string, string> };
   try {
-    built = buildV3SandboxCommand(["/usr/bin/true"], opts);
+    built = buildV3SandboxCommand([probeBin], opts);
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -511,21 +693,28 @@ export function v3SandboxProblem(
     timeout = Math.max(1, Math.min(PROBE_TIMEOUT, Math.floor(left)));
   }
   const check = spawnSync(built.command[0] ?? "", built.command.slice(1), {
-    env: { ...built.env, PWD: opts.workDir ?? opts.runDir },
+    env: { ...built.env, PWD: opts.cwd ?? opts.workDir ?? opts.runDir },
     encoding: "utf8",
     maxBuffer: Infinity,
     timeout,
     killSignal: "SIGKILL",
   });
   const code = (check.error as NodeJS.ErrnoException | undefined)?.code;
-  const refused = launchRefusal(check.status, check.stderr ?? "");
-  if (refused !== null) return refused;
+  const refused = launchRefusal(check.status, check.stderr ?? "", process.platform);
+  if (refused !== null) {
+    if (backend === "bwrap" && /uid map|userns|namespace|permission denied|operation not permitted/i.test(refused)) {
+      return `${refused} (check /proc/sys/kernel/apparmor_restrict_unprivileged_userns or install the bubblewrap AppArmor profile, or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config)`;
+    }
+    return refused;
+  }
   if (deadlineMs !== undefined && Number.isFinite(deadlineMs) && performance.now() >= deadlineMs) {
     throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
   }
   if (check.status === 0) return null;
   if (code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
-  if (code === "ENOENT" && process.platform !== "darwin") return "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)";
+  if (code === "ENOENT") {
+    return backend === "bwrap" ? BWRAP_INSTALL_HINT : "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)";
+  }
   const first = (check.stderr ?? "").split("\n")[0] ?? "";
   return first !== "" ? first : `exit ${check.status ?? 127}`;
 }
