@@ -567,6 +567,26 @@ EFF_SEC_RC=$?
 set -e
 [ "$EFF_SEC_RC" -eq 2 ] || fail "direct --effort secret exited $EFF_SEC_RC (expected 2)"
 ! grep -q "sk-live-secret1234567890" <<<"$EFF_SEC_OUT" || fail "direct --effort echoed unredacted secret: $EFF_SEC_OUT"
-pass "CLI --effort accepts none, rejects invalid values, and redacts credential patterns"
+set +e
+EFF_PAD_OUT="$(node "$WORKER" direct --effort " NONE " --json --quiet "hi" 2>&1)"
+EFF_PAD_RC=$?
+set -e
+[ "$EFF_PAD_RC" -eq 0 ] || fail "direct --effort ' NONE ' exited $EFF_PAD_RC: $EFF_PAD_OUT"
+set +e
+EFF_WS_OUT="$(DS_EFFORT=max node "$WORKER" direct --effort "   " --json --quiet "hi" 2>&1)"
+EFF_WS_RC=$?
+set -e
+[ "$EFF_WS_RC" -eq 2 ] || fail "direct --effort '   ' exited $EFF_WS_RC (expected 2): $EFF_WS_OUT"
+set +e
+VAR_WS_OUT="$(DS_EFFORT=max node "$WORKER" direct --variant "   " --json --quiet "hi" 2>&1)"
+VAR_WS_RC=$?
+set -e
+[ "$VAR_WS_RC" -eq 2 ] || fail "direct --variant '   ' exited $VAR_WS_RC (expected 2): $VAR_WS_OUT"
+set +e
+ENV_WS_OUT="$(DS_EFFORT=max DS_DIRECT_EFFORT="   " node "$WORKER" direct --json --quiet "hi" 2>&1)"
+ENV_WS_RC=$?
+set -e
+[ "$ENV_WS_RC" -eq 2 ] || fail "DS_DIRECT_EFFORT='   ' exited $ENV_WS_RC (expected 2): $ENV_WS_OUT"
+pass "CLI --effort accepts none, rejects invalid/whitespace-only values, and redacts credential patterns"
 
 printf 'ALL v3 CLI checks passed\n'

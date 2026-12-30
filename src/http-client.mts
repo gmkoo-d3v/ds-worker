@@ -520,14 +520,14 @@ function matchesReasoningEffortMessage(rawMessage: string): boolean {
 
   // 1. Explicit reasoning_effort / reasoning.effort / "reasoning effort" reference.
   const explicitEffort = String.raw`(?<![a-z0-9_.-])(?:reasoning[._]effort|reasoning\s+effort)${PARAM_END_BOUNDARY}`;
-  const beforeExplicit = String.raw`\b${EFFORT_REASON_WORDS}\b[^.\n]{0,80}${explicitEffort}`;
-  const afterExplicit = String.raw`${explicitEffort}[^.\n]{0,80}\b${EFFORT_REASON_WORDS}\b`;
+  const beforeExplicit = String.raw`\b${EFFORT_REASON_WORDS}\b[^.;\n]{0,80}${explicitEffort}`;
+  const afterExplicit = String.raw`${explicitEffort}[^.;\n]{0,80}\b${EFFORT_REASON_WORDS}\b`;
   if (new RegExp(`${beforeExplicit}|${afterExplicit}`, "i").test(cleanMessage)) return true;
 
   // 2. Quoted 'effort' / "effort" / `effort` parameter key (excludes hyphenated model names like 'best-effort-7b').
   const quotedEffort = String.raw`["'\`]effort["'\`]`;
-  const beforeQuoted = String.raw`\b${EFFORT_REASON_WORDS}\b[^.\n]{0,60}${quotedEffort}`;
-  const afterQuoted = String.raw`${quotedEffort}[^.\n]{0,60}\b${EFFORT_REASON_WORDS}\b`;
+  const beforeQuoted = String.raw`\b${EFFORT_REASON_WORDS}\b[^.;\n]{0,60}${quotedEffort}`;
+  const afterQuoted = String.raw`${quotedEffort}[^.;\n]{0,60}\b${EFFORT_REASON_WORDS}\b`;
   if (new RegExp(`${beforeQuoted}|${afterQuoted}`, "i").test(rawMessage)) return true;
 
   // 3. Unquoted `effort` only when directly framed as a parameter/option/level/value (never "best effort" or "best-effort-7b").

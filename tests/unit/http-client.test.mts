@@ -2854,3 +2854,29 @@ test("chat and responses transmit none..max reasoning_effort cleanly and fall ba
   assert.equal(seen[1]!.body.reasoning_effort, "high");
   assert.equal("reasoning_effort" in seen[2]!.body, false);
 });
+
+test("semicolon-separated model error mentioning supported effort does not trigger xhigh retry or omit", async (t) => {
+  const base = "http://127.0.0.1:8000/v1";
+  const msg = [{ role: "user" as const, content: "hi" }];
+  for (const wire of ["chat", "responses"] as const) {
+    const field = wire === "chat" ? "reasoning_effort" : "reasoning.effort";
+    for (const status of [400, 422]) {
+      const seen: string[] = [];
+      t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seen.push(String(body.reasoning_effort ?? (body.reasoning as { effort?: string } | undefined)?.effort ?? "OMIT"));
+        return Response.json(
+          { error: { message: `Invalid model ID; ${field} is supported.` } },
+          { status },
+        );
+      });
+      await assert.rejects(
+        () => wire === "chat"
+          ? callChatCompletions({ endpoint: base, model: "m", effort: "xhigh", messages: msg })
+          : callResponses({ endpoint: base, model: "m", effort: "xhigh", input: "hi" }),
+        (err: unknown) => err instanceof HttpClientError && err.status === status,
+      );
+      assert.deepEqual(seen, ["xhigh"], `${wire} ${status}`);
+    }
+  }
+});

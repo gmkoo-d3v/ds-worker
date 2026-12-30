@@ -826,8 +826,8 @@ function checkNoCtrl(label: string, value: string): void {
 
 export function normalizeEffort(label: string, raw: string): string {
   checkNoCtrl(label, raw);
+  if (raw === "") return "";
   const trimmed = raw.trim().toLowerCase();
-  if (trimmed === "") return "";
   if (!VALID_EFFORT_VALUES.has(trimmed)) {
     throw new ConfigError(`invalid ${label} '${raw}' (expected none|low|medium|high|max|off|minimal|xhigh)`);
   }

@@ -905,6 +905,15 @@ test("resolveRoleConfig accepts full none..max effort ladder and legacy aliases 
     assert.throws(() => resolveRoleConfig("worker", snap, { effort: "ultra" }, {}), ConfigError);
     assert.throws(() => resolveRoleConfig("worker", snap, {}, { DS_EFFORT: "extreme" }), ConfigError);
     assert.throws(() => resolveRoleConfig("worker", snap, {}, { DS_WORKER_EFFORT: "bogus" }), ConfigError);
+    assert.equal(normalizeEffort("DS_EFFORT", ""), "");
+    assert.equal(normalizeEffort("DS_EFFORT", " NONE "), "none");
+    assert.throws(() => normalizeEffort("DS_EFFORT", "   "), ConfigError);
+    assert.throws(() => normalizeEffort("DS_EFFORT", "high\r"), ConfigError);
+    assert.equal(resolveRoleConfig("direct", snap, { effort: " NONE " }, { DS_EFFORT: "max" }).effort, "none");
+    assert.throws(() => resolveRoleConfig("direct", snap, { effort: "   " }, { DS_EFFORT: "max" }), ConfigError);
+    assert.throws(() => resolveRoleConfig("direct", snap, { variant: "   " }, { DS_EFFORT: "max" }), ConfigError);
+    assert.throws(() => resolveRoleConfig("direct", snap, {}, { DS_EFFORT: "max", DS_DIRECT_EFFORT: "   " }), ConfigError);
+    assert.throws(() => resolveRoleConfig("direct", snap, {}, { DS_EFFORT: "max", DS_DIRECT_EFFORT: "high\r" }), ConfigError);
   } finally {
     rmSync(cfg.dir, { recursive: true, force: true });
   }

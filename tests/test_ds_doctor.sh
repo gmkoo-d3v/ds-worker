@@ -296,6 +296,12 @@ check "effort ladder: invalid DS_EFFORT fails validation" eval '[ "$RC" -eq 1 ] 
 DS_WORKER_EFFORT=bogus run --config
 check "effort ladder: invalid DS_WORKER_EFFORT fails validation" eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_WORKER_EFFORT invalid" "$TMP/out"'
 
+DS_DIRECT_EFFORT="   " run --config
+check "effort ladder: whitespace-only DS_DIRECT_EFFORT fails validation" eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_DIRECT_EFFORT invalid" "$TMP/out"'
+
+DS_DIRECT_EFFORT=$'high\r' run --config
+check "effort ladder: trailing CR DS_DIRECT_EFFORT fails validation" eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_DIRECT_EFFORT invalid" "$TMP/out"'
+
 # ---- Sol #5 (query-routed dedup) & Sol #9 (empty Chat / tool_calls Chat live probe rejection) ----
 P57_URL_FILE="$TMP/p57-doc-url"
 P57_MODE_FILE="$TMP/p57-doc-mode"
