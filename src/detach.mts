@@ -187,6 +187,7 @@ export type SpawnDetachedParams = {
   failOnVerdict: boolean;
   jsonMode: boolean;
   apiKeyEnv?: string;
+  blockProjectSecrets?: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
 };
@@ -423,6 +424,7 @@ export function allocateDetachedRunDir(
     jsonMode?: boolean;
     scriptPath?: string;
     apiKeyEnv?: string;
+    blockProjectSecrets?: boolean;
   },
 ): { run: string; runDir: string } {
   let runsDir: string;
@@ -474,6 +476,7 @@ export function allocateDetachedRunDir(
       stderr_log: join(runDir, "detached.stderr.log"),
       ...(opts?.scriptPath !== undefined && opts.scriptPath !== "" ? { script_path: opts.scriptPath } : {}),
       ...(opts?.apiKeyEnv !== undefined && SAFE_ENV_NAME_RE.test(opts.apiKeyEnv) ? { api_key_env: opts.apiKeyEnv } : {}),
+      ...(typeof opts?.blockProjectSecrets === "boolean" ? { block_project_secrets: opts.blockProjectSecrets } : {}),
     });
     return { run, runDir };
   }
@@ -551,6 +554,7 @@ export async function spawnDetachedRun(params: SpawnDetachedParams): Promise<Det
     failOnVerdict,
     jsonMode,
     apiKeyEnv,
+    blockProjectSecrets,
     cwd,
     env,
   } = params;
@@ -661,6 +665,7 @@ export async function spawnDetachedRun(params: SpawnDetachedParams): Promise<Det
       stderr_log: stderrLog,
       ...(entryScript !== "" ? { script_path: entryScript } : {}),
       ...(apiKeyEnv !== undefined && SAFE_ENV_NAME_RE.test(apiKeyEnv) ? { api_key_env: apiKeyEnv } : {}),
+      ...(typeof blockProjectSecrets === "boolean" ? { block_project_secrets: blockProjectSecrets } : {}),
     };
 
     // Write detached.json BEFORE closing child.stdin so the child cannot finish

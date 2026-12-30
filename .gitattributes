@@ -1,0 +1,2 @@
+src/*.mts text eol=lf
+skills/worker/lib/*.mjs text eol=lf

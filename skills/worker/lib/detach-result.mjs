@@ -414,6 +414,9 @@ export function readDetachedMetaDetailed(runDir, expectedRun = basename(runDir))
         if (typeof obj.api_key_env === "string" && SAFE_ENV_NAME_RE.test(obj.api_key_env)) {
             meta.api_key_env = obj.api_key_env;
         }
+        if (typeof obj.block_project_secrets === "boolean") {
+            meta.block_project_secrets = obj.block_project_secrets;
+        }
         if (typeof obj.exit === "number" && Number.isInteger(obj.exit))
             meta.exit = obj.exit;
         if (typeof obj.outcome === "string")

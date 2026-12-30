@@ -7,7 +7,7 @@ import { RefusalError, estimateTokens, loadAttachmentsNoFollow, runAgentLoop } f
 import { LockHeldError, applyNamed, lock, promoteStagedResultFile, readJsonResultFile, readLifecycleDetailed, readValidStagedResult, writeLifecycle } from "./apply.mjs";
 import { fold } from "./capture.mjs";
 import { buildRedactor, canonicalPath, collectSecretValues, configPath, detectLegacyV2Config, normalizeEffort, overlapsPi, pathsOverlap, protectedPaths, readConfigSnapshot, realHome, redactJsonValue, resolveAllowDotenv, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, shouldBlockProjectSecrets, verifyNetworkPolicy, } from "./config.mjs";
-import { DEFAULT_PROGRESS_INTERVAL_SEC, DetachRefusalError, RESULT_MAX_BYTES, STAGED_RESULT_FILENAME, allocateDetachedRunDir, isSafeRunId, resolveDetachedRunDir, runCancel, runStatus, runWait, serializeBoundedResultJson, spawnDetachedRun, startProgressHeartbeat, updateDetachedCompleted, } from "./detach.mjs";
+import { DEFAULT_PROGRESS_INTERVAL_SEC, DetachRefusalError, RESULT_MAX_BYTES, STAGED_RESULT_FILENAME, allocateDetachedRunDir, isSafeRunId, readDetachedMeta, resolveDetachedRunDir, runCancel, runStatus, runWait, serializeBoundedResultJson, spawnDetachedRun, startProgressHeartbeat, updateDetachedCompleted, } from "./detach.mjs";
 import { DEFAULT_GC_TTL_MS, parseDurationMs, runGc } from "./gc.mjs";
 import { HelperLaunchRefusal, HelperSweepError, removeRunInHelperSandboxSync, runBashInHands, runHelperInSandbox } from "./hands.mjs";
 import { deserializeCapture, serializeCapture } from "./helper-runner.mjs";
@@ -697,7 +697,7 @@ function prepareRunIntoExisting(runDir, stateDir, dir, protectedExtra, deadlineM
         cwd: join(work, staged.prefix),
     };
 }
-function validateRunInputs(options, stateDir, snapshot, policy) {
+function validateRunInputs(options, stateDir, snapshot, policy, expectedBlockProjectSecrets) {
     if (snapshot.error !== null) {
         throw new Refusal(activeRedact(snapshot.error), 2);
     }
@@ -750,6 +750,9 @@ function validateRunInputs(options, stateDir, snapshot, policy) {
         throw new Refusal(redact(error instanceof Error ? error.message : String(error)), 2);
     }
     const blockProjectSecrets = shouldBlockProjectSecrets(allowDotenvPolicy, validatedEp.loopback);
+    if (expectedBlockProjectSecrets !== undefined && blockProjectSecrets !== expectedBlockProjectSecrets) {
+        throw new Refusal(`DS_ALLOW_DOTENV secret-file policy drifted during detached launch (parent=${expectedBlockProjectSecrets ? "block" : "allow"}, child=${blockProjectSecrets ? "block" : "allow"}); re-run with stable configuration`, 2);
+    }
     if (blockProjectSecrets) {
         for (const file of options.files) {
             let realFile = file;
@@ -1767,7 +1770,31 @@ async function main() {
             throw new Refusal(`${where} overlaps protected path (${denied})`);
         }
     }
-    const validated = validateRunInputs(options, stateDir, snapshot, policy);
+    let detachedRunDir = null;
+    let expectedBlockProjectSecrets;
+    if (options.internalDetachedRun !== null) {
+        const resolvedDetached = resolveDetachedRunDir(stateDir, options.internalDetachedRun, base);
+        if (existsSync(join(resolvedDetached.runDir, "result.json"))
+            || existsSync(join(resolvedDetached.runDir, STAGED_RESULT_FILENAME))
+            || existsSync(join(resolvedDetached.runDir, "work"))) {
+            throw new Refusal(`detached run directory '${resolvedDetached.run}' is already populated`, 2);
+        }
+        detachedRunDir = resolvedDetached.runDir;
+        activeDetachedContext = {
+            runDir: detachedRunDir,
+            run: resolvedDetached.run,
+            role: options.role,
+            dir: options.dir,
+            failOnVerdict: options.failOnVerdict,
+            jsonMode: options.json,
+        };
+        const existingMeta = readDetachedMeta(detachedRunDir, resolvedDetached.run);
+        if (typeof existingMeta?.block_project_secrets === "boolean") {
+            expectedBlockProjectSecrets = existingMeta.block_project_secrets;
+        }
+        writeLifecycle(detachedRunDir, "active");
+    }
+    const validated = validateRunInputs(options, stateDir, snapshot, policy, expectedBlockProjectSecrets);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     if (options.detach) {
         const apiKeyEnvMeta = options.apiKeyEnv || validated.resolved.apiKeyEnv || undefined;
@@ -1777,6 +1804,7 @@ async function main() {
             jsonMode: options.json,
             scriptPath: DS_WORKER_ENTRY,
             apiKeyEnv: apiKeyEnvMeta,
+            blockProjectSecrets: validated.blockProjectSecrets,
         });
         const safeArgs = buildDetachedChildArgs(options, run);
         const meta = await spawnDetachedRun({
@@ -1790,6 +1818,7 @@ async function main() {
             failOnVerdict: options.failOnVerdict,
             jsonMode: options.json,
             apiKeyEnv: apiKeyEnvMeta,
+            blockProjectSecrets: validated.blockProjectSecrets,
             cwd: process.cwd(),
             env: process.env,
         });
@@ -1816,25 +1845,6 @@ async function main() {
         }
         process.exitCode = 0;
         return;
-    }
-    let detachedRunDir = null;
-    if (options.internalDetachedRun !== null) {
-        const resolvedDetached = resolveDetachedRunDir(stateDir, options.internalDetachedRun, base);
-        if (existsSync(join(resolvedDetached.runDir, "result.json"))
-            || existsSync(join(resolvedDetached.runDir, STAGED_RESULT_FILENAME))
-            || existsSync(join(resolvedDetached.runDir, "work"))) {
-            throw new Refusal(`detached run directory '${resolvedDetached.run}' is already populated`, 2);
-        }
-        detachedRunDir = resolvedDetached.runDir;
-        activeDetachedContext = {
-            runDir: detachedRunDir,
-            run: resolvedDetached.run,
-            role: options.role,
-            dir: options.dir,
-            failOnVerdict: options.failOnVerdict,
-            jsonMode: options.json,
-        };
-        writeLifecycle(detachedRunDir, "active");
     }
     if (policy.value === "off") {
         process.stderr.write("ds-worker: warning: running unsandboxed. Filesystem and network restrictions are not enforced.\n");

@@ -52,6 +52,7 @@ export type DetachedMetadata = {
   stderr_log: string;
   script_path?: string;
   api_key_env?: string;
+  block_project_secrets?: boolean;
   exit?: number;
   outcome?: string;
   verdict?: Verdict;
@@ -482,6 +483,9 @@ export function readDetachedMetaDetailed(
     }
     if (typeof obj.api_key_env === "string" && SAFE_ENV_NAME_RE.test(obj.api_key_env)) {
       meta.api_key_env = obj.api_key_env;
+    }
+    if (typeof obj.block_project_secrets === "boolean") {
+      meta.block_project_secrets = obj.block_project_secrets;
     }
     if (typeof obj.exit === "number" && Number.isInteger(obj.exit)) meta.exit = obj.exit;
     if (typeof obj.outcome === "string") meta.outcome = obj.outcome;

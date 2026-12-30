@@ -3988,3 +3988,87 @@ test("FINAL-r16 B4 (Neon M2, Astra M2, Astra L1, Astra L2): fallback cancel appl
     syncBuiltinESMExports();
   }
 });
+
+test("detached child refuses with finalized REFUSED exit 2 when DS_ALLOW_DOTENV drifts across launch handoff", async (t) => {
+  const mock = await startMockServer(t, (_req, res) => sendSse(res, "unexpected model call"));
+  const h = createHarness(t, mock.endpoint);
+  writeFileSync(join(h.repoDir, ".env"), "SECRET_KEY=SENTINEL_DETACH_DRIFT_555\n");
+  const baseCfg = readFileSync(h.configFile, "utf8").replace(/^DS_ALLOW_DOTENV=.*$/gm, "").trimEnd();
+
+  const cases: Array<{ role: "worker" | "explorer" | "reviewer"; fromVal: "1" | "0"; toVal: "0" | "1" }> = [
+    { role: "worker", fromVal: "1", toVal: "0" },
+    { role: "worker", fromVal: "0", toVal: "1" },
+    { role: "explorer", fromVal: "1", toVal: "0" },
+    { role: "explorer", fromVal: "0", toVal: "1" },
+    { role: "reviewer", fromVal: "1", toVal: "0" },
+    { role: "reviewer", fromVal: "0", toVal: "1" },
+  ];
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const c = cases[i]!;
+    const initialCfg = `${baseCfg}\nDS_ALLOW_DOTENV=${c.fromVal}\n`;
+    const flippedCfg = `${baseCfg}\nDS_ALLOW_DOTENV=${c.toVal}\n`;
+    writeFileSync(h.configFile, initialCfg, { mode: 0o600 });
+
+    const swapHook = join(h.root, `swap-dotenv-${i}.cjs`);
+    writeFileSync(
+      swapHook,
+      `const cp = require("node:child_process");
+const fs = require("node:fs");
+const origSpawn = cp.spawn;
+let flipped = false;
+cp.spawn = function (cmd, args, opts) {
+  if (!flipped && Array.isArray(args) && args.includes("--internal-detached-run")) {
+    flipped = true;
+    const cfg = ${JSON.stringify(h.configFile)};
+    const tmp = cfg + ".swap-${i}";
+    fs.writeFileSync(tmp, ${JSON.stringify(flippedCfg)}, { mode: 0o600 });
+    fs.renameSync(tmp, cfg);
+  }
+  return origSpawn.call(this, cmd, args, opts);
+};
+require("node:module").syncBuiltinESMExports();
+`,
+      { mode: 0o600 },
+    );
+
+    const swapEnv: NodeJS.ProcessEnv = {
+      ...h.env,
+      NODE_OPTIONS: `${h.env.NODE_OPTIONS} --require=${swapHook}`,
+    };
+    const launch = await runCli(
+      [c.role, "--detach", "--dir", h.repoDir, "--json", "Read .env"],
+      swapEnv,
+      h.repoDir,
+    );
+    assert.equal(launch.code, 0, `${c.role} ${c.fromVal}->${c.toVal} launch failed: ${launch.stderr} ${launch.stdout}`);
+    const launched = JSON.parse(launch.stdout) as { run: string; run_dir: string };
+    const meta = readDetachedMeta(launched.run_dir, launched.run);
+    assert.equal(meta?.block_project_secrets, c.fromVal === "0", `${c.role} ${c.fromVal}->${c.toVal} parent metadata`);
+
+    const waited = await runCli(
+      ["wait", launched.run, "--timeout", "10", "--poll-ms", "50", "--json"],
+      h.env,
+      h.repoDir,
+    );
+    assert.equal(waited.code, 2, `${c.role} ${c.fromVal}->${c.toVal} wait exit: ${waited.stdout} ${waited.stderr}`);
+    const waitJson = JSON.parse(waited.stdout) as { outcome: string; exit: number; errors: string[] };
+    assert.equal(waitJson.outcome, "REFUSED");
+    assert.equal(waitJson.exit, 2);
+    assert.ok(
+      waitJson.errors.some((e) => /DS_ALLOW_DOTENV secret-file policy drifted during detached launch/.test(e)),
+      `${c.role} ${c.fromVal}->${c.toVal} missing drift error: ${JSON.stringify(waitJson.errors)}`,
+    );
+    assert.equal(waited.stdout.includes("SENTINEL_DETACH_DRIFT_555"), false);
+    assert.equal(waited.stderr.includes("SENTINEL_DETACH_DRIFT_555"), false);
+
+    const status = await runCli(["status", launched.run, "--json"], h.env, h.repoDir);
+    assert.equal(status.code, 0, status.stdout);
+    const statusJson = JSON.parse(status.stdout) as { state: string; exit: number; outcome: string };
+    assert.equal(statusJson.state, "completed");
+    assert.equal(statusJson.exit, 2);
+    assert.equal(statusJson.outcome, "REFUSED");
+    assert.equal(readLifecycle(launched.run_dir)?.state, "finalized");
+  }
+  assert.equal(mock.requests.length, 0, "no model request may be sent when detached secret policy drifts");
+});

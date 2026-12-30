@@ -282,6 +282,7 @@ export function allocateDetachedRunDir(stateDir, role, opts) {
             stderr_log: join(runDir, "detached.stderr.log"),
             ...(opts?.scriptPath !== undefined && opts.scriptPath !== "" ? { script_path: opts.scriptPath } : {}),
             ...(opts?.apiKeyEnv !== undefined && SAFE_ENV_NAME_RE.test(opts.apiKeyEnv) ? { api_key_env: opts.apiKeyEnv } : {}),
+            ...(typeof opts?.blockProjectSecrets === "boolean" ? { block_project_secrets: opts.blockProjectSecrets } : {}),
         });
         return { run, runDir };
     }
@@ -344,7 +345,7 @@ export function startProgressHeartbeat(role, intervalSec, quiet, startMs = perfo
     };
 }
 export async function spawnDetachedRun(params) {
-    const { entryScript, safeArgs, prompt, run, runDir, role, dir, failOnVerdict, jsonMode, apiKeyEnv, cwd, env, } = params;
+    const { entryScript, safeArgs, prompt, run, runDir, role, dir, failOnVerdict, jsonMode, apiKeyEnv, blockProjectSecrets, cwd, env, } = params;
     const stdoutLog = join(runDir, "detached.stdout.log");
     const stderrLog = join(runDir, "detached.stderr.log");
     const resultPath = join(runDir, "result.json");
@@ -436,6 +437,7 @@ export async function spawnDetachedRun(params) {
             stderr_log: stderrLog,
             ...(entryScript !== "" ? { script_path: entryScript } : {}),
             ...(apiKeyEnv !== undefined && SAFE_ENV_NAME_RE.test(apiKeyEnv) ? { api_key_env: apiKeyEnv } : {}),
+            ...(typeof blockProjectSecrets === "boolean" ? { block_project_secrets: blockProjectSecrets } : {}),
         };
         // Write detached.json BEFORE closing child.stdin so the child cannot finish
         // reading stdin and race ahead to overwrite detached.json with "completed".
