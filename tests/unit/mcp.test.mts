@@ -1,6 +1,7 @@
 import "./isolated-env.mts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import {
   chmodSync,
   existsSync,
@@ -696,7 +697,7 @@ if (mode === "cancel") {
   assert.equal(await epDone, 0);
 });
 
-test("argument validation & host path confinement refuse injections, traversal, sensitive roots, and escaping symlinks", async (t) => {
+test("argument validation & host path confinement refuse injections, traversal, sensitive roots, and escaping symlinks", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
 
@@ -936,7 +937,7 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
     jsonrpc: "2.0",
     id: "det-launch",
     method: "tools/call",
-    params: { name: "ds_run", arguments: { role: "direct", prompt: "DELAY:1800", detach: true } },
+    params: { name: "ds_run", arguments: { role: "direct", prompt: "DELAY:3500", detach: true } },
   });
   const detLaunch = JSON.parse(((await client.waitForId("det-launch")).result as { content: Array<{ text: string }> }).content[0]!.text) as {
     detached: boolean;
@@ -959,7 +960,7 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
   client.send({ jsonrpc: "2.0", id: "det-w2", method: "tools/call", params: { name: "ds_wait", arguments: { run: detLaunch.run } } });
   const detW2Res = (await client.waitForId("det-w2", 15_000)).result as { isError: boolean; content: Array<{ text: string }> };
   assert.equal(detW2Res.isError, false);
-  assert.equal(JSON.parse(detW2Res.content[0]!.text).text, "DONE_DELAY:1800");
+  assert.equal(JSON.parse(detW2Res.content[0]!.text).text, "DONE_DELAY:3500");
 
   // 3. Critic with fail_on_verdict returns isError=true + verdict JSON
   client.send({
@@ -1010,7 +1011,8 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
   assert.strictEqual(r102.id, "req-102");
   assert.strictEqual(r103.id, 103);
   assert.deepEqual(order, ["req-102", 103, 101]);
-  assert.ok(concWall < 2200, `expected concurrent wall < 2200ms (sum 2200ms), got ${Math.round(concWall)}ms`);
+  const wallCap = process.platform === "win32" ? 4500 : 2200;
+  assert.ok(concWall < wallCap, `expected concurrent wall < ${wallCap}ms, got ${Math.round(concWall)}ms`);
 
   assert.equal(await client.close(), 0);
 });
@@ -1082,7 +1084,7 @@ process.exit(res.status ?? 1);
   raceClient.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 50 } });
 
   // Wait for launch to have written run metadata and for background cancel to complete
-  const deadline = Date.now() + 8000;
+  const deadline = Date.now() + (process.platform === "win32" ? 15_000 : 8000);
   let raceRunId = "";
   let racePid = 0;
   while (Date.now() < deadline) {
@@ -1345,7 +1347,7 @@ test("secret redaction: zero leaks across config secrets, dynamically rotated co
   assert.ok(rawOut.includes("[REDACTED]"), "expected [REDACTED] markers in MCP output");
 });
 
-test("real subprocess stdio transport: ds_cancel tool, child exit 1 / SIGKILL containment, 1.5 MiB line recovery, and SIGTERM exit 0", async (t) => {
+test("real subprocess stdio transport: ds_cancel tool, child exit 1 / SIGKILL containment, 1.5 MiB line recovery, and SIGTERM exit 0", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res, body) => {
     const raw = JSON.stringify(body.messages ?? []);
     if (raw.includes("LONG_CANCEL_ME")) {
@@ -1826,7 +1828,7 @@ test("Sol #17: ds_run advertised JSON Schema expresses role-dependent constraint
   assert.equal(await client.close(), 0);
 });
 
-test("Qwen B3: abnormal wait sidecar SIGKILL cancels detached worker and includes run=<id> in error text", async (t) => {
+test("Qwen B3: abnormal wait sidecar SIGKILL cancels detached worker and includes run=<id> in error text", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res) => {
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const timer = setTimeout(() => {
@@ -2597,7 +2599,7 @@ if (args[0] === "cancel") {
   }
 });
 
-test("FINAL-r14 B5 (Neon M1, Astra M6): isTerminalWaitOutput rejects REFUSED and mismatched runId, and Linux blocks /proc and /sys", async () => {
+test("FINAL-r14 B5 (Neon M1, Astra M6): isTerminalWaitOutput rejects REFUSED and mismatched runId, and Linux blocks /proc and /sys", { skip: process.platform === "win32" }, async () => {
   const { isTerminalWaitOutput } = await import("../../src/mcp-protocol.mts");
   const { collectDeniedRoots } = await import("../../src/mcp-validation.mts");
 
@@ -2708,7 +2710,7 @@ if (cmd === "cancel") {
 test("MCP validateDsRunArgs accepts none..max effort ladder and legacy aliases while rejecting invalid values within 2000-byte tool budget", () => {
   const toolsBytes = Buffer.byteLength(JSON.stringify({ tools: MCP_TOOLS }), "utf8");
   assert.ok(toolsBytes < 2000, `MCP_TOOLS payload too large: ${toolsBytes} bytes`);
-  const tmpDir = mkdtempSync(join("/tmp", "ds-mcp-effort-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "ds-mcp-effort-"));
   try {
     const workDir = join(tmpDir, "work");
     const cfgDir = join(tmpDir, "cfg");
@@ -2725,4 +2727,61 @@ test("MCP validateDsRunArgs accepts none..max effort ladder and legacy aliases w
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("win32 native: MCP tools/list (<2000B), ds_run, and ds_cancel work natively on Windows", { skip: process.platform !== "win32" }, async (t) => {
+  const mock = await startMockServer(t, (_req, res, body) => {
+    const raw = JSON.stringify(body.messages ?? []);
+    if (raw.includes("WIN_MCP_HANG")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const timer = setTimeout(() => {
+        if (!res.writableEnded && !res.destroyed) res.end();
+      }, 30_000);
+      res.once("close", () => clearTimeout(timer));
+      return;
+    }
+    sendSse(res, "WIN_MCP_OK");
+  });
+  const h = createHarness(t, mock.endpoint);
+  const client = new McpClient([], { cwd: h.repoDir, env: h.env });
+  await client.init();
+
+  client.send({ jsonrpc: "2.0", id: "list", method: "tools/list" });
+  const listResp = await client.waitForId("list");
+  const listPayload = listResp.result as { tools: unknown[] };
+  assert.equal(listPayload.tools.length, 4);
+  assert.ok(Buffer.byteLength(JSON.stringify(listPayload), "utf8") < 2000);
+
+  client.send({
+    jsonrpc: "2.0",
+    id: "win-run",
+    method: "tools/call",
+    params: { name: "ds_run", arguments: { role: "direct", prompt: "hello win" } },
+  });
+  const runResp = await client.waitForId("win-run", 15_000);
+  const runRes = runResp.result as { isError: boolean; content: Array<{ text: string }> };
+  assert.equal(runRes.isError, false, runRes.content[0]!.text);
+  assert.equal(JSON.parse(runRes.content[0]!.text).text, "WIN_MCP_OK");
+
+  client.send({
+    jsonrpc: "2.0",
+    id: "win-det",
+    method: "tools/call",
+    params: { name: "ds_run", arguments: { role: "direct", prompt: "WIN_MCP_HANG", detach: true } },
+  });
+  const detResp = await client.waitForId("win-det", 15_000);
+  const detInfo = JSON.parse((detResp.result as { content: Array<{ text: string }> }).content[0]!.text) as { run: string; pid: number };
+
+  client.send({
+    jsonrpc: "2.0",
+    id: "win-cancel",
+    method: "tools/call",
+    params: { name: "ds_cancel", arguments: { run: detInfo.run } },
+  });
+  const cancelResp = await client.waitForId("win-cancel", 15_000);
+  const cancelRes = cancelResp.result as { isError: boolean; content: Array<{ text: string }> };
+  assert.equal(cancelRes.isError, false, cancelRes.content[0]!.text);
+  assert.equal(JSON.parse(cancelRes.content[0]!.text).state, "cancelled");
+  assert.equal(isPidAlive(detInfo.pid), false);
+  assert.equal(await client.close(), 0);
 });

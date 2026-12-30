@@ -1,5 +1,5 @@
 import { realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
   VALID_EFFORT_VALUES,
   canonicalPath,
@@ -9,7 +9,7 @@ import {
   realHome,
   resolveStateDirFromSnapshot,
 } from "./config.mts";
-import { fold, insideFolder } from "./io.mts";
+import { IS_WIN32, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "./io.mts";
 import { writerRefusal } from "./isolated-copy.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "./sandbox.mts";
 
@@ -152,22 +152,18 @@ export type ValidatedRunArgs = {
 
 
 export function expandTildePath(raw: string, env: NodeJS.ProcessEnv): string {
-  const home = env.HOME || realHome();
+  const home = resolveHome(env) || realHome();
   if (raw === "~") return home;
-  if (raw.startsWith("~/")) return `${home}${raw.slice(1)}`;
+  if (raw.startsWith("~/") || (IS_WIN32 && raw.startsWith("~\\"))) return join(home, raw.slice(2));
   return raw;
 }
 
-function foldPlatformPath(pathStr: string): string {
-  return process.platform === "darwin" || process.platform === "win32" ? pathStr.toLowerCase() : pathStr;
-}
-
 function isSameOrInsidePath(child: string, parent: string): boolean {
-  const c = foldPlatformPath(child.length > 1 && child.endsWith("/") ? child.slice(0, -1) : child);
-  const p = foldPlatformPath(parent.length > 1 && parent.endsWith("/") ? parent.slice(0, -1) : parent);
+  const c = foldPath(stripTrailingSep(child));
+  const p = foldPath(stripTrailingSep(parent));
   if (c === "" || p === "") return false;
-  if (p === "/") return c.startsWith("/");
-  return c === p || c.startsWith(`${p}/`);
+  if (parse(p).root === p) return c.startsWith(p);
+  return c === p || c.startsWith(`${p}${sep}`);
 }
 
 export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serverCwd: string): string[] {
@@ -182,6 +178,10 @@ export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serv
   const homes = new Set<string>();
   const rh = realHome();
   if (rh) homes.add(rh);
+  const envHome = resolveHome(env);
+  if (envHome !== "") homes.add(envHome);
+  const procHome = resolveHome(process.env);
+  if (procHome !== "") homes.add(procHome);
   if (typeof env.HOME === "string" && env.HOME !== "") homes.add(env.HOME);
   if (typeof process.env.HOME === "string" && process.env.HOME !== "") homes.add(process.env.HOME);
 
@@ -245,6 +245,10 @@ function isInsideDenied(
   const homes = new Set<string>();
   const rh = realHome();
   if (rh) homes.add(rh);
+  const envHome = resolveHome(env);
+  if (envHome !== "") homes.add(envHome);
+  const procHome = resolveHome(process.env);
+  if (procHome !== "") homes.add(procHome);
   if (typeof env.HOME === "string" && env.HOME !== "") homes.add(env.HOME);
   if (typeof process.env.HOME === "string" && process.env.HOME !== "") homes.add(process.env.HOME);
   for (const h of homes) {
@@ -303,12 +307,11 @@ export function overlapsDenied(
 
 function isHomeOrAbove(realDir: string, env: NodeJS.ProcessEnv): boolean {
   if (writerRefusal(realDir)) return true;
-  if (typeof env.HOME === "string" && env.HOME !== "") {
-    const envHome = canonicalPath(env.HOME);
-    const norm = (s: string): string => (process.platform === "darwin" || process.platform === "win32") ? s.toLowerCase() : s;
-    const nh = norm(envHome);
-    const nr = norm(realDir);
-    if (nh !== "" && (nh === nr || nh.startsWith(nr === "/" ? "/" : `${nr}/`))) {
+  const envHomeRaw = resolveHome(env);
+  if (envHomeRaw !== "") {
+    const nh = foldPath(stripTrailingSep(canonicalPath(envHomeRaw)));
+    const nr = foldPath(stripTrailingSep(realDir));
+    if (nh !== "" && (nh === nr || (parse(nr).root === nr ? nh.startsWith(nr) : nh.startsWith(`${nr}${sep}`)))) {
       return true;
     }
   }

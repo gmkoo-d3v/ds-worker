@@ -896,7 +896,6 @@ export function updateConfigFileAtomic(
         throw new SetupError(`config file ${absFile} was modified concurrently; aborting write`, 2);
       }
       if (IS_WIN32) {
-        writtenStat = fstatSync(fd);
         closeSync(fd);
         fd = -1;
         try {
@@ -905,6 +904,7 @@ export function updateConfigFileAtomic(
           throw toConfigWriteError(error, absFile);
         }
         tmpPath = "";
+        writtenStat = lstatSync(absFile);
       } else {
         try {
           renameSync(tmpPath, absFile);

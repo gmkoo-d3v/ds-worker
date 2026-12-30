@@ -67,7 +67,7 @@ function leaves(root: string): Map<string, string> {
   return out;
 }
 
-test("candidates never misses a path whose type, content, mode or link target changed", () => {
+test("candidates never misses a path whose type, content, mode or link target changed", { skip: process.platform === "win32" }, () => {
   fc.assert(fc.property(fc.array(op, { maxLength: 6 }), fc.array(op, { minLength: 1, maxLength: 6 }), (setup, edits) => {
     const tmp = mkdtempSync(join(tmpdir(), "ds-cand-"));
     try {

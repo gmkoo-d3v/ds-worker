@@ -1,23 +1,55 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, } from "node:fs";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { inspectLock, LockHeldError, lock, parseTimestampedRunRole, promoteStagedResultFile, readJsonResultFile, readLifecycleDetailed, writeLifecycle, } from "./apply.mjs";
 import { redactJsonValue } from "./config.mjs";
 import { DETACHED_ROLES, isSafeRunId } from "./detach-process.mjs";
+import { IS_WIN32, isAbsCleanPath, openNoFollowSync } from "./io.mjs";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mjs";
 const NON_WORKER_RESULT_ROLES = new Set(["explorer", "reviewer", "critic", "direct"]);
 export const RESULT_MAX_BYTES = 16 * 1024 * 1024;
 export const SAFE_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DETACHED_META_MAX_BYTES = 64 * 1024;
 const RESULT_TRUNCATION_NOTICE = "\n...[truncated: result.json exceeded 16 MiB limit]";
+function sleepSyncMs(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function renameWithWinRetry(src, dst) {
+    const maxAttempts = IS_WIN32 ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+            renameSync(src, dst);
+            return;
+        }
+        catch (error) {
+            const code = error?.code;
+            if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+                if (code === "EPERM" || code === "EACCES") {
+                    try {
+                        chmodSync(dst, 0o666);
+                    }
+                    catch { }
+                    try {
+                        chmodSync(src, 0o666);
+                    }
+                    catch { }
+                }
+                sleepSyncMs(20);
+                continue;
+            }
+            throw error;
+        }
+    }
+}
 export function fsyncDir(dir) {
+    if (IS_WIN32)
+        return;
     let fd = null;
     try {
         fd = openSync(dir, constants.O_RDONLY);
         fsyncSync(fd);
     }
     catch {
-        // Best-effort directory fsync.
     }
     finally {
         if (fd !== null)
@@ -43,12 +75,8 @@ export function isValidDetachedResultV2(data, expectedRun, expectedRole) {
             || (DETACHED_ROLES.has(expectedRole) && data.role === expectedRole));
 }
 function safeCleanAbsPath(v, maxLen = 4096) {
-    if (typeof v !== "string" || !v.startsWith("/") || v.includes("\0") || v.length > maxLen)
-        return "/";
-    if (v === "/")
-        return "/";
-    const parts = v.slice(1).split("/");
-    return parts.length > 0 && parts.every((p) => p !== "" && p !== "." && p !== "..") ? v : "/";
+    const fallback = IS_WIN32 ? "C:\\" : "/";
+    return isAbsCleanPath(v, maxLen) ? v : fallback;
 }
 function buildCompactFailedFallback(redacted, maxBytes) {
     const isWorker = redacted.role === "worker";
@@ -125,7 +153,7 @@ function buildCompactFailedFallback(redacted, maxBytes) {
         verify_changes: null,
         ...(run !== null ? { run } : {}),
         ...(role === "worker"
-            ? { target: "/", base_tree: null, work_tree: null }
+            ? { target: IS_WIN32 ? "C:\\" : "/", base_tree: null, work_tree: null }
             : {}),
     };
     serialized = `${JSON.stringify(minimal)}\n`;
@@ -241,9 +269,10 @@ export function serializeBoundedResultJson(record, redact, maxBytes = RESULT_MAX
 export function writeResultFileAtomicExclusive(runDir, record, redact, beforePublish) {
     const tmp = join(runDir, `.result-${randomBytes(8).toString("hex")}`);
     const final = join(runDir, "result.json");
-    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     try {
-        fchmodSync(fd, 0o600);
+        if (!IS_WIN32)
+            fchmodSync(fd, 0o600);
         const safe = serializeBoundedResultJson(record, redact, RESULT_MAX_BYTES);
         writeFileSync(fd, safe);
         fsyncSync(fd);
@@ -285,7 +314,7 @@ export function writeResultFileAtomicExclusive(runDir, record, redact, beforePub
                 return false;
             }
             try {
-                renameSync(tmp, final);
+                renameWithWinRetry(tmp, final);
                 fsyncDir(runDir);
                 return true;
             }
@@ -301,9 +330,10 @@ export function writeResultFileAtomicExclusive(runDir, record, redact, beforePub
 export function writeDetachedMetaAtomic(runDir, meta) {
     const tmp = join(runDir, `.detached-${randomBytes(8).toString("hex")}`);
     const final = join(runDir, "detached.json");
-    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     try {
-        fchmodSync(fd, 0o600);
+        if (!IS_WIN32)
+            fchmodSync(fd, 0o600);
         writeFileSync(fd, `${JSON.stringify(meta, null, 2)}\n`);
         fsyncSync(fd);
     }
@@ -311,7 +341,7 @@ export function writeDetachedMetaAtomic(runDir, meta) {
         closeSync(fd);
     }
     try {
-        renameSync(tmp, final);
+        renameWithWinRetry(tmp, final);
         fsyncDir(runDir);
     }
     catch (error) {
@@ -322,7 +352,7 @@ export function writeDetachedMetaAtomic(runDir, meta) {
 export function readDetachedMetaDetailed(runDir, expectedRun = basename(runDir)) {
     let fd;
     try {
-        fd = openSync(join(runDir, "detached.json"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(join(runDir, "detached.json"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     }
     catch (error) {
         const code = error?.code;

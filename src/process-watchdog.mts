@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
-import { snapshotOf, sweep } from "./process-sweep.mts";
+import { IS_WIN32 } from "./io.mts";
+import { killProcessTreeWin32, snapshotOf, sweep } from "./process-sweep.mts";
 import type { Snapshot, SweepResult } from "./process-sweep.mts";
 
 export type GivenUp = "" | "idle" | "max-runtime" | "interrupted";
@@ -76,6 +77,7 @@ export async function runWithWatchdog(command: string[], at: At, limits: Limits,
       child = spawn(command[0] ?? "", command.slice(1), {
         cwd: at.cwd,
         detached: true,
+        windowsHide: true,
         stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
         env: at.exactEnv ? { ...(at.env ?? {}), PWD: at.cwd } : { ...process.env, ...at.env, PWD: at.cwd },
       });
@@ -181,11 +183,15 @@ async function end(pid: number, exit: Exit, forced: boolean): Promise<SweepResul
   let snapshot: Snapshot = new Map();
   if (forced && !exit.exited) {
     snapshot = snapshotOf(pid);
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM") {
-        process.stderr.write(`ds-worker: could not send SIGTERM to process group ${pid}: EPERM\n`);
+    if (IS_WIN32) {
+      killProcessTreeWin32(pid);
+    } else {
+      try {
+        process.kill(-pid, "SIGTERM");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EPERM") {
+          process.stderr.write(`ds-worker: could not send SIGTERM to process group ${pid}: EPERM\n`);
+        }
       }
     }
     for (let i = 0; i < 30 && !exit.exited; i += 1) await sleep(100);

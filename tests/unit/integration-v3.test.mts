@@ -33,7 +33,7 @@ test("verify scan propagates an expired deadline even with a valid stage A", () 
   assert.equal(captureVerifyChanges(root, stage.postScan, stage).dirty, false);
 });
 
-test("sweeps distrust partial tables before and after signalling but allow an unknown cross-UID session", async (t) => {
+test("sweeps distrust partial tables before and after signalling but allow an unknown cross-UID session", { skip: process.platform === "win32" }, async (t) => {
   const leader = process.pid + 1000;
   const child = leader + 1;
   const row = (pid: number, pgid: number) => `${pid} 1 ${pgid} -1 S Thu Dec 10 10:00:00 2026\n`;
@@ -298,7 +298,7 @@ test("a case-only rename cannot overwrite the original, even on a case-sensitive
   assert.equal(readFileSync(join(target, "worker.txt"), "utf8"), "old\n");
 });
 
-test("GC sees the same reader lock across a symlinked state directory and the canonical path", () => {
+test("GC sees the same reader lock across a symlinked state directory and the canonical path", { skip: process.platform === "win32" }, () => {
   const state = scratch();
   const alias = join(scratch(), "alias");
   symlinkSync(state, alias);
@@ -519,4 +519,88 @@ test("an unconfirmed helper blocks apply, GC respects its lock and quarantines r
     probe.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test("win32 native: worker --verify via Git Bash, apply, and gc full roundtrip", { skip: process.platform !== "win32" }, async (t) => {
+  const root = scratch();
+  const repo = join(root, "repo");
+  const state = join(root, "state");
+  const cfg = join(root, "config");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(repo, "hello.txt"), "before\n");
+  cp.execFileSync("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+  cp.execFileSync("git", ["config", "user.email", "t@t.invalid"], { cwd: repo, windowsHide: true });
+  cp.execFileSync("git", ["config", "user.name", "t"], { cwd: repo, windowsHide: true });
+  cp.execFileSync("git", ["add", "hello.txt"], { cwd: repo, windowsHide: true });
+  cp.execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, windowsHide: true });
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { messages?: Array<{ role?: string }> };
+      const toolCount = (body.messages ?? []).filter((m) => m.role === "tool").length;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (toolCount === 0) {
+        const chunk = {
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "tc_win_1",
+                type: "function",
+                function: { name: "write", arguments: JSON.stringify({ path: "hello.txt", content: "after win32\n" }) },
+              }],
+            },
+            finish_reason: "tool_calls",
+          }],
+          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+        };
+        res.write(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      } else {
+        const chunk = {
+          choices: [{
+            delta: {
+              content: "### STATUS\nDONE\n### CHANGES\nUpdated hello.txt.\n### VERIFICATION\nVerified.\n### NOT DONE\nNone.\n### RISKS\nNone.",
+            },
+            finish_reason: "stop",
+          }],
+          usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+        };
+        res.write(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      }
+      res.end();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  writeFileSync(cfg, `DS_MODEL=test-win\nDS_ENDPOINT=http://127.0.0.1:${port}/v1\nDS_STATE_DIR=${state}\nDS_CONTEXT_WINDOW=32768\n`);
+
+  const script = join(process.cwd(), "skills", "worker", "lib", "ds-worker.mjs");
+  const env: NodeJS.ProcessEnv = { ...process.env, DS_CONFIG: cfg, DS_STATE_DIR: state };
+  delete env.DS_WORKER_SANDBOX;
+  const runAsync = (args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = cp.spawn(process.execPath, [script, ...args], { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+  const runRes = await runAsync(["worker", "--dir", repo, "--verify", "grep -q 'after win32' hello.txt", "--json", "Update hello.txt"]);
+  assert.equal(runRes.status, 0, runRes.stderr || runRes.stdout);
+  const parsed = JSON.parse(runRes.stdout) as { outcome: string; verdict: string; run: string; verify: { exit: number } };
+  assert.equal(parsed.outcome, "CLEAN_RESULT");
+  assert.equal(parsed.verdict, "DONE");
+  assert.equal(parsed.verify.exit, 0);
+
+  const applyRes = await runAsync(["apply", parsed.run]);
+  assert.equal(applyRes.status, 0, applyRes.stderr || applyRes.stdout);
+  assert.equal(readFileSync(join(repo, "hello.txt"), "utf8"), "after win32\n");
+
+  const gcRes = runGc(state, { olderThanMs: 0, dryRun: false, includeUnapplied: true, sandbox: "off" });
+  assert.equal(gcRes.errors.length, 0, JSON.stringify(gcRes.errors));
+  assert.equal(gcRes.deleted.length, 1);
 });

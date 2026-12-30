@@ -273,3 +273,34 @@ test("L8 (Qwen #4) + P5.9 L7: hands-runner IPC accepts 6x JSON-escaped 4 MiB wri
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("win32 native: runBashInHands executes Git Bash and sweeps nested descendants with 0 survivors", { skip: process.platform !== "win32" }, async () => {
+  const { root, ctx } = makeHandsFixture();
+  const pidFile = join(ctx.rootDir, "grandchild.pid");
+  try {
+    const okRes = await runBashInHands(ctx, "printf 'win-bash-ok' | grep -q 'win-bash-ok' && echo PASS");
+    assert.equal(okRes.ok, true, okRes.output);
+    assert.equal(okRes.exitCode, 0);
+    assert.equal(okRes.sweepOk, true);
+    assert.deepEqual(okRes.survivors, []);
+    assert.ok(okRes.output.includes("PASS"));
+
+    const nodePath = process.execPath.replace(/\\/g, "/");
+    const pidOut = pidFile.replace(/\\/g, "/");
+    const nestedCmd = `"${nodePath}" -e "const cp=require('node:child_process'),fs=require('node:fs');const c=cp.spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync('${pidOut}',String(c.pid));setTimeout(()=>{},60000);"`;
+    const leaders = new Set<number>();
+    const toRes = await runBashInHands({ ...ctx, leaders }, nestedCmd, { timeoutSec: 2 });
+    assert.equal(toRes.ok, false);
+    assert.equal(toRes.timedOut, true);
+    assert.equal(toRes.sweepOk, true);
+    assert.deepEqual(toRes.survivors, []);
+    const gcPid = Number(readFileSync(pidFile, "utf8").trim());
+    assert.ok(Number.isInteger(gcPid) && gcPid > 1);
+    assert.throws(
+      () => process.kill(gcPid, 0),
+      (err: unknown) => (err as NodeJS.ErrnoException | undefined)?.code === "ESRCH",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

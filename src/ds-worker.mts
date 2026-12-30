@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, mkdirSync, mkdtempSync, openSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RefusalError, estimateTokens, loadAttachmentsNoFollow, runAgentLoop } from "./agent-loop.mts";
 import { LockHeldError, applyNamed, lock, promoteStagedResultFile, readJsonResultFile, readLifecycleDetailed, readValidStagedResult, writeLifecycle } from "./apply.mts";
@@ -51,7 +51,7 @@ import type { HandsContext } from "./hands.mts";
 import { deserializeCapture, serializeCapture } from "./helper-runner.mts";
 import type { SerializedCapture } from "./helper-runner.mts";
 import { validateV3Endpoint } from "./http-client.mts";
-import { callerDir, headLines, insideFolder, onPath, settle, tailLines } from "./io.mts";
+import { IS_WIN32, callerDir, foldPath, headLines, insideFolder, onPath, openNoFollowSync, resolveHome, settle, stripTrailingSep, tailLines } from "./io.mts";
 import { allocateRunPath, prepareRunInto, removeRun, runStamp, stateChild, writerRefusal } from "./isolated-copy.mts";
 import type { Excluded, PreparedRun } from "./isolated-copy.mts";
 import { executionOf, exitWithFailOnVerdict, outcomeOf, totalReserveMs } from "./outcome.mts";
@@ -255,16 +255,12 @@ function stripDataVolumePrefix(pathStr: string): string {
   return pathStr.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "") || "/";
 }
 
-function foldPlatformPath(pathStr: string): string {
-  return process.platform === "darwin" || process.platform === "win32" ? pathStr.toLowerCase() : pathStr;
-}
-
 function isSameOrInsidePath(child: string, parent: string): boolean {
-  const c = foldPlatformPath(child.length > 1 && child.endsWith("/") ? child.slice(0, -1) : child);
-  const p = foldPlatformPath(parent.length > 1 && parent.endsWith("/") ? parent.slice(0, -1) : parent);
+  const c = foldPath(stripTrailingSep(child));
+  const p = foldPath(stripTrailingSep(parent));
   if (c === "" || p === "") return false;
-  if (p === "/") return c.startsWith("/");
-  return c === p || c.startsWith(`${p}/`);
+  if (parse(p).root === p) return c.startsWith(p);
+  return c === p || c.startsWith(`${p}${sep}`);
 }
 
 function hasGitSegment(pathStr: string): boolean {
@@ -273,7 +269,7 @@ function hasGitSegment(pathStr: string): boolean {
 
 function isInsidePi(pathStr: string, base: string): boolean {
   const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];
-  const homes = new Set([realHome(), process.env.HOME]);
+  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME]);
   for (const h of homes) {
     if (!h) continue;
     const piRaw = resolve(h, ".pi");
@@ -306,6 +302,8 @@ function collectCliFileDeniedRoots(stateDir: string, base: string): string[] {
   const homes = new Set<string>();
   const rh = realHome();
   if (rh !== "") homes.add(rh);
+  const envHome = resolveHome(process.env);
+  if (envHome !== "") homes.add(envHome);
   if (typeof process.env.HOME === "string" && process.env.HOME !== "") homes.add(process.env.HOME);
   for (const h of homes) {
     for (const sub of USER_SECRET_SUBPATHS) {
@@ -319,13 +317,38 @@ function collectCliFileDeniedRoots(stateDir: string, base: string): string[] {
   return [...out];
 }
 
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameWithWinRetry(src: string, dst: string): void {
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        if (code === "EPERM" || code === "EACCES") {
+          try { chmodSync(dst, 0o666); } catch {}
+          try { chmodSync(src, 0o666); } catch {}
+        }
+        sleepSyncMs(20);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function fsyncDirBestEffort(dir: string): void {
+  if (IS_WIN32) return;
   let dfd: number | null = null;
   try {
     dfd = openSync(dir, constants.O_RDONLY);
     fsyncSync(dfd);
   } catch {
-    // Best-effort directory fsync.
   } finally {
     if (dfd !== null) try { closeSync(dfd); } catch {}
   }
@@ -335,9 +358,9 @@ function stageResultAtomically(runDir: string, record: Record<string, unknown>):
   const tmp = join(runDir, `.result-${randomBytes(8).toString("hex")}`);
   const staged = join(runDir, STAGED_RESULT_FILENAME);
   const safe = serializeBoundedResultJson(record, activeRedact, RESULT_MAX_BYTES);
-  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
-    fchmodSync(fd, 0o600);
+    if (!IS_WIN32) fchmodSync(fd, 0o600);
     writeFileSync(fd, safe);
     fsyncSync(fd);
   } catch (error) {
@@ -347,7 +370,7 @@ function stageResultAtomically(runDir: string, record: Record<string, unknown>):
   }
   closeSync(fd);
   try {
-    renameSync(tmp, staged);
+    renameWithWinRetry(tmp, staged);
     fsyncDirBestEffort(runDir);
     return { staged, serialized: safe };
   } catch (error) {
@@ -535,7 +558,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
     }
     switch (arg) {
       case "--file": {
-        const file = value.startsWith("/") ? value : `${callerDir()}/${value}`;
+        const file = isAbsolute(value) ? value : resolve(callerDir(), value);
         let exists = false;
         try { exists = statSync(file).isFile(); } catch {}
         if (!exists) throw new Refusal(`--file ${value} does not exist`);
@@ -668,11 +691,11 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
   let real = "";
   try {
     named = realpathSync.native(dir);
-    real = realpathSync.native(given.startsWith("/") ? given : `${process.cwd()}/${given}`);
+    real = realpathSync.native(isAbsolute(given) ? given : resolve(process.cwd(), given));
   } catch {}
   if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
-  if (named !== real) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-  if (real.split("/").some((part) => fold(part) === ".git")) {
+  if (foldPath(named) !== foldPath(real)) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
+  if (real.split(/[\\/]/).some((part) => fold(part) === ".git")) {
     throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
   }
   if (!onPath("git")) throw new Refusal("git not found on PATH");

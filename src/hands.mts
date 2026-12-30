@@ -18,7 +18,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, sandboxPolicy } from "./config.mts";
 import type { V3Role } from "./config.mts";
-import { snapshotOf, sweep } from "./process-sweep.mts";
+import { DEV_NULL, IS_WIN32, openNoFollowSync, resolveGitBashPath } from "./io.mts";
+import { killProcessTreeWin32, snapshotOf, sweep } from "./process-sweep.mts";
 import { DeadlineExceeded, armDeadlineTimer } from "./process-watchdog.mts";
 import {
   buildSanitizedPath,
@@ -161,7 +162,7 @@ function getCachedToolchains(
 
 function isGroupAlive(pid: number): boolean {
   try {
-    process.kill(-pid, 0);
+    process.kill(IS_WIN32 ? pid : -pid, 0);
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH";
@@ -190,7 +191,11 @@ async function conditionalSweep(
   }
   const snap = !exited() ? snapshotOf(pid) : new Map<number, string>();
   if (!exited()) {
-    try { process.kill(-pid, "SIGTERM"); } catch {}
+    if (IS_WIN32) {
+      killProcessTreeWin32(pid);
+    } else {
+      try { process.kill(-pid, "SIGTERM"); } catch {}
+    }
     await waitAtMost(exitPromise, 500);
   }
   const res = await sweep(pid, snap, () => !exited());
@@ -336,6 +341,48 @@ async function waitAndSweep(
 }
 
 function buildNonSandboxEnv(ctx: HandsContext): Record<string, string> {
+  if (IS_WIN32) {
+    const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath, "win32");
+    const pathVal = buildSanitizedPath({
+      resolvedBins: tc.resolvedBins,
+      extraRoots: tc.extraRoots,
+      workDir: ctx.rootDir,
+      tmpDir: ctx.tmpDir,
+      fakeHome: ctx.fakeHome,
+      seatbeltActive: false,
+      platform: "win32",
+    });
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+    const tmpTarget = ctx.role === "explorer" || ctx.role === "reviewer" ? ctx.fakeHome : ctx.tmpDir;
+    return {
+      PATH: pathVal,
+      SystemRoot: sysRoot,
+      WINDIR: process.env.WINDIR || sysRoot,
+      COMSPEC: process.env.COMSPEC || join(sysRoot, "System32", "cmd.exe"),
+      PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+      OS: process.env.OS || "Windows_NT",
+      PROCESSOR_ARCHITECTURE: process.env.PROCESSOR_ARCHITECTURE || "AMD64",
+      NUMBER_OF_PROCESSORS: process.env.NUMBER_OF_PROCESSORS || "1",
+      HOME: ctx.fakeHome,
+      USERPROFILE: ctx.fakeHome,
+      APPDATA: join(ctx.fakeHome, "AppData", "Roaming"),
+      LOCALAPPDATA: join(ctx.fakeHome, "AppData", "Local"),
+      TEMP: tmpTarget,
+      TMP: tmpTarget,
+      TMPDIR: tmpTarget,
+      MSYS_NO_PATHCONV: "1",
+      GIT_CONFIG_GLOBAL: DEV_NULL,
+      GIT_CONFIG_SYSTEM: DEV_NULL,
+      GIT_CONFIG_NOSYSTEM: "1",
+      OPENSSL_CONF: DEV_NULL,
+      ...(ctx.role === "worker"
+        ? {
+            XDG_CACHE_HOME: join(ctx.tmpDir, "cache"),
+            npm_config_cache: join(ctx.tmpDir, "npm-cache"),
+          }
+        : {}),
+    };
+  }
   const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath, "linux");
   const pathVal = buildSanitizedPath({
     resolvedBins: tc.resolvedBins,
@@ -431,6 +478,7 @@ export async function runFileToolInHands(
   const child: ChildProcess = spawn(cmd[0] ?? "", cmd.slice(1), {
     cwd: ctx.cwd,
     detached: true,
+    windowsHide: true,
     stdio: isBwrap ? ["pipe", "ignore", "pipe", "pipe", "pipe"] : ["pipe", "ignore", "pipe", "pipe"],
     env: { ...env, PWD: ctx.cwd },
   });
@@ -602,59 +650,95 @@ export async function runBashInHands(
   let child: ChildProcess;
   const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
   const isBwrap = useOsSandbox && sandboxBackendForPlatform(process.platform) === "bwrap";
-  try {
-    const sFd = openSync(scriptPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  if (IS_WIN32) {
+    const bashExe = resolveGitBashPath();
+    if (bashExe === null) {
+      return {
+        ok: false,
+        exitCode: 127,
+        output: formatBashToolOutput("error: Git Bash not found; install Git for Windows or set DS_GIT_BASH", 127, false, false),
+        sweepOk: true,
+        survivors: [],
+        timedOut: false,
+        interrupted: false,
+      };
+    }
     try {
-      const buf = Buffer.from(command, "utf8");
-      let off = 0;
-      while (off < buf.length) off += writeSync(sFd, buf, off, buf.length - off);
-    } finally {
-      closeSync(sFd);
-    }
-
-    readScriptFd = openSync(scriptPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-
-    const baseCmd = ["/bin/bash", "/dev/fd/3"];
-    let cmd = baseCmd;
-    let env: Record<string, string>;
-
-    if (useOsSandbox) {
-      const mktempShim = process.platform === "darwin" ? ensureMktempShim(ctx.runDir) : undefined;
-      const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath);
-      const built = buildV3SandboxCommand(baseCmd, {
-        kind: "worker",
-        stateDir: ctx.stateDir,
-        runDir: ctx.runDir,
-        workDir: ctx.rootDir,
-        tmpDir: ctx.tmpDir,
-        fakeHome: ctx.fakeHome,
+      const sFd = openNoFollowSync(scriptPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+      try {
+        const buf = Buffer.from(command, "utf8");
+        let off = 0;
+        while (off < buf.length) off += writeSync(sFd, buf, off, buf.length - off);
+      } finally {
+        closeSync(sFd);
+      }
+      const env = buildNonSandboxEnv(ctx);
+      child = spawn(bashExe, ["--noprofile", "--norc", scriptPath], {
         cwd: ctx.cwd,
-        mktempShim,
-        stagedScript: scriptPath,
-        extraRoots: tc.extraRoots,
-        resolvedBins: tc.resolvedBins,
-        activeConfigPath: ctx.activeConfigPath,
-        verifyNetwork: opts.isVerify ? (ctx.verifyNetwork ?? "none") : "none",
-        ...(isBwrap ? { jsonStatusFd: 4 } : {}),
+        detached: true,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...env, MSYS_NO_PATHCONV: "1", PWD: ctx.cwd },
       });
-      cmd = built.command;
-      env = built.env;
-    } else {
-      env = buildNonSandboxEnv(ctx);
+    } catch (error) {
+      try { unlinkSync(scriptPath); } catch {}
+      throw error;
     }
+  } else {
+    try {
+      const sFd = openSync(scriptPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try {
+        const buf = Buffer.from(command, "utf8");
+        let off = 0;
+        while (off < buf.length) off += writeSync(sFd, buf, off, buf.length - off);
+      } finally {
+        closeSync(sFd);
+      }
 
-    child = spawn(cmd[0] ?? "", cmd.slice(1), {
-      cwd: ctx.cwd,
-      detached: true,
-      stdio: isBwrap ? ["ignore", "pipe", "pipe", readScriptFd, "pipe"] : ["ignore", "pipe", "pipe", readScriptFd],
-      env: { ...env, PWD: ctx.cwd },
-    });
-  } catch (error) {
-    try { unlinkSync(scriptPath); } catch {}
-    throw error;
-  } finally {
-    if (readScriptFd >= 0) {
-      try { closeSync(readScriptFd); } catch {}
+      readScriptFd = openSync(scriptPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+
+      const baseCmd = ["/bin/bash", "/dev/fd/3"];
+      let cmd = baseCmd;
+      let env: Record<string, string>;
+
+      if (useOsSandbox) {
+        const mktempShim = process.platform === "darwin" ? ensureMktempShim(ctx.runDir) : undefined;
+        const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath);
+        const built = buildV3SandboxCommand(baseCmd, {
+          kind: "worker",
+          stateDir: ctx.stateDir,
+          runDir: ctx.runDir,
+          workDir: ctx.rootDir,
+          tmpDir: ctx.tmpDir,
+          fakeHome: ctx.fakeHome,
+          cwd: ctx.cwd,
+          mktempShim,
+          stagedScript: scriptPath,
+          extraRoots: tc.extraRoots,
+          resolvedBins: tc.resolvedBins,
+          activeConfigPath: ctx.activeConfigPath,
+          verifyNetwork: opts.isVerify ? (ctx.verifyNetwork ?? "none") : "none",
+          ...(isBwrap ? { jsonStatusFd: 4 } : {}),
+        });
+        cmd = built.command;
+        env = built.env;
+      } else {
+        env = buildNonSandboxEnv(ctx);
+      }
+
+      child = spawn(cmd[0] ?? "", cmd.slice(1), {
+        cwd: ctx.cwd,
+        detached: true,
+        stdio: isBwrap ? ["ignore", "pipe", "pipe", readScriptFd, "pipe"] : ["ignore", "pipe", "pipe", readScriptFd],
+        env: { ...env, PWD: ctx.cwd },
+      });
+    } catch (error) {
+      try { unlinkSync(scriptPath); } catch {}
+      throw error;
+    } finally {
+      if (readScriptFd >= 0) {
+        try { closeSync(readScriptFd); } catch {}
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants,
   fchmodSync,
@@ -27,6 +28,7 @@ import {
 import type { PromoteStagedResult } from "./apply.mts";
 import { redactJsonValue } from "./config.mts";
 import { DETACHED_ROLES, isSafeRunId } from "./detach-process.mts";
+import { IS_WIN32, isAbsCleanPath, openNoFollowSync } from "./io.mts";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mts";
 import type { Verdict } from "./outcome.mts";
 
@@ -60,13 +62,38 @@ export type DetachedMetadata = {
 };
 
 
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameWithWinRetry(src: string, dst: string): void {
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        if (code === "EPERM" || code === "EACCES") {
+          try { chmodSync(dst, 0o666); } catch {}
+          try { chmodSync(src, 0o666); } catch {}
+        }
+        sleepSyncMs(20);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 export function fsyncDir(dir: string): void {
+  if (IS_WIN32) return;
   let fd: number | null = null;
   try {
     fd = openSync(dir, constants.O_RDONLY);
     fsyncSync(fd);
   } catch {
-    // Best-effort directory fsync.
   } finally {
     if (fd !== null) try { closeSync(fd); } catch {}
   }
@@ -91,10 +118,8 @@ export function isValidDetachedResultV2(
 }
 
 function safeCleanAbsPath(v: unknown, maxLen = 4096): string {
-  if (typeof v !== "string" || !v.startsWith("/") || v.includes("\0") || v.length > maxLen) return "/";
-  if (v === "/") return "/";
-  const parts = v.slice(1).split("/");
-  return parts.length > 0 && parts.every((p) => p !== "" && p !== "." && p !== "..") ? v : "/";
+  const fallback = IS_WIN32 ? "C:\\" : "/";
+  return isAbsCleanPath(v, maxLen) ? v : fallback;
 }
 
 function buildCompactFailedFallback(redacted: Record<string, unknown>, maxBytes: number): string {
@@ -175,7 +200,7 @@ function buildCompactFailedFallback(redacted: Record<string, unknown>, maxBytes:
     verify_changes: null,
     ...(run !== null ? { run } : {}),
     ...(role === "worker"
-      ? { target: "/", base_tree: null, work_tree: null }
+      ? { target: IS_WIN32 ? "C:\\" : "/", base_tree: null, work_tree: null }
       : {}),
   };
   serialized = `${JSON.stringify(minimal)}\n`;
@@ -312,13 +337,13 @@ export function writeResultFileAtomicExclusive(
 ): boolean {
   const tmp = join(runDir, `.result-${randomBytes(8).toString("hex")}`);
   const final = join(runDir, "result.json");
-  const fd = openSync(
+  const fd = openNoFollowSync(
     tmp,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
     0o600,
   );
   try {
-    fchmodSync(fd, 0o600);
+    if (!IS_WIN32) fchmodSync(fd, 0o600);
     const safe = serializeBoundedResultJson(record, redact, RESULT_MAX_BYTES);
     writeFileSync(fd, safe);
     fsyncSync(fd);
@@ -351,7 +376,7 @@ export function writeResultFileAtomicExclusive(
         return false;
       }
       try {
-        renameSync(tmp, final);
+        renameWithWinRetry(tmp, final);
         fsyncDir(runDir);
         return true;
       } catch (renameErr) {
@@ -368,20 +393,20 @@ export function writeResultFileAtomicExclusive(
 export function writeDetachedMetaAtomic(runDir: string, meta: DetachedMetadata): void {
   const tmp = join(runDir, `.detached-${randomBytes(8).toString("hex")}`);
   const final = join(runDir, "detached.json");
-  const fd = openSync(
+  const fd = openNoFollowSync(
     tmp,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
     0o600,
   );
   try {
-    fchmodSync(fd, 0o600);
+    if (!IS_WIN32) fchmodSync(fd, 0o600);
     writeFileSync(fd, `${JSON.stringify(meta, null, 2)}\n`);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
   try {
-    renameSync(tmp, final);
+    renameWithWinRetry(tmp, final);
     fsyncDir(runDir);
   } catch (error) {
     rmSync(tmp, { force: true });
@@ -401,7 +426,7 @@ export function readDetachedMetaDetailed(
 ): DetachedMetaReadResult {
   let fd: number;
   try {
-    fd = openSync(join(runDir, "detached.json"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(join(runDir, "detached.json"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT") return { status: "absent" };

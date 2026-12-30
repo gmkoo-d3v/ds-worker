@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DeadlineExceeded } from "./process-watchdog.mjs";
 import { fileURLToPath } from "node:url";
 import { capture, captureVerifyChanges } from "./capture.mjs";
+import { foldPath } from "./io.mjs";
 import { removeRun } from "./isolated-copy.mjs";
 const MAX_REQ_BYTES = 16 * 1024 * 1024;
 const MAX_RES_BYTES = 16 * 1024 * 1024;
@@ -76,7 +77,7 @@ function isEntrypoint() {
     if (!argv1)
         return false;
     try {
-        return fileURLToPath(import.meta.url) === realpathSync.native(argv1);
+        return foldPath(fileURLToPath(import.meta.url)) === foldPath(realpathSync.native(argv1));
     }
     catch {
         return false;

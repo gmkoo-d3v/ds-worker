@@ -43,7 +43,7 @@ test("all 3 v3 Seatbelt profiles load with 6-stage order and no blanket file-rea
   }
 });
 
-test("deriveToolchains short-circuits fixed system roots and rejects broad/sensitive ancestors", () => {
+test("deriveToolchains short-circuits fixed system roots and rejects broad/sensitive ancestors", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-sb-tc-")));
   const stateDir = join(root, "state");
   const badHomeLike = join(root, "bad-home");
@@ -178,7 +178,7 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
   }
 });
 
-test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandboxCommand, launchRefusal, and path safety", () => {
+test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandboxCommand, launchRefusal, and path safety", { skip: process.platform === "win32" }, () => {
   assert.equal(sandboxBackendForPlatform("darwin"), "seatbelt");
   assert.equal(sandboxBackendForPlatform("linux"), "bwrap");
   assert.equal(sandboxBackendForPlatform("win32"), "none");

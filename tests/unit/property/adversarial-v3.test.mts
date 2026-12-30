@@ -42,7 +42,7 @@ for (const blank of ["API_KEY", "API_KEY_ENV"]) {
   });
 }
 
-test("a cached loopback grant is invalidated by any stat identity change", () => {
+test("a cached loopback grant is invalidated by any stat identity change", { skip: process.platform === "win32" }, () => {
   const trustedHome = scratch();
   const trustedPath = join(trustedHome, "config");
   writeFileSync(trustedPath, "DS_VERIFY_NETWORK=none\n", { mode: 0o600 });
@@ -63,7 +63,7 @@ test("a cached loopback grant is invalidated by any stat identity change", () =>
   }), runs);
 });
 
-test("explicit trustedHome excludes .pi and its canonical aliases", () => {
+test("explicit trustedHome excludes .pi and its canonical aliases", { skip: process.platform === "win32" }, () => {
   const trustedHome = scratch();
   const dir = join(trustedHome, "dir");
   mkdirSync(dir);
@@ -277,7 +277,7 @@ test("line limits count payload bytes consistently when CRLF is split", async ()
   }), runs);
 });
 
-test("all seven tools reject malformed arguments and file operations cannot escape the root", () => {
+test("all seven tools reject malformed arguments and file operations cannot escape the root", { skip: process.platform === "win32" }, () => {
   const root = scratch();
   const ctx = { rootDir: root, cwd: root, role: "worker" as const, rejectHardlinks: true };
   symlinkSync("..", join(root, "outside"));

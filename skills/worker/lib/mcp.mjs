@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRedactor, collectSecretValues, configPath as defaultConfigPath, overlapsPi, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "./config.mjs";
 import { STILL_RUNNING_EXIT, isSafeRunId } from "./detach.mjs";
 import { DEFAULT_PROTOCOL_VERSION, MAX_LINE_BYTES, MCP_SERVER_NAME, MCP_SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS, StdoutJsonRpcWriter, attachRunIdToToolOutput, decodeBoundedBuffer, extractLaunchedRunId, formatToolOutput, isTerminalWaitOutput, isTruncatedTerminalWaitPrefix, negotiateProtocolVersion, trimIncompleteUtf8Tail, } from "./mcp-protocol.mjs";
 export { DEFAULT_PROTOCOL_VERSION, MAX_LINE_BYTES, MCP_SERVER_NAME, MCP_SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS, negotiateProtocolVersion, trimIncompleteUtf8Tail, };
-import { callerDir } from "./io.mjs";
+import { IS_WIN32, callerDir, resolveHome } from "./io.mjs";
+import { killProcessTreeWin32 } from "./process-sweep.mjs";
 import { CTRL_CHAR_RE, DS_CANCEL_ALLOWED_KEYS, DS_STATUS_ALLOWED_KEYS, DS_WAIT_ALLOWED_KEYS, MAX_ATTACHED_FILES, MCP_TOOLS, expandTildePath, rejectUnknownKeys, sanitizeToolArguments, validateDsRunArgs, } from "./mcp-validation.mjs";
 export { MAX_ATTACHED_FILES, MCP_TOOLS };
 export const DEFAULT_MAX_CHILD_STDOUT_BYTES = 256 * 1024;
@@ -38,11 +39,11 @@ function resolveEffectiveConfigPath(explicitConfig, env, cwd) {
     if (typeof env.DS_CONFIG === "string" && env.DS_CONFIG !== "") {
         return resolve(cwd, env.DS_CONFIG);
     }
-    const home = env.HOME || realHome();
+    const home = resolveHome(env) || realHome();
     const xdg = typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME !== ""
         ? env.XDG_CONFIG_HOME
-        : (home !== "" ? `${home}/.config` : "");
-    return resolve(cwd, xdg !== "" ? `${xdg}/ds-worker/config` : defaultConfigPath);
+        : (home !== "" ? join(home, ".config") : "");
+    return resolve(cwd, xdg !== "" ? join(xdg, "ds-worker", "config") : defaultConfigPath);
 }
 export function buildMcpRedactor(cfgPath, env) {
     const snapshot = readConfigSnapshot(cfgPath);
@@ -67,6 +68,10 @@ export function buildMcpRedactor(cfgPath, env) {
 function signalProcessGroup(child, sig) {
     const pid = child.pid;
     if (pid !== undefined && pid > 1) {
+        if (IS_WIN32) {
+            killProcessTreeWin32(pid);
+            return;
+        }
         try {
             process.kill(-pid, sig);
             return;
@@ -265,6 +270,7 @@ export async function runMcp(argv, opts = {}) {
                     stdio: ["pipe", "pipe", "pipe"],
                     shell: false,
                     detached: true,
+                    windowsHide: true,
                 });
             }
             catch (error) {

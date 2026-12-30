@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildRedactor,
@@ -37,7 +37,8 @@ export {
   negotiateProtocolVersion,
   trimIncompleteUtf8Tail,
 };
-import { callerDir } from "./io.mts";
+import { IS_WIN32, callerDir, resolveHome } from "./io.mts";
+import { killProcessTreeWin32 } from "./process-sweep.mts";
 import {
   CTRL_CHAR_RE,
   DS_CANCEL_ALLOWED_KEYS,
@@ -148,11 +149,11 @@ function resolveEffectiveConfigPath(
   if (typeof env.DS_CONFIG === "string" && env.DS_CONFIG !== "") {
     return resolve(cwd, env.DS_CONFIG);
   }
-  const home = env.HOME || realHome();
+  const home = resolveHome(env) || realHome();
   const xdg = typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME !== ""
     ? env.XDG_CONFIG_HOME
-    : (home !== "" ? `${home}/.config` : "");
-  return resolve(cwd, xdg !== "" ? `${xdg}/ds-worker/config` : defaultConfigPath);
+    : (home !== "" ? join(home, ".config") : "");
+  return resolve(cwd, xdg !== "" ? join(xdg, "ds-worker", "config") : defaultConfigPath);
 }
 
 export function buildMcpRedactor(cfgPath: string, env: NodeJS.ProcessEnv): (text: string) => string {
@@ -178,6 +179,10 @@ export function buildMcpRedactor(cfgPath: string, env: NodeJS.ProcessEnv): (text
 function signalProcessGroup(child: ChildProcess, sig: NodeJS.Signals): void {
   const pid = child.pid;
   if (pid !== undefined && pid > 1) {
+    if (IS_WIN32) {
+      killProcessTreeWin32(pid);
+      return;
+    }
     try {
       process.kill(-pid, sig);
       return;
@@ -393,6 +398,7 @@ export async function runMcp(argv: string[], opts: McpServerOptions = {}): Promi
           stdio: ["pipe", "pipe", "pipe"],
           shell: false,
           detached: true,
+          windowsHide: true,
         });
       } catch (error) {
         resolveSpawn({

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { IS_WIN32 } from "./io.mjs";
 const DARWIN = String.raw `open(my $ps, "-|", "ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart=") or exit 1;
 while (<$ps>) {
   my ($pid, $ppid, $pgid, $stat, $start) = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*?)\s*$/ or do { print "?\n"; next };
@@ -31,7 +32,76 @@ export function parseTable(text) {
     }
     return rows.length > 0 ? { rows, degraded, malformed } : null;
 }
+export function killProcessTreeWin32(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid)
+        return;
+    spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 3000,
+    });
+    let stillAlive = false;
+    try {
+        process.kill(pid, 0);
+        stillAlive = true;
+    }
+    catch (error) {
+        stillAlive = error?.code === "EPERM";
+    }
+    if (stillAlive) {
+        try {
+            process.kill(pid, "SIGKILL");
+        }
+        catch { }
+    }
+}
+const WIN32_CIM_CMD = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,@{N='StartMs';E={if($_.CreationDate){[int64]($_.CreationDate.ToUniversalTime()-[datetime]'1970-01-01').TotalMilliseconds}else{0}}} | ConvertTo-Json -Compress";
+function parseWin32Table(text) {
+    const trimmed = text.trim();
+    if (trimmed === "")
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(trimmed);
+    }
+    catch {
+        return null;
+    }
+    const items = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === "object" ? [parsed] : []);
+    const rows = [];
+    let degraded = false;
+    for (const item of items) {
+        if (item === null || typeof item !== "object")
+            continue;
+        const rec = item;
+        const pid = typeof rec.ProcessId === "number" ? rec.ProcessId : Number.NaN;
+        if (!Number.isSafeInteger(pid) || pid <= 0)
+            continue;
+        const ppid = typeof rec.ParentProcessId === "number" && Number.isSafeInteger(rec.ParentProcessId) && rec.ParentProcessId >= 0
+            ? rec.ParentProcessId
+            : 0;
+        const startMs = typeof rec.StartMs === "number" && Number.isFinite(rec.StartMs) && rec.StartMs > 0
+            ? Math.trunc(rec.StartMs)
+            : 0;
+        const started = startMs > 0 ? String(startMs) : "";
+        if (started === "")
+            degraded = true;
+        rows.push({ pid, ppid, pgid: 0, sid: 0, state: "R", started });
+    }
+    return rows.length > 0 ? { rows, degraded, malformed: false } : null;
+}
 export function processTable(timeout = LIST_TIMEOUT) {
+    if (IS_WIN32) {
+        const run = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN32_CIM_CMD], {
+            encoding: "utf8",
+            timeout: Math.max(1, Math.min(LIST_TIMEOUT, Math.floor(timeout))),
+            maxBuffer: 8 * 1024 * 1024,
+            windowsHide: true,
+        });
+        if (run.status !== 0 || typeof run.stdout !== "string")
+            return null;
+        return parseWin32Table(run.stdout);
+    }
     const options = { encoding: "utf8", timeout: Math.max(1, Math.min(LIST_TIMEOUT, Math.floor(timeout))), maxBuffer: 64 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } };
     const run = process.platform === "darwin"
         ? spawnSync("perl", ["-e", DARWIN], options)
@@ -72,7 +142,7 @@ export function targets(rows, leader, snapshot, leaderReused = false) {
             continue;
         const known = (!reused || row.pid !== leader) && row.started !== "" && snapshot.get(row.pid) === row.started;
         const isLeader = !reused && row.pid === leader;
-        if (isLeader || (bySession && row.sid === leader) || (!reused && row.pgid === leader) || known) {
+        if (isLeader || (bySession && row.sid > 0 && row.sid === leader) || (!reused && row.pgid > 0 && row.pgid === leader) || known) {
             marked.add(row.pid);
             markAncestor(row.pid);
         }
@@ -94,8 +164,8 @@ export function targets(rows, leader, snapshot, leaderReused = false) {
             if (row.pid <= 1 || row.pid === process.pid || marked.has(row.pid))
                 continue;
             if (ppidAncestors.has(row.ppid)
-                || groupAncestors.has(row.pgid)
-                || (hasSelfSid && groupAncestors.has(row.sid))) {
+                || (row.pgid > 0 && groupAncestors.has(row.pgid))
+                || (hasSelfSid && row.sid > 0 && groupAncestors.has(row.sid))) {
                 marked.add(row.pid);
                 markAncestor(row.pid);
                 changed = true;
@@ -144,6 +214,40 @@ export function finalSweep(leaders) {
     const table = look(LIST_TIMEOUT);
     if (!table || table.malformed)
         return { ok: false, survivors: [...leaders] };
+    if (IS_WIN32) {
+        const ancestors = new Set();
+        const marked = new Set();
+        for (const leader of leaders) {
+            if (Number.isSafeInteger(leader) && leader > 1 && leader !== process.pid) {
+                ancestors.add(leader);
+            }
+        }
+        for (const row of table.rows) {
+            if (row.pid <= 1 || row.pid === process.pid)
+                continue;
+            if (ancestors.has(row.pid)) {
+                marked.add(row.pid);
+            }
+        }
+        let changed = true;
+        for (let pass = 0; changed && pass <= table.rows.length; pass += 1) {
+            changed = false;
+            for (const row of table.rows) {
+                if (row.pid <= 1 || row.pid === process.pid || marked.has(row.pid))
+                    continue;
+                if (ancestors.has(row.ppid)) {
+                    marked.add(row.pid);
+                    ancestors.add(row.pid);
+                    changed = true;
+                }
+            }
+        }
+        const survivors = [...marked];
+        for (const pid of survivors) {
+            killProcessTreeWin32(pid);
+        }
+        return { ok: survivors.length === 0, survivors };
+    }
     const survivors = table.rows
         .filter((row) => !row.state.startsWith("Z") && (leaders.has(row.pgid) || leaders.has(row.sid)))
         .map((row) => row.pid);
@@ -180,14 +284,19 @@ export async function sweep(leader, snapshot, leaderAlive) {
             warnedList = true;
             // An exited leader's numeric id may already belong to an unrelated group.
             if (isAlive()) {
-                try {
-                    process.kill(-leader, "SIGKILL");
+                if (IS_WIN32) {
+                    killProcessTreeWin32(leader);
                 }
-                catch { }
-                try {
-                    process.kill(leader, "SIGKILL");
+                else {
+                    try {
+                        process.kill(-leader, "SIGKILL");
+                    }
+                    catch { }
+                    try {
+                        process.kill(leader, "SIGKILL");
+                    }
+                    catch { }
                 }
-                catch { }
             }
             return { ok: false, survivors: [leader] };
         }
@@ -206,10 +315,13 @@ export async function sweep(leader, snapshot, leaderAlive) {
             return { ok: false, survivors: left };
         }
         for (const pid of left) {
-            try {
-                process.kill(pid, "SIGKILL");
-            }
-            catch { }
+            if (IS_WIN32)
+                killProcessTreeWin32(pid);
+            else
+                try {
+                    process.kill(pid, "SIGKILL");
+                }
+                catch { }
         }
         killed = left;
         await new Promise((resolve) => setTimeout(resolve, 50));

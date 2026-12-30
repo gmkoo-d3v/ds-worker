@@ -12,7 +12,7 @@ const RUNS_1500 = { numRuns: 1500 };
 const TS_A = "Thu Dec 10 10:00:00 2026";
 const TS_B = "Thu Dec 10 10:05:00 2026";
 
-test("final sweep refuses dropped rows but tolerates an unknown session on another UID", (t) => {
+test("final sweep refuses dropped rows but tolerates an unknown session on another UID", { skip: process.platform === "win32" }, (t) => {
   let stdout = `42 1 42 -1 S ${TS_A}\n  \n`;
   const leaders = new Set([100, 200]);
   const spawn = t.mock.method(cp, "spawnSync", () => ({ status: 0, stdout }));

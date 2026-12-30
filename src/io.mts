@@ -67,7 +67,7 @@ export function fold(name: string): string {
   throw new Error(`a name does not settle under case folding: ${JSON.stringify(name)}`);
 }
 
-function stripTrailingSep(path: string): string {
+export function stripTrailingSep(path: string): string {
   if (path === "") return "";
   const rootLen = parse(path).root.length;
   const minLen = rootLen > 0 ? rootLen : 1;

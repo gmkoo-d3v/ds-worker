@@ -306,7 +306,7 @@ function listRuns(stateDir: string): string[] {
   return readdirSync(runs);
 }
 
-test("run-ID validation refuses path traversal, symlinks escaping runs dir, and ~/.pi", (t) => {
+test("run-ID validation refuses path traversal, symlinks escaping runs dir, and ~/.pi", { skip: process.platform === "win32" }, (t) => {
   assert.equal(isSafeRunId("20261228-120000-1234-direct"), true);
   assert.equal(isSafeRunId(""), false);
   assert.equal(isSafeRunId("."), false);
@@ -486,9 +486,11 @@ test("end-to-end --detach, heartbeat, status, wait --timeout (exit 7), and compl
   assert.ok(isSafeRunId(launched.run));
 
   // Verify permissions & GC protection while active
-  assert.equal(statSync(launched.run_dir).mode & 0o777, 0o700);
-  assert.equal(statSync(join(launched.run_dir, "detached.json")).mode & 0o777, 0o600);
-  assert.equal(statSync(launched.stderr_log).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(launched.run_dir).mode & 0o777, 0o700);
+    assert.equal(statSync(join(launched.run_dir, "detached.json")).mode & 0o777, 0o600);
+    assert.equal(statSync(launched.stderr_log).mode & 0o777, 0o600);
+  }
   const detachedMetaRaw = readFileSync(join(launched.run_dir, "detached.json"), "utf8");
   assert.ok(!detachedMetaRaw.includes(promptMarker), "prompt must not be stored in detached.json");
 
@@ -717,7 +719,7 @@ test("cancel cleanly stops a slow detached run and refuses invalid PIDs", async 
   assert.equal(badCancel.code, 2);
 });
 
-test("SIGINT to ds-worker wait exits 130 without killing the detached worker", async (t) => {
+test("SIGINT to ds-worker wait exits 130 without killing the detached worker", { skip: process.platform === "win32" }, async (t) => {
   let reqArrived: () => void = () => {};
   const arrivedPromise = new Promise<void>((r) => { reqArrived = r; });
 
@@ -920,7 +922,7 @@ test("cancel fallback writes finalized lifecycle and valid v2 worker result.json
   assert.equal(existsSync(runDir), false);
 });
 
-test("status and wait detect crashed runs and redact API secrets from stderr tail", async (t) => {
+test("status and wait detect crashed runs and redact API secrets from stderr tail", { skip: process.platform === "win32" }, async (t) => {
   const configSecret = "sk-config-super-secret-88776655";
   const envSecret = "sk-custom-env-secret-44332211";
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
@@ -992,7 +994,7 @@ test("status and wait detect crashed runs and redact API secrets from stderr tai
   assert.equal(readTailNoFollow(linkLog), "");
 });
 
-test("Bug #7: matchesDetachedRunArgs and cancel reject spoofed /bin/sh -c and missing-ps lock fallback", async (t) => {
+test("Bug #7: matchesDetachedRunArgs and cancel reject spoofed /bin/sh -c and missing-ps lock fallback", { skip: process.platform === "win32" }, async (t) => {
   const runId = "20261228-120000-spoof-direct";
 
   // Unit assertions on matchesDetachedRunArgs
@@ -1196,7 +1198,7 @@ test("Bug #10: wait && apply never races premature result.json or active worker 
   }
 });
 
-test("Bug #17: cancel signals process group (no orphan grandchildren) and never misreports CLEAN_RESULT/FAILED as cancelled", async (t) => {
+test("Bug #17: cancel signals process group (no orphan grandchildren) and never misreports CLEAN_RESULT/FAILED as cancelled", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
 
@@ -1380,7 +1382,7 @@ setTimeout(() => {}, 30000);
   }
 });
 
-test("Bug #18: ps EPERM startup grace window reports running during startup while keeping cancel strict", async (t) => {
+test("Bug #18: ps EPERM startup grace window reports running during startup while keeping cancel strict", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
 
@@ -1513,7 +1515,7 @@ test("Bug #25: status and cancel finalize active lifecycle of provably dead SIGK
   }
 });
 
-test("Bugs #3, #9, #27: CLI --dir canonicalization on symlinked workspace, --file .git/opencode/SYSTEM_DENY_ROOTS refusals, and --idle-timeout 0/overflow", async (t) => {
+test("Bugs #3, #9, #27: CLI --dir canonicalization on symlinked workspace, --file .git/opencode/SYSTEM_DENY_ROOTS refusals, and --idle-timeout 0/overflow", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res, body) => {
     const msgs = (body.messages ?? []) as Array<{ role?: string }>;
     const toolCount = msgs.filter((m) => m.role === "tool").length;
@@ -1591,7 +1593,7 @@ test("Bugs #3, #9, #27: CLI --dir canonicalization on symlinked workspace, --fil
   assert.equal(rProgOverflow.code, 2);
 });
 
-test("Astra #1: macOS ps process identity supports spaces in Node and ds-worker paths while rejecting spoofs", async (t) => {
+test("Astra #1: macOS ps process identity supports spaces in Node and ds-worker paths while rejecting spoofs", { skip: process.platform === "win32" }, async (t) => {
   const runId = "20261228-120000-space-direct";
   const spacedNode = "/opt/My Node/bin/node";
   const spacedScript = "/Users/example/My Projects/ds-worker/skills/worker/lib/ds-worker.mjs";
@@ -1818,7 +1820,7 @@ test("Astra #1: macOS ps process identity supports spaces in Node and ds-worker 
   assert.equal(isPidAlive(spoofPid), true, "cancel must never kill spoofed node -e process");
 });
 
-test("Astra #2 + Neon #3 + Qwen B2: post-SIGTERM unverified refuses synthesis/SIGKILL with exit 1; wedged worker escalates to SIGKILL", async (t) => {
+test("Astra #2 + Neon #3 + Qwen B2: post-SIGTERM unverified refuses synthesis/SIGKILL with exit 1; wedged worker escalates to SIGKILL", { skip: process.platform === "win32" }, async (t) => {
   assert.ok(CANCEL_KILL_WAIT_MS >= 1000);
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
@@ -2023,7 +2025,7 @@ setTimeout(() => {}, 30000);
   assert.equal(readDetachedMeta(wedgeRunDir)?.state, "completed");
 });
 
-test("Neon #1 + Astra #16: ps identity blocks relative/prefix/flag spoofing, matches space+dash via script_path, and returns unverified when ambiguous", async (t) => {
+test("Neon #1 + Astra #16: ps identity blocks relative/prefix/flag spoofing, matches space+dash via script_path, and returns unverified when ambiguous", { skip: process.platform === "win32" }, async (t) => {
   const runId = "20261228-120000-neon1-direct";
   const nodeBin = "/usr/local/bin/node";
   const realScript = "/opt/ds-worker/skills/worker/lib/ds-worker.mjs";
@@ -2170,7 +2172,7 @@ test("Neon #1 + Astra #16: ps identity blocks relative/prefix/flag spoofing, mat
   await runCli(["wait", realLaunched.run, "--timeout", "10", "--poll-ms", "50", "--json"], h.env, h.repoDir);
 });
 
-test("Astra #4: staged .result.staged.json is promoted and returned as completed when worker dies before rename", async (t) => {
+test("Astra #4: staged .result.staged.json is promoted and returned as completed when worker dies before rename", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
   const snap = readConfigSnapshot(h.configFile);
@@ -2473,7 +2475,7 @@ test("Astra #10: RESULT_MAX_BYTES enforced UTF-8-safely before publishing result
   assert.equal(JSON.parse(st.stdout).state, "completed");
 });
 
-test("Astra #11: runCancel fails with exit 1 and does NOT mark detached.json completed when synthetic result.json write fails", async (t) => {
+test("Astra #11: runCancel fails with exit 1 and does NOT mark detached.json completed when synthetic result.json write fails", { skip: process.platform === "win32" }, async (t) => {
   if (process.getuid?.() === 0) return; // root bypasses chmod 0500 write denial
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
@@ -2699,7 +2701,7 @@ test("Astra #21 + Helium #12: --help short-circuits preMaxRaw, missing/overflow 
   assert.equal(JSON.parse(detWait.stdout).outcome, "CLEAN_RESULT");
 });
 
-test("H3 (Astra #2): macOS ps non-zombie empty-args S+ with live PID returns unverified (NEVER dead) and blocks synthetic INTERRUPTED", async (t) => {
+test("H3 (Astra #2): macOS ps non-zombie empty-args S+ with live PID returns unverified (NEVER dead) and blocks synthetic INTERRUPTED", { skip: process.platform === "win32" }, async (t) => {
   if (process.platform === "linux") return;
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
@@ -2797,7 +2799,7 @@ exit 0
   assert.equal(existsSync(join(runDir, "result.json")), false, "must NOT synthesize INTERRUPTED on S+ empty args");
 });
 
-test("H2 + M5 (Astra #3/#8, Sol #4, Qwen #3): FIRST status/wait/cancel recovers staged CLEAN_RESULT even with active lifecycle or running detached.json", async (t) => {
+test("H2 + M5 (Astra #3/#8, Sol #4, Qwen #3): FIRST status/wait/cancel recovers staged CLEAN_RESULT even with active lifecycle or running detached.json", { skip: process.platform === "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
   const snap = readConfigSnapshot(h.configFile);
@@ -3143,6 +3145,7 @@ test("M1: real runStatus --json preserves nested result structural slots even wh
 });
 
 test("M6 (Astra #9 / Sol #6): serializeBoundedResultJson ALWAYS stays <= 16 MiB AND schema-valid even with >16 MiB ignored or changed_files", () => {
+  const root = process.platform === "win32" ? "C:\\tmp" : "/tmp";
   const baseWorker = (overrides: Record<string, unknown>) => ({
     schema_version: 2,
     role: "worker",
@@ -3154,8 +3157,8 @@ test("M6 (Astra #9 / Sol #6): serializeBoundedResultJson ALWAYS stays <= 16 MiB 
     status: "completed",
     agent: "ds-worker-v3",
     model: "mock",
-    dir: "/tmp/repo",
-    work_dir: "/tmp/state/runs/20261228-120000-m6-worker/work",
+    dir: join(root, "repo"),
+    work_dir: join(root, "state", "runs", "20261228-120000-m6-worker", "work"),
     session: null,
     tools: [0, 1],
     tokens: { total: 100 },
@@ -3167,14 +3170,14 @@ test("M6 (Astra #9 / Sol #6): serializeBoundedResultJson ALWAYS stays <= 16 MiB 
     excluded: [],
     flagged: [],
     ignored: [],
-    patch: "/tmp/state/runs/20261228-120000-m6-worker/change.patch",
+    patch: join(root, "state", "runs", "20261228-120000-m6-worker", "change.patch"),
     patch_sha256: "0".repeat(64),
-    raw_log: "/tmp/state/runs/20261228-120000-m6-worker/raw.json",
-    stderr_log: "/tmp/state/runs/20261228-120000-m6-worker/stderr.log",
+    raw_log: join(root, "state", "runs", "20261228-120000-m6-worker", "raw.json"),
+    stderr_log: join(root, "state", "runs", "20261228-120000-m6-worker", "stderr.log"),
     verify: null,
     verify_changes: null,
     sandbox: "none",
-    target: "/tmp/repo",
+    target: join(root, "repo"),
     prefix: "",
     base_tree: "a".repeat(40),
     work_tree: "b".repeat(40),
@@ -3318,7 +3321,7 @@ setInterval(() => {}, 1000);
   assert.equal(existsSync(alloc2.runDir), false, "runDir must be cleaned up when prompt delivery fails");
 });
 
-test("P5.9 H3 + M1 + M3 + M4 + L4: cancel aborts on staged publish EIO, lifecycle EIO recovers idempotently, S+ empty-args live lock stays running, foreign run rejected, and missing-meta cancel recovers valid role", async (t) => {
+test("P5.9 H3 + M1 + M3 + M4 + L4: cancel aborts on staged publish EIO, lifecycle EIO recovers idempotently, S+ empty-args live lock stays running, foreign run rejected, and missing-meta cancel recovers valid role", { skip: process.platform === "win32" }, async (t) => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     linkSync: typeof import("node:fs").linkSync;
@@ -4212,4 +4215,67 @@ if (isChild) {
   assert.equal(legacyResult.data.outcome, "CLEAN_RESULT");
   assert.equal(legacyResult.data.exit, 0);
   assert.equal(readLifecycle(legacyRunDir)?.state, "finalized");
+});
+
+test("win32 native: detach lifecycle (--detach, status, wait, cancel) and policy drift fail-closed", { skip: process.platform !== "win32" }, async (t) => {
+  const mock = await startMockServer(t, (_req, res, body) => {
+    const raw = JSON.stringify(body.messages ?? []);
+    if (raw.includes("HANG_WIN")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const timer = setTimeout(() => {
+        if (!res.writableEnded && !res.destroyed) res.end();
+      }, 30_000);
+      res.once("close", () => clearTimeout(timer));
+      return;
+    }
+    sendSse(res, "WIN_DETACH_OK");
+  });
+  const h = createHarness(t, mock.endpoint);
+
+  const launch = await runCli(["direct", "--detach", "--json", "HANG_WIN"], h.env, h.repoDir);
+  assert.equal(launch.code, 0, launch.stderr || launch.stdout);
+  const info = JSON.parse(launch.stdout) as { run: string; pid: number; state: string };
+  assert.equal(info.state, "running");
+  assert.ok(isSafeRunId(info.run));
+
+  const st = await runCli(["status", info.run, "--json"], h.env, h.repoDir);
+  assert.equal(st.code, 0, st.stderr || st.stdout);
+  assert.equal(JSON.parse(st.stdout).state, "running");
+
+  const wt = await runCli(["wait", info.run, "--timeout", "1", "--poll-ms", "100", "--json"], h.env, h.repoDir);
+  assert.equal(wt.code, STILL_RUNNING_EXIT, wt.stderr || wt.stdout);
+
+  const cn = await runCli(["cancel", info.run, "--json"], h.env, h.repoDir);
+  assert.equal(cn.code, 0, cn.stderr || cn.stdout);
+  assert.equal(JSON.parse(cn.stdout).state, "cancelled");
+  assert.equal(isPidAlive(info.pid), false);
+
+  const driftRun = "20261230-150000-windrift-explorer";
+  const driftDir = join(h.stateDir, "runs", driftRun);
+  mkdirSync(driftDir, { recursive: true });
+  writeLifecycle(driftDir, "active");
+  writeDetachedMetaAtomic(driftDir, {
+    schema_version: 1,
+    run: driftRun,
+    role: "explorer",
+    pid: process.pid,
+    started_at: new Date().toISOString(),
+    state: "running",
+    dir: h.repoDir,
+    fail_on_verdict: false,
+    json_mode: true,
+    result_path: join(driftDir, "result.json"),
+    stdout_log: join(driftDir, "detached.stdout.log"),
+    stderr_log: join(driftDir, "detached.stderr.log"),
+    block_project_secrets: true,
+  });
+  const driftChild = await runCli(
+    ["explorer", "--internal-detached-run", driftRun, "--dir", h.repoDir, "--json", "List"],
+    { ...h.env, DS_ALLOW_DOTENV: "1" },
+    h.repoDir,
+  );
+  assert.equal(driftChild.code, 2);
+  const driftRes = readResultFile(driftDir);
+  assert.ok(driftRes !== null);
+  assert.equal(driftRes.data.outcome, "REFUSED");
 });

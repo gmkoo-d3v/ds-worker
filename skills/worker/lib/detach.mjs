@@ -1,16 +1,17 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { LockHeldError, STAGED_RESULT_FILENAME, inspectLock, isProcessAliveNonZombie, lock, readJsonResultFile, readLifecycle, readLifecycleDetailed, writeLifecycle, } from "./apply.mjs";
 import { buildRedactor, canonicalPath, collectSecretValues, overlapsPi, } from "./config.mjs";
 import { classifyDetachedProcess, classifyDetachedRunPsArgs, isPidAlive, isSafeRunId, matchesDetachedRunArgs, matchesDetachedRunPsArgs, parsePsStatAndField, readProcessInfo, verifyDetachedProcessIdentity, } from "./detach-process.mjs";
 export { classifyDetachedRunPsArgs, isPidAlive, isSafeRunId, matchesDetachedRunArgs, matchesDetachedRunPsArgs, parsePsStatAndField, verifyDetachedProcessIdentity, };
 import { RESULT_MAX_BYTES, SAFE_ENV_NAME_RE, finalizeLifecycleUnderLock, isValidDetachedResultV2, parseDetachedRoleFromRunId, readDetachedMeta, readDetachedMetaDetailed, readOrPromoteFinalizedResult, readOrPromoteFinalizedResultDetailed, readResultFile, redactStatusPayloadJson, serializeBoundedResultJson, updateDetachedCompleted, writeDetachedMetaAtomic, writeResultFileAtomicExclusive, } from "./detach-result.mjs";
 export { RESULT_MAX_BYTES, readDetachedMeta, readDetachedMetaDetailed, readOrPromoteFinalizedResult, readOrPromoteFinalizedResultDetailed, readResultFile, redactStatusPayloadJson, serializeBoundedResultJson, updateDetachedCompleted, writeDetachedMetaAtomic, };
-import { absent } from "./io.mjs";
+import { IS_WIN32, absent, foldPath, openNoFollowSync } from "./io.mjs";
 import { removeRun, runStamp, stateChild } from "./isolated-copy.mjs";
 import { exitWithFailOnVerdict } from "./outcome.mjs";
+import { killProcessTreeWin32 } from "./process-sweep.mjs";
 export const STILL_RUNNING_EXIT = 7;
 export const DEFAULT_WAIT_TIMEOUT_SEC = 120;
 export const DEFAULT_WAIT_POLL_MS = 250;
@@ -121,6 +122,20 @@ function isRunFinalizationComplete(stateDir, runDir, meta, env) {
 }
 const NON_WORKER_RESULT_ROLES = new Set(["explorer", "reviewer", "critic", "direct"]);
 function signalDetachedProcess(pid, sig) {
+    if (IS_WIN32) {
+        if (sig === "SIGTERM" || sig === "SIGKILL") {
+            killProcessTreeWin32(pid);
+            return;
+        }
+        try {
+            process.kill(pid, sig);
+        }
+        catch (error) {
+            if (error.code !== "ESRCH")
+                throw error;
+        }
+        return;
+    }
     try {
         process.kill(-pid, sig);
         return;
@@ -149,7 +164,7 @@ export function resolveDetachedRunDir(stateDir, arg, cwd) {
         throw new DetachRefusalError("no run given", 2);
     if (arg.includes("\0"))
         throw new DetachRefusalError("invalid run identifier", 2);
-    if (arg.split("/").some((seg) => seg === "..")) {
+    if (arg.split(/[\\/]/).some((seg) => seg === "..")) {
         throw new DetachRefusalError(`run '${arg}' must not contain '..'`, 2);
     }
     if (overlapsPi(arg, cwd)) {
@@ -179,7 +194,8 @@ export function resolveDetachedRunDir(stateDir, arg, cwd) {
         throw new DetachRefusalError(`no run '${arg}'`, 2);
     }
     let given;
-    if (!arg.includes("/")) {
+    const isPathArg = arg.includes("/") || (IS_WIN32 && (arg.includes("\\") || isAbsolute(arg)));
+    if (!isPathArg) {
         if (!isSafeRunId(arg)) {
             throw new DetachRefusalError(`invalid run identifier '${arg}'`, 2);
         }
@@ -191,7 +207,7 @@ export function resolveDetachedRunDir(stateDir, arg, cwd) {
             throw new DetachRefusalError(`run '${arg}' overlaps ~/.pi`, 2);
         }
         const candCan = canonicalPath(given, cwd);
-        if (overlapsPi(candCan, cwd) || dirname(candCan) !== realRuns) {
+        if (overlapsPi(candCan, cwd) || foldPath(dirname(candCan)) !== foldPath(realRuns)) {
             throw new DetachRefusalError(`${arg} is not a run folder inside ${runsDir}`, 2);
         }
     }
@@ -220,7 +236,7 @@ export function resolveDetachedRunDir(stateDir, arg, cwd) {
     if (overlapsPi(real, cwd)) {
         throw new DetachRefusalError(`run '${arg}' overlaps ~/.pi`, 2);
     }
-    if (dirname(real) !== realRuns || real === realRuns) {
+    if (foldPath(dirname(real)) !== foldPath(realRuns) || foldPath(real) === foldPath(realRuns)) {
         throw new DetachRefusalError(`${arg} escapes ${runsDir}`, 2);
     }
     const run = basename(real);
@@ -259,12 +275,20 @@ export function allocateDetachedRunDir(stateDir, role, opts) {
                 continue;
             throw error;
         }
-        const fd = openSync(runDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-        try {
-            fchmodSync(fd, 0o700);
+        if (IS_WIN32) {
+            const st = lstatSync(runDir);
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new DetachRefusalError(`${runDir} is not a real directory`, 2);
+            }
         }
-        finally {
-            closeSync(fd);
+        else {
+            const fd = openSync(runDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+            try {
+                fchmodSync(fd, 0o700);
+            }
+            finally {
+                closeSync(fd);
+            }
         }
         writeLifecycle(runDir, "active");
         writeDetachedMetaAtomic(runDir, {
@@ -293,7 +317,7 @@ export function readTailNoFollow(filePath, maxLines = STDERR_TAIL_LINES, maxByte
         return "";
     let fd;
     try {
-        fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     }
     catch {
         return "";
@@ -381,15 +405,18 @@ export async function spawnDetachedRun(params) {
         });
     };
     try {
-        stdoutFd = openSync(stdoutLog, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-        fchmodSync(stdoutFd, 0o600);
-        stderrFd = openSync(stderrLog, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-        fchmodSync(stderrFd, 0o600);
+        stdoutFd = openNoFollowSync(stdoutLog, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        if (!IS_WIN32)
+            fchmodSync(stdoutFd, 0o600);
+        stderrFd = openNoFollowSync(stderrLog, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        if (!IS_WIN32)
+            fchmodSync(stderrFd, 0o600);
         if (readLifecycle(runDir) === null) {
             writeLifecycle(runDir, "active");
         }
         child = spawn(process.execPath, [entryScript, ...safeArgs], {
             detached: true,
+            windowsHide: true,
             stdio: ["pipe", stdoutFd, stderrFd],
             cwd,
             env,

@@ -4,6 +4,7 @@ import { DeadlineExceeded } from "./process-watchdog.mts";
 import { fileURLToPath } from "node:url";
 import { capture, captureVerifyChanges } from "./capture.mts";
 import type { Capture, VerifyChanges } from "./capture.mts";
+import { foldPath } from "./io.mts";
 import { removeRun } from "./isolated-copy.mts";
 import type { Excluded, Scan } from "./isolated-copy.mts";
 
@@ -117,7 +118,7 @@ function isEntrypoint(): boolean {
   const argv1 = process.argv[1];
   if (!argv1) return false;
   try {
-    return fileURLToPath(import.meta.url) === realpathSync.native(argv1);
+    return foldPath(fileURLToPath(import.meta.url)) === foldPath(realpathSync.native(argv1));
   } catch {
     return false;
   }

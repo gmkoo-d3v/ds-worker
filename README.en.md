@@ -44,9 +44,9 @@ flowchart LR
 
 ## Requirements
 
-- macOS or Linux (Windows unsupported; built-in Seatbelt OS sandbox is **macOS-only** — no OS sandbox on Linux/WSL2)
+- macOS, Linux, or native Windows 11 (OS sandbox requires macOS Seatbelt or Linux `bwrap`; Windows defaults to `DS_WORKER_SANDBOX=off` and uses Git for Windows / Git Bash)
 - [Node.js](https://nodejs.org) **22 or newer** (pre-compiled `skills/worker/lib/*.mjs` included; no `npm install` needed for end users)
-- `git`
+- `git` (on Windows, Git for Windows — use `skills/worker/bin/ds-worker.cmd` and `skills/worker/bin/ds-doctor.cmd`)
 - An OpenAI-compatible model endpoint (vLLM, llama.cpp, SGLang, Ollama, LM Studio, Fireworks, OpenAI, etc.)
 
 ## Install & quick start
@@ -141,7 +141,7 @@ DS_STATE_DIR=~/.local/state/ds-worker
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
-> **Linux / WSL2 warning**: OS Seatbelt isolation is macOS-only. On Linux and WSL2 (where host `/mnt/c` files may be mounted), `DS_WORKER_SANDBOX` defaults to `off` and `worker` bash commands run without OS sandboxing.
+> **Linux / WSL2 / Windows note**: OS sandboxing requires macOS Seatbelt or Linux `bwrap`. On native Windows 11, `DS_WORKER_SANDBOX` defaults to `off` and `worker` bash commands run via Git Bash without OS sandboxing. Prefer `DS_API_KEY_ENV` on Windows; direct-key config files are verified against owner-only NTFS ACLs (automatically hardened by `ds-worker setup`). Use `skills/worker/bin/ds-worker.cmd` and `skills/worker/bin/ds-doctor.cmd` on Windows.
 
 ## Usage
 

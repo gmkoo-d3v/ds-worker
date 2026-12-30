@@ -7,7 +7,7 @@ import { IS_WIN32, foldPath, onPath, resolveHome } from "./io.mjs";
 import { SetupError, updateConfigFileAtomic, validateConfigUpdate } from "./setup.mjs";
 const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills", "worker");
-const HOME = resolveHome(process.env);
+const HOME = IS_WIN32 ? resolveHome(process.env) : (process.env.HOME ?? "");
 const LEGACY_OPENCODE_DIR = join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "opencode");
 const HELP = [
     "install.sh — install or update standalone ds-worker v3 for the Big-3 coding tools",

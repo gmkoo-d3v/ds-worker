@@ -41,9 +41,9 @@ flowchart LR
 
 ## 요구 사항
 
-- macOS 또는 Linux (Windows 미지원; OS 내장 Seatbelt 샌드박스는 **macOS 전용** — Linux/WSL2에서는 OS 샌드박스 미적용)
+- macOS, Linux, 또는 Windows 11 네이티브 (OS 샌드박스는 macOS Seatbelt / Linux `bwrap` 전용; Windows는 `DS_WORKER_SANDBOX=off` 기본값으로 동작하며 Git for Windows의 Git Bash 필요)
 - [Node.js](https://nodejs.org) **22 이상** (컴파일된 `skills/worker/lib/*.mjs` 포함, 일반 사용자는 `npm install` 불필요)
-- `git`
+- `git` (Windows에서는 Git for Windows — `skills/worker/bin/ds-worker.cmd`, `skills/worker/bin/ds-doctor.cmd` 제공)
 - OpenAI 호환 API 서버 (vLLM, llama.cpp, SGLang, Ollama, LM Studio, Fireworks, OpenAI 등)
 
 ## 설치 및 빠른 시작
@@ -138,7 +138,7 @@ DS_STATE_DIR=~/.local/state/ds-worker
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
-> **Linux / WSL2 주의**: OS Seatbelt 격리는 macOS 전용입니다. Linux 및 WSL2(호스트 Windows 파일 `/mnt/c`가 마운트될 수 있는 환경 포함)에서는 `DS_WORKER_SANDBOX` 기본값이 `off`이며 `worker`의 bash 명령이 OS 샌드박스 없이 실행됩니다.
+> **Linux / WSL2 / Windows 주의**: OS 샌드박스는 macOS Seatbelt 및 Linux `bwrap` 전용입니다. Windows 11 네이티브에서는 `DS_WORKER_SANDBOX` 기본값이 `off`이며 `worker`의 bash 명령이 Git Bash에서 OS 샌드박스 없이 실행됩니다. Windows에서는 `DS_API_KEY_ENV` 사용을 권장하며, 직접 키를 저장한 설정 파일은 NTFS 소유자 전용 ACL을 검사합니다(`ds-worker setup`이 자동 강화). Windows CLI 래퍼는 `skills/worker/bin/ds-worker.cmd` 및 `skills/worker/bin/ds-doctor.cmd`를 사용하세요.
 
 ## 사용법
 

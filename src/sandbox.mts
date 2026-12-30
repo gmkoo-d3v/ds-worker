@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalPath, pathsOverlap, realHome } from "./config.mts";
-import { foldPath } from "./io.mts";
+import { findOnPath, foldPath, resolveGitBashPath } from "./io.mts";
 import { DeadlineExceeded } from "./process-watchdog.mts";
 
 const LAUNCHER = "/usr/bin/sandbox-exec";
@@ -208,19 +208,7 @@ export function userSecretDenyPaths(): string[] {
 }
 
 function findBinaryOnPath(name: string, pathEnv: string): string | null {
-  for (const dir of pathEnv.split(":")) {
-    if (!dir || !isAbsolute(dir)) continue;
-    const candidate = join(dir, name);
-    try {
-      if (statSync(candidate).isFile()) {
-        accessSync(candidate, constants.X_OK);
-        return candidate;
-      }
-    } catch {
-      // ignore missing, directory, or non-executable entries
-    }
-  }
-  return null;
+  return findOnPath(name, pathEnv);
 }
 
 function isInsideFixedRoots(p: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -321,6 +309,7 @@ export function buildSanitizedPath(opts: {
   platform?: NodeJS.Platform;
 }): string {
   const platform = opts.platform ?? process.platform;
+  const isWin = platform === "win32";
   const out: string[] = [];
   const seen = new Set<string>();
   const home = realHome();
@@ -329,31 +318,54 @@ export function buildSanitizedPath(opts: {
   const tmpCan = opts.tmpDir ? safeRealpath(opts.tmpDir) : "";
   const fakeHomeCan = opts.fakeHome ? safeRealpath(opts.fakeHome) : "";
   const shimsCan = opts.shimsDir ? safeRealpath(opts.shimsDir) : "";
+  const keyOf = (dir: string): string => (isWin ? foldPath(dir) : dir);
 
   const add = (dir: string, trustedShim = false): void => {
     if (!dir || !isAbsolute(dir) || SBPL_CTRL_RE.test(dir)) return;
-    if (seen.has(dir)) return;
+    const key = keyOf(dir);
+    if (seen.has(key)) return;
     const can = safeRealpath(dir);
     if (!trustedShim) {
       if (workCan !== "" && pathsOverlap(can, workCan)) return;
       if (tmpCan !== "" && pathsOverlap(can, tmpCan)) return;
       if (fakeHomeCan !== "" && pathsOverlap(can, fakeHomeCan)) return;
-      if (home !== "" && dir === home) return;
-      if (homeCan !== "" && can === homeCan) return;
+      if (home !== "" && keyOf(dir) === keyOf(home)) return;
+      if (homeCan !== "" && keyOf(can) === keyOf(homeCan)) return;
       if (opts.seatbeltActive) {
         const okFixed = isInsideFixedRoots(dir, platform) && isInsideFixedRoots(can, platform);
         const okExtra = opts.extraRoots.some((r) => isInsideOrEqual(can, r) && isInsideOrEqual(dir, r));
         if (!okFixed && !okExtra) return;
       }
-    } else if (shimsCan !== "" && can !== shimsCan) {
+    } else if (shimsCan !== "" && keyOf(can) !== keyOf(shimsCan)) {
       return;
     }
-    seen.add(dir);
+    seen.add(key);
     out.push(dir);
   };
 
   if (opts.shimsDir) add(opts.shimsDir, true);
   for (const bin of opts.resolvedBins) add(dirname(bin));
+  if (isWin) {
+    const gitBash = resolveGitBashPath();
+    if (gitBash !== null) {
+      const bashDir = dirname(gitBash);
+      add(bashDir);
+      const gitRoot = dirname(bashDir);
+      const usrBin = join(gitRoot, "usr", "bin");
+      if (existsSync(usrBin)) add(usrBin);
+      const binDir = join(gitRoot, "bin");
+      if (existsSync(binDir)) add(binDir);
+    }
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+    for (const sys of [
+      join(sysRoot, "System32"),
+      sysRoot,
+      join(sysRoot, "System32", "WindowsPowerShell", "v1.0"),
+    ]) {
+      add(sys);
+    }
+    return out.join(";");
+  }
   for (const root of opts.extraRoots) add(join(root, "bin"));
   for (const sys of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) {
     if (!seen.has(sys)) {
@@ -385,7 +397,7 @@ export function loadV3Profile(kind: V3ProfileKind): string {
   const cached = v3ProfileCache.get(kind);
   if (cached !== undefined) return cached;
   try {
-    const text = readFileSync(resolveV3ProfilePath(kind), "utf8");
+    const text = readFileSync(resolveV3ProfilePath(kind), "utf8").replace(/\r\n/g, "\n");
     v3ProfileCache.set(kind, text);
     return text;
   } catch {

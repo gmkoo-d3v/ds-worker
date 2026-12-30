@@ -12,10 +12,11 @@ You are the supervisor. The worker — whatever model `DS_MODEL` (or a role over
 `ds-worker` v3 is a standalone zero-runtime-dependency Node.js (`>=22`) CLI with a
 Head/Hands architecture: Head talks to any OpenAI-compatible HTTP/SSE endpoint (zero
 OpenCode, zero `curl`, completely separate from `~/.pi`); Hands runs file tools and
-bash commands inside zero-network allowlist macOS Seatbelt profiles (`reader.sb`,
-`worker.sb`, `helper.sb`). OS Seatbelt isolation is **macOS-only** — on Linux / WSL2
-(where `/mnt/c` host files may be mounted), `worker` bash commands run without OS
-sandboxing.
+bash commands inside zero-network allowlist OS sandboxes (macOS Seatbelt `reader.sb`/
+`worker.sb`/`helper.sb` or Linux `bwrap`). On native Windows 11 (`Node >= 22` + Git for
+Windows), `DS_WORKER_SANDBOX` defaults to `off` (Git Bash without OS sandboxing),
+`DS_API_KEY_ENV` is preferred (direct-key configs verify owner-only NTFS ACLs), and
+CLI entrypoints are `skills/worker/bin/ds-worker.cmd` and `skills/worker/bin/ds-doctor.cmd`.
 
 ## You do this yourself (never delegate)
 
