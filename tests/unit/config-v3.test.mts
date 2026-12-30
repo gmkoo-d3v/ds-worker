@@ -11,6 +11,7 @@ import {
   detectLegacyV2Config,
   evaluateVerifyNetworkPolicy,
   isSecretLikeEnvName,
+  isSensitiveEndpointQueryKey,
   maskApiKeyEnvName,
   normalizeEndpointForBinding,
   parseConfigValue,
@@ -278,6 +279,35 @@ test("resolveRoleConfig enforces field inheritance, multi-layer destination-cred
   } finally {
     rmSync(noCtx.dir, { recursive: true, force: true });
   }
+});
+
+test("isSensitiveEndpointQueryKey flags credential-bearing names and allows benign lookalikes", () => {
+  const rejected = [
+    "api_key", "api-key", "apikey", "key", "token", "access_token", "access-token",
+    "x-api-key", "authorization", "auth", "password", "credential", "secret", "sig",
+    "client_secret", "app_key", "apiToken", "x_api_key", "auth_token", "passwd", "pwd",
+    "signature", "api_token", "access_key", "private_key", "secret_key", "session_token",
+    "refresh_token", "id_token", "subscription_key",
+  ];
+  for (const key of rejected) {
+    assert.equal(isSensitiveEndpointQueryKey(key), true, key);
+  }
+
+  const allowed = [
+    "api-version", "max_tokens", "sort_key", "cache_key", "partition_key", "bypass",
+    "passthrough", "author", "assign", "design", "signature_version", "signature_alg", "auth_type",
+  ];
+  for (const key of allowed) {
+    assert.equal(isSensitiveEndpointQueryKey(key), false, key);
+  }
+
+  assert.throws(() => normalizeEndpointForBinding("https://api.example.com/v1?api_key=sekret"), ConfigError);
+  assert.throws(() => normalizeEndpointForBinding("https://api.example.com/v1?api-key=sekret"), ConfigError);
+  assert.equal(normalizeEndpointForBinding("https://api.example.com/v1?api_key=sekret", { strict: false }), "https://api.example.com:443/v1");
+  assert.equal(normalizeEndpointForBinding("https://api.example.com/v1?api-version=2024-01-01"), "https://api.example.com:443/v1");
+  assert.throws(() => normalizeEndpointForBinding("https://api.example.com/v1?api_key=sekret", { strict: true }), ConfigError);
+  assert.throws(() => normalizeEndpointForBinding("https://api.example.com/v1?token=sekret", { strict: true }), ConfigError);
+  assert.throws(() => normalizeEndpointForBinding("https://user:pass@api.example.com/v1", { strict: true }), ConfigError);
 });
 
 test("collectSecretValues and buildRedactor mask all 5 encoding variants for file and env keys", () => {

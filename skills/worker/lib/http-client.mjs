@@ -1,4 +1,4 @@
-import { buildRedactor } from "./config.mjs";
+import { buildRedactor, isSensitiveEndpointQueryKey } from "./config.mjs";
 import { MAX_PROBE_ALIASES_PER_MODEL, MAX_PROBE_MODELS, MAX_PROBE_MODEL_ID_CHARS, probeModelsImpl, } from "./http-models.mjs";
 import { MAX_ARGS_BYTES, MAX_BODY_BYTES, MAX_EVENTS, MAX_LINE_BYTES, ProtocolError, mergeUsage, normalizeUsage, parseChatSseStream, parseNonStreamChatJson, } from "./http-sse.mjs";
 export { MAX_ARGS_BYTES, MAX_BODY_BYTES, MAX_EVENTS, MAX_LINE_BYTES, MAX_PROBE_ALIASES_PER_MODEL, MAX_PROBE_MODELS, MAX_PROBE_MODEL_ID_CHARS, ProtocolError, mergeUsage, parseChatSseStream, };
@@ -14,22 +14,6 @@ export class HttpClientError extends Error {
 }
 const CTRL_RE = /[\r\n\0]/;
 const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
-const SENSITIVE_QUERY_KEYS = new Set([
-    "api_key",
-    "api-key",
-    "apikey",
-    "key",
-    "token",
-    "access_token",
-    "access-token",
-    "x-api-key",
-    "authorization",
-    "auth",
-    "password",
-    "credential",
-    "secret",
-    "sig",
-]);
 function isPlainObject(v) {
     return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -60,7 +44,7 @@ export function validateV3Endpoint(raw, hasApiKey) {
         throw new HttpClientError("model endpoint must not contain userinfo");
     }
     for (const key of url.searchParams.keys()) {
-        if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        if (isSensitiveEndpointQueryKey(key)) {
             throw new HttpClientError(`model endpoint query parameter '${key}' is forbidden`);
         }
     }

@@ -1,4 +1,4 @@
-import { buildRedactor } from "./config.mts";
+import { buildRedactor, isSensitiveEndpointQueryKey } from "./config.mts";
 import type { StreamUsageMode } from "./config.mts";
 import {
   MAX_PROBE_ALIASES_PER_MODEL,
@@ -80,23 +80,6 @@ export type ValidatedEndpoint = {
 
 const CTRL_RE = /[\r\n\0]/;
 const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
-const SENSITIVE_QUERY_KEYS = new Set([
-  "api_key",
-  "api-key",
-  "apikey",
-  "key",
-  "token",
-  "access_token",
-  "access-token",
-  "x-api-key",
-  "authorization",
-  "auth",
-  "password",
-  "credential",
-  "secret",
-  "sig",
-]);
-
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -128,7 +111,7 @@ export function validateV3Endpoint(raw: string, hasApiKey: boolean): ValidatedEn
     throw new HttpClientError("model endpoint must not contain userinfo");
   }
   for (const key of url.searchParams.keys()) {
-    if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+    if (isSensitiveEndpointQueryKey(key)) {
       throw new HttpClientError(`model endpoint query parameter '${key}' is forbidden`);
     }
   }

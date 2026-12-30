@@ -678,22 +678,62 @@ export function detectLegacyV2Config(
   };
 }
 
-const ENDPOINT_SENSITIVE_QUERY_KEYS = new Set([
-  "api_key",
-  "api-key",
+const SENSITIVE_QUERY_TOKENS = new Set([
   "apikey",
-  "key",
-  "token",
-  "access_token",
-  "access-token",
-  "x-api-key",
   "authorization",
-  "auth",
   "password",
-  "credential",
+  "passwd",
+  "pwd",
   "secret",
-  "sig",
+  "credential",
+  "credentials",
+  "passphrase",
+  "bearer",
+  "jwt",
 ]);
+
+const SENSITIVE_QUERY_LAST_TOKENS = new Set(["auth", "sig", "signature"]);
+
+const SENSITIVE_QUERY_QUALIFIERS = new Set([
+  "api",
+  "app",
+  "access",
+  "auth",
+  "client",
+  "private",
+  "secret",
+  "session",
+  "refresh",
+  "id",
+  "subscription",
+  "credential",
+  "credentials",
+  "sig",
+  "signature",
+  "token",
+  "key",
+  "bearer",
+  "oauth",
+  "jwt",
+]);
+
+export function isSensitiveEndpointQueryKey(key: string): boolean {
+  const tokens = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[-_.\s]+/)
+    .map((t) => t.toLowerCase())
+    .filter((t) => t !== "");
+  if (tokens.length === 0) return false;
+  if (tokens.some((t) => SENSITIVE_QUERY_TOKENS.has(t))) return true;
+  const last = tokens[tokens.length - 1] ?? "";
+  if (SENSITIVE_QUERY_LAST_TOKENS.has(last)) return true;
+  if (last === "key" || last === "token") {
+    if (tokens.length === 1) return true;
+    if (tokens.slice(0, -1).some((t) => SENSITIVE_QUERY_QUALIFIERS.has(t))) return true;
+  }
+  return false;
+}
 
 export function normalizeEndpointForBinding(raw: string, opts?: { strict?: boolean }): string {
   if (raw === "" || CTRL_RE.test(raw)) throw new ConfigError("invalid endpoint URL");
@@ -714,7 +754,7 @@ export function normalizeEndpointForBinding(raw: string, opts?: { strict?: boole
       throw new ConfigError("endpoint must not contain userinfo");
     }
     for (const key of url.searchParams.keys()) {
-      if (ENDPOINT_SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+      if (isSensitiveEndpointQueryKey(key)) {
         throw new ConfigError(`endpoint query parameter '${key}' is forbidden`);
       }
     }

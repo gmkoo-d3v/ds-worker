@@ -75,6 +75,29 @@ test("endpoint guards enforce loopback, forbid userinfo, non-loopback http+key, 
   assert.throws(() => validateV3Endpoint("ftp://api.example.com/v1", false), HttpClientError);
 });
 
+test("validateV3Endpoint rejects sensitive query parameter names and allows benign lookalikes", () => {
+  const rejected = [
+    "api_key", "api-key", "apikey", "key", "token", "access_token", "access-token",
+    "x-api-key", "authorization", "auth", "password", "credential", "secret", "sig",
+    "client_secret", "app_key", "apiToken", "x_api_key", "auth_token", "passwd", "pwd",
+    "signature", "api_token", "access_key", "private_key", "secret_key", "session_token",
+    "refresh_token", "id_token", "subscription_key",
+  ];
+  for (const key of rejected) {
+    assert.throws(() => validateV3Endpoint(`https://api.example.com/v1?${key}=sekret`, false), HttpClientError, key);
+  }
+
+  const allowed = [
+    "api-version", "max_tokens", "sort_key", "cache_key", "partition_key", "bypass",
+    "passthrough", "author", "assign", "design", "signature_version", "signature_alg", "auth_type",
+  ];
+  for (const key of allowed) {
+    const parsed = validateV3Endpoint(`https://api.example.com/v1?${key}=ok`, false);
+    assert.equal(describeV3Endpoint(parsed), "https (remote, port 443)");
+    assert.equal(parsed.url.searchParams.get(key), "ok");
+  }
+});
+
 test("parseChatSseStream replays P0 S1 fixtures at 1-byte UTF-8 chunks and separates reasoning", async () => {
   for (const name of ["local-sse-tool-loop.sse", "local-sse-recovery.sse"]) {
     const raw = readFileSync(join(FIXTURES_DIR, name), "utf8");
