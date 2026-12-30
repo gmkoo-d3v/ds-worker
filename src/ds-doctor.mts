@@ -7,6 +7,7 @@ import {
   V3_ALL_KEYS,
   V3_LEGACY_KEY_MAP,
   V3_ROLES,
+  VALID_EFFORT_VALUES,
   buildRedactor,
   collectSecretValues,
   configPath,
@@ -168,6 +169,13 @@ async function doctorV3(args: string[], snapshot: ConfigSnapshot): Promise<numbe
   }
   if (!isValidPosSafeInt(maxVal)) {
     report(`DS_MAX_RUNTIME invalid: must be an integer between 1 and ${Number.MAX_SAFE_INTEGER}`, false);
+  }
+  const effortKeys = ["DS_EFFORT", ...V3_ROLES.map((r) => `DS_${r.toUpperCase()}_EFFORT`)];
+  for (const key of effortKeys) {
+    const val = process.env[key] || snapshot.entries.get(key) || "";
+    if (val !== "" && !VALID_EFFORT_VALUES.has(val.trim().toLowerCase())) {
+      report(`${key} invalid: '${val}' (expected none|low|medium|high|max|off|minimal|xhigh)`, false);
+    }
   }
 
   checkRealDirCopies(out);

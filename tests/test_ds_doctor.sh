@@ -287,6 +287,15 @@ check "Carbon #6: zero DS_MAX_RUNTIME fails" eval '[ "$RC" -eq 1 ] && grep -q "F
 DS_MAX_RUNTIME=9223372036854775807 run --config
 check "Carbon #6: unsafe-int DS_MAX_RUNTIME fails" eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_MAX_RUNTIME invalid" "$TMP/out"'
 
+DS_EFFORT=none DS_WORKER_EFFORT=max run --config
+check "effort ladder: DS_EFFORT=none and DS_WORKER_EFFORT=max pass validation" [ "$RC" -eq 0 ]
+
+DS_EFFORT=ultra run --config
+check "effort ladder: invalid DS_EFFORT fails validation" eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_EFFORT invalid" "$TMP/out"'
+
+DS_WORKER_EFFORT=bogus run --config
+check "effort ladder: invalid DS_WORKER_EFFORT fails validation" eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_WORKER_EFFORT invalid" "$TMP/out"'
+
 # ---- Sol #5 (query-routed dedup) & Sol #9 (empty Chat / tool_calls Chat live probe rejection) ----
 P57_URL_FILE="$TMP/p57-doc-url"
 P57_MODE_FILE="$TMP/p57-doc-mode"

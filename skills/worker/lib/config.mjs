@@ -171,6 +171,13 @@ export function sandboxPolicy(stateDir, activeSnapshot) {
 // v3 Configuration Schema, Single-FD Snapshot, Key Binding & Redaction (P2a)
 // ---------------------------------------------------------------------------
 export const V3_ROLES = ["explorer", "reviewer", "worker", "critic", "direct"];
+export const EFFORT_LEVELS = ["none", "low", "medium", "high", "max"];
+export const VALID_EFFORT_VALUES = new Set([
+    ...EFFORT_LEVELS,
+    "off",
+    "minimal",
+    "xhigh",
+]);
 export const V3_ROLE_SUFFIXES = [
     "MODEL",
     "ENDPOINT",
@@ -742,6 +749,16 @@ function checkNoCtrl(label, value) {
         throw new ConfigError(`${label} must not contain CR, LF, or NUL`);
     }
 }
+export function normalizeEffort(label, raw) {
+    checkNoCtrl(label, raw);
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === "")
+        return "";
+    if (!VALID_EFFORT_VALUES.has(trimmed)) {
+        throw new ConfigError(`invalid ${label} '${raw}' (expected none|low|medium|high|max|off|minimal|xhigh)`);
+    }
+    return trimmed;
+}
 function parsePositiveInt(label, raw) {
     if (!POSITIVE_INT_RE.test(raw)) {
         throw new ConfigError(`${label} must be a positive integer`);
@@ -930,6 +947,9 @@ export function resolveRoleConfig(role, snapshot, cli = {}, env = process.env) {
         }
         checkNoCtrl(apiKeyEnv, resolved);
         apiKey = resolved;
+    }
+    if (effort !== "") {
+        effort = normalizeEffort("EFFORT", effort);
     }
     if (wireRaw !== "chat" && wireRaw !== "responses") {
         throw new ConfigError(`invalid WIRE mode '${wireRaw}' (expected 'chat' or 'responses')`);

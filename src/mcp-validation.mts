@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
+  VALID_EFFORT_VALUES,
   canonicalPath,
   overlapsPi,
   pathsOverlap,
@@ -456,7 +457,11 @@ export function validateDsRunArgs(
     if (typeof args.effort !== "string" || args.effort.startsWith("-") || !EFFORT_RE.test(args.effort)) {
       return { ok: false, error: "effort must match ^[A-Za-z0-9._-]+$ and not start with '-'" };
     }
-    effort = args.effort;
+    const normalizedEffort = args.effort.toLowerCase();
+    if (!VALID_EFFORT_VALUES.has(normalizedEffort)) {
+      return { ok: false, error: "effort must be one of: none, low, medium, high, max, off, minimal, xhigh" };
+    }
+    effort = normalizedEffort;
   }
 
   let wire: "chat" | "responses" | undefined;

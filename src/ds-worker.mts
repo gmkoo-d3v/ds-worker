@@ -13,6 +13,7 @@ import {
   collectSecretValues,
   configPath,
   detectLegacyV2Config,
+  normalizeEffort,
   overlapsPi,
   pathsOverlap,
   protectedPaths,
@@ -98,7 +99,7 @@ options:
   --model <name>             override model for this call
   --endpoint <url>           override OpenAI-compatible endpoint URL
   --api-key-env <VAR>        override env var name holding the API key
-  --effort <level>           override reasoning effort (e.g. max, high, medium, low)
+  --effort <level>           override reasoning effort (none|low|medium|high|max|off)
   --variant <level>          alias for --effort
   --wire <chat|responses>    override wire protocol (responses only for critic/direct)
   --max-runtime <sec>        give the run up after this long
@@ -204,7 +205,7 @@ type Result = {
   sandbox: string;
 };
 
-let activeRedact: (s: string) => string = (s) => s;
+let activeRedact: (s: string) => string = buildRedactor([]);
 const lifecycle: { run: string; started: boolean } = { run: "", started: false };
 const cancel = new AbortController();
 let outputJson = false;
@@ -537,8 +538,24 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
       case "--model": model = value; modelExplicit = true; index += 1; break;
       case "--endpoint": endpoint = value; index += 1; break;
       case "--api-key-env": apiKeyEnv = value; index += 1; break;
-      case "--effort": effort = value; index += 1; break;
-      case "--variant": variant = value; index += 1; break;
+      case "--effort": {
+        try {
+          effort = normalizeEffort("--effort", value);
+        } catch (error) {
+          throw new Refusal(error instanceof Error ? error.message : String(error));
+        }
+        index += 1;
+        break;
+      }
+      case "--variant": {
+        try {
+          variant = normalizeEffort("--variant", value);
+        } catch (error) {
+          throw new Refusal(error instanceof Error ? error.message : String(error));
+        }
+        index += 1;
+        break;
+      }
       case "--wire": wire = value; index += 1; break;
       case "--max-runtime": maxRuntime = value; index += 1; break;
       case "--dir": dir = value; index += 1; break;

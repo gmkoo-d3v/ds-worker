@@ -20,6 +20,7 @@ import {
   ConfigError,
   V3_ALL_KEYS,
   V3_ROLES,
+  VALID_EFFORT_VALUES,
   canonicalPath,
   isSecretLikeEnvName,
   normalizeEndpointForBinding,
@@ -193,6 +194,12 @@ export function validateSetupEntry(
       if (pathsOverlap(stateCan, cfgCan) || pathsOverlap(stateCan, cfgDirCan)) {
         throw new SetupError("DS_STATE_DIR must not overlap config path", 2);
       }
+    }
+    return;
+  }
+  if (key === "DS_EFFORT" || key.endsWith("_EFFORT")) {
+    if (!VALID_EFFORT_VALUES.has(value.trim().toLowerCase())) {
+      throw new SetupError(`${key} must be one of: none, low, medium, high, max, off, minimal, xhigh`, 2);
     }
     return;
   }

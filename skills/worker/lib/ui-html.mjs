@@ -160,10 +160,11 @@ export function renderHtml(csrfToken) {
           <label>Effort</label>
           <select id="effort">
             <option value="">(inherit)</option>
-            <option value="max">max</option>
-            <option value="high">high</option>
-            <option value="medium">medium</option>
+            <option value="none">none</option>
             <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="max">max</option>
             <option value="off">off</option>
           </select>
         </div>

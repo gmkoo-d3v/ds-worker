@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { RefusalError, estimateTokens, loadAttachmentsNoFollow, runAgentLoop } from "./agent-loop.mjs";
 import { LockHeldError, applyNamed, lock, promoteStagedResultFile, readJsonResultFile, readLifecycleDetailed, readValidStagedResult, writeLifecycle } from "./apply.mjs";
 import { fold } from "./capture.mjs";
-import { buildRedactor, canonicalPath, collectSecretValues, configPath, detectLegacyV2Config, overlapsPi, pathsOverlap, protectedPaths, readConfigSnapshot, realHome, redactJsonValue, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
+import { buildRedactor, canonicalPath, collectSecretValues, configPath, detectLegacyV2Config, normalizeEffort, overlapsPi, pathsOverlap, protectedPaths, readConfigSnapshot, realHome, redactJsonValue, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
 import { DEFAULT_PROGRESS_INTERVAL_SEC, DetachRefusalError, RESULT_MAX_BYTES, STAGED_RESULT_FILENAME, allocateDetachedRunDir, isSafeRunId, resolveDetachedRunDir, runCancel, runStatus, runWait, serializeBoundedResultJson, spawnDetachedRun, startProgressHeartbeat, updateDetachedCompleted, } from "./detach.mjs";
 import { DEFAULT_GC_TTL_MS, parseDurationMs, runGc } from "./gc.mjs";
 import { HelperLaunchRefusal, HelperSweepError, removeRunInHelperSandboxSync, runBashInHands, runHelperInSandbox } from "./hands.mjs";
@@ -58,7 +58,7 @@ options:
   --model <name>             override model for this call
   --endpoint <url>           override OpenAI-compatible endpoint URL
   --api-key-env <VAR>        override env var name holding the API key
-  --effort <level>           override reasoning effort (e.g. max, high, medium, low)
+  --effort <level>           override reasoning effort (none|low|medium|high|max|off)
   --variant <level>          alias for --effort
   --wire <chat|responses>    override wire protocol (responses only for critic/direct)
   --max-runtime <sec>        give the run up after this long
@@ -93,7 +93,7 @@ class Refusal extends Error {
         this.survivors = survivors;
     }
 }
-let activeRedact = (s) => s;
+let activeRedact = buildRedactor([]);
 const lifecycle = { run: "", started: false };
 const cancel = new AbortController();
 let outputJson = false;
@@ -440,14 +440,26 @@ async function parseArgs(argv, snapshot) {
                 apiKeyEnv = value;
                 index += 1;
                 break;
-            case "--effort":
-                effort = value;
+            case "--effort": {
+                try {
+                    effort = normalizeEffort("--effort", value);
+                }
+                catch (error) {
+                    throw new Refusal(error instanceof Error ? error.message : String(error));
+                }
                 index += 1;
                 break;
-            case "--variant":
-                variant = value;
+            }
+            case "--variant": {
+                try {
+                    variant = normalizeEffort("--variant", value);
+                }
+                catch (error) {
+                    throw new Refusal(error instanceof Error ? error.message : String(error));
+                }
                 index += 1;
                 break;
+            }
             case "--wire":
                 wire = value;
                 index += 1;

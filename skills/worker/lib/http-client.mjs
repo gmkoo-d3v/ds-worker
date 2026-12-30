@@ -551,7 +551,8 @@ export async function callChatCompletions(opts) {
     }
     else if (neg?.effort !== undefined) {
         activeEffort = normalizeRequestEffort(neg.effort);
-        if (normalizeRequestEffort(opts.effort)?.toLowerCase() === "max" && activeEffort?.toLowerCase() === "high") {
+        const origEffort = normalizeRequestEffort(opts.effort)?.toLowerCase();
+        if ((origEffort === "max" || origEffort === "xhigh") && activeEffort?.toLowerCase() === "high") {
             retriedEffortDowngrade = true;
         }
     }
@@ -633,7 +634,8 @@ export async function callChatCompletions(opts) {
                     }
                 }
                 if (allowEffortFallback && activeEffort !== undefined && isReasoningEffortUnsupportedError(res.status, errText)) {
-                    if (activeEffort.toLowerCase() === "max" && !retriedEffortDowngrade) {
+                    const lowerEffort = activeEffort.toLowerCase();
+                    if ((lowerEffort === "max" || lowerEffort === "xhigh") && !retriedEffortDowngrade) {
                         retriedEffortDowngrade = true;
                         activeEffort = "high";
                         continue;
@@ -874,7 +876,8 @@ export async function callResponses(opts) {
                     errText = "";
                 }
                 if (allowEffortFallback && activeEffort !== undefined && isReasoningEffortUnsupportedError(res.status, errText)) {
-                    if (activeEffort.toLowerCase() === "max" && !retriedEffortDowngrade) {
+                    const lowerEffort = activeEffort.toLowerCase();
+                    if ((lowerEffort === "max" || lowerEffort === "xhigh") && !retriedEffortDowngrade) {
                         retriedEffortDowngrade = true;
                         activeEffort = "high";
                         continue;

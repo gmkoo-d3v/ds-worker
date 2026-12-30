@@ -2235,3 +2235,24 @@ test("FINAL-r14 B7 (Astra L2): setup rejects option-like values for value-taking
     });
     assert.equal(res, 2);
   }));
+
+test("setup accepts none..max effort ladder and legacy aliases while rejecting invalid effort", () =>
+  withTemp(async (dir, setup) => {
+    const cfg = join(dir, "effort.cfg");
+    for (const lvl of ["none", "low", "medium", "high", "max", "off", "minimal", "xhigh"]) {
+      const io = captureStreams();
+      const rc = await setup.runSetup(
+        ["--non-interactive", "--no-doctor", "--config", cfg, "--endpoint", "http://127.0.0.1:8000/v1", "--model", "demo", "--effort", lvl],
+        { isTTY: false, env: { HOME: dir }, stdout: io.stdout as unknown as NodeJS.WritableStream, stderr: io.stderr as unknown as NodeJS.WritableStream },
+      );
+      assert.equal(rc, 0, `${lvl}: ${io.stderr.text()}`);
+      assert.equal(readConfigSnapshot(cfg).entries.get("DS_EFFORT"), lvl);
+    }
+    const ioBad = captureStreams();
+    const rcBad = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--endpoint", "http://127.0.0.1:8000/v1", "--model", "demo", "--effort", "ultra"],
+      { isTTY: false, env: { HOME: dir }, stdout: ioBad.stdout as unknown as NodeJS.WritableStream, stderr: ioBad.stderr as unknown as NodeJS.WritableStream },
+    );
+    assert.equal(rcBad, 2);
+    assert.match(ioBad.stderr.text(), /DS_EFFORT must be one of/);
+  }));

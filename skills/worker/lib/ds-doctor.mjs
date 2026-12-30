@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { join } from "node:path";
-import { V3_ALL_KEYS, V3_LEGACY_KEY_MAP, V3_ROLES, buildRedactor, collectSecretValues, configPath, detectLegacyV2Config, isSecretLikeEnvName, maskApiKeyEnvName, overlapsPi, readConfigSnapshot, realHome, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
+import { V3_ALL_KEYS, V3_LEGACY_KEY_MAP, V3_ROLES, VALID_EFFORT_VALUES, buildRedactor, collectSecretValues, configPath, detectLegacyV2Config, isSecretLikeEnvName, maskApiKeyEnvName, overlapsPi, readConfigSnapshot, realHome, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
 import { HttpClientError, ProtocolError, callChatCompletions, callResponses, describeV3Endpoint, probeModels, validateV3Endpoint, } from "./http-client.mjs";
 import { callerDir, onPath, settle } from "./io.mjs";
 import { ensureMktempShim, v3SandboxProblem } from "./sandbox.mjs";
@@ -153,6 +153,13 @@ async function doctorV3(args, snapshot) {
     }
     if (!isValidPosSafeInt(maxVal)) {
         report(`DS_MAX_RUNTIME invalid: must be an integer between 1 and ${Number.MAX_SAFE_INTEGER}`, false);
+    }
+    const effortKeys = ["DS_EFFORT", ...V3_ROLES.map((r) => `DS_${r.toUpperCase()}_EFFORT`)];
+    for (const key of effortKeys) {
+        const val = process.env[key] || snapshot.entries.get(key) || "";
+        if (val !== "" && !VALID_EFFORT_VALUES.has(val.trim().toLowerCase())) {
+            report(`${key} invalid: '${val}' (expected none|low|medium|high|max|off|minimal|xhigh)`, false);
+        }
     }
     checkRealDirCopies(out);
     const resolvedRoles = [];

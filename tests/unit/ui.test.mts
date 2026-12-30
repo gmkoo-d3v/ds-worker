@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import type * as Ui from "../../src/ui.mts";
 import { readConfigSnapshot, resolveRoleConfig } from "../../src/config.mts";
+import { renderHtml } from "../../src/ui-html.mts";
 
 const UI_URL = new URL("../../src/ui.mjs", import.meta.url).href;
 
@@ -1742,4 +1743,11 @@ test("FINAL-r15 B5 (R15-L1): ui --config --no-open rejects option-like value wit
   });
   assert.equal(rc, 2);
   assert.match(errOut, /missing value for --config/);
+});
+
+test("ui html selector offers none..max and off effort options", () => {
+  const html = renderHtml("test-csrf");
+  for (const lvl of ["none", "low", "medium", "high", "max", "off"]) {
+    assert.match(html, new RegExp(`<option value="${lvl}">${lvl}</option>`));
+  }
 });

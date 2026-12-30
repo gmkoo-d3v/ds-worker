@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ConfigError,
+  EFFORT_LEVELS,
+  VALID_EFFORT_VALUES,
   buildRedactor,
   collectSecretValues,
   detectLegacyV2Config,
@@ -13,6 +15,7 @@ import {
   isSecretLikeEnvName,
   isSensitiveEndpointQueryKey,
   maskApiKeyEnvName,
+  normalizeEffort,
   normalizeEndpointForBinding,
   parseConfigValue,
   readConfigSnapshot,
@@ -878,4 +881,31 @@ test("buildRedactor redacts high-confidence credential patterns", () => {
   const explicit = buildRedactor(["my-explicit-secret"])("value my-explicit-secret end");
   assert.ok(explicit.includes("[REDACTED]"), "expected explicit secret to be masked");
   assert.ok(!explicit.includes("my-explicit-secret"), "expected explicit secret to be removed");
+});
+
+test("resolveRoleConfig accepts full none..max effort ladder and legacy aliases while rejecting invalid values", () => {
+  assert.deepEqual([...EFFORT_LEVELS], ["none", "low", "medium", "high", "max"]);
+  for (const lvl of ["none", "low", "medium", "high", "max", "off", "minimal", "xhigh"]) {
+    assert.equal(VALID_EFFORT_VALUES.has(lvl), true, lvl);
+    assert.equal(normalizeEffort("DS_EFFORT", lvl.toUpperCase()), lvl);
+  }
+  assert.throws(() => normalizeEffort("DS_EFFORT", "bogus"), ConfigError);
+
+  const cfg = makeTempCfg("DS_MODEL=m\nDS_ENDPOINT=http://127.0.0.1:8888/v1\nDS_CONTEXT_WINDOW=65536\n");
+  try {
+    const snap = readConfigSnapshot(cfg.file);
+    for (const lvl of ["none", "low", "medium", "high", "max", "off", "minimal", "xhigh"]) {
+      const viaCli = resolveRoleConfig("worker", snap, { effort: lvl }, {});
+      assert.equal(viaCli.effort, lvl);
+      const viaEnv = resolveRoleConfig("direct", snap, {}, { DS_EFFORT: lvl.toUpperCase() });
+      assert.equal(viaEnv.effort, lvl);
+      const viaRoleEnv = resolveRoleConfig("critic", snap, {}, { DS_CRITIC_EFFORT: lvl.toUpperCase() });
+      assert.equal(viaRoleEnv.effort, lvl);
+    }
+    assert.throws(() => resolveRoleConfig("worker", snap, { effort: "ultra" }, {}), ConfigError);
+    assert.throws(() => resolveRoleConfig("worker", snap, {}, { DS_EFFORT: "extreme" }), ConfigError);
+    assert.throws(() => resolveRoleConfig("worker", snap, {}, { DS_WORKER_EFFORT: "bogus" }), ConfigError);
+  } finally {
+    rmSync(cfg.dir, { recursive: true, force: true });
+  }
 });

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmdirSync, unlinkSync, writeSync, } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { ConfigError, V3_ALL_KEYS, V3_ROLES, canonicalPath, isSecretLikeEnvName, normalizeEndpointForBinding, overlapsPi, parseConfigValue, pathsOverlap, realHome, serializeConfigValue, validateConfigDirAncestors, } from "./config.mjs";
+import { ConfigError, V3_ALL_KEYS, V3_ROLES, VALID_EFFORT_VALUES, canonicalPath, isSecretLikeEnvName, normalizeEndpointForBinding, overlapsPi, parseConfigValue, pathsOverlap, realHome, serializeConfigValue, validateConfigDirAncestors, } from "./config.mjs";
 import { validateV3Endpoint } from "./http-client.mjs";
 import { absent, callerDir } from "./io.mjs";
 const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -147,6 +147,12 @@ export function validateSetupEntry(key, value, targetConfig, env = process.env) 
             if (pathsOverlap(stateCan, cfgCan) || pathsOverlap(stateCan, cfgDirCan)) {
                 throw new SetupError("DS_STATE_DIR must not overlap config path", 2);
             }
+        }
+        return;
+    }
+    if (key === "DS_EFFORT" || key.endsWith("_EFFORT")) {
+        if (!VALID_EFFORT_VALUES.has(value.trim().toLowerCase())) {
+            throw new SetupError(`${key} must be one of: none, low, medium, high, max, off, minimal, xhigh`, 2);
         }
         return;
     }

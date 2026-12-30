@@ -551,4 +551,22 @@ set -e
 grep -q '"outcome": "REFUSED"' <<<"$WAIT_JSON_OUT" || fail "wait --timeout --json did not emit JSON REFUSED: $WAIT_JSON_OUT"
 pass "R15-L1: wait --timeout --json preserves JSON refusal output"
 
+set +e
+EFF_NONE_OUT="$(node "$WORKER" direct --effort none --json --quiet "hi" 2>&1)"
+EFF_NONE_RC=$?
+set -e
+[ "$EFF_NONE_RC" -eq 0 ] || fail "direct --effort none exited $EFF_NONE_RC: $EFF_NONE_OUT"
+set +e
+EFF_BAD_OUT="$(node "$WORKER" direct --effort ultra --json --quiet "hi" 2>&1)"
+EFF_BAD_RC=$?
+set -e
+[ "$EFF_BAD_RC" -eq 2 ] || fail "direct --effort ultra exited $EFF_BAD_RC (expected 2)"
+set +e
+EFF_SEC_OUT="$(node "$WORKER" direct --effort "sk-live-secret1234567890" --json --quiet "hi" 2>&1)"
+EFF_SEC_RC=$?
+set -e
+[ "$EFF_SEC_RC" -eq 2 ] || fail "direct --effort secret exited $EFF_SEC_RC (expected 2)"
+! grep -q "sk-live-secret1234567890" <<<"$EFF_SEC_OUT" || fail "direct --effort echoed unredacted secret: $EFF_SEC_OUT"
+pass "CLI --effort accepts none, rejects invalid values, and redacts credential patterns"
+
 printf 'ALL v3 CLI checks passed\n'

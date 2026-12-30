@@ -68,7 +68,7 @@ versioned, flash, ultrafast, and US router lineup including `deepseek-v4p1-flash
 `ds-doctor [--config|--offline|--live|--probe-effort]` to verify.
 
 Options: `--file` attach (repeatable; 4 MiB each, 8 MiB total; required for `critic`, optional for `direct`) · `--model` ·
-`--endpoint` · `--api-key-env` (never `--api-key` on argv) · `--effort` / `--variant`
+`--endpoint` · `--api-key-env` (never `--api-key` on argv) · `--effort` / `--variant` (`none|low|medium|high|max|off`)
 · `--wire chat|responses` (`responses` supported **only** for 0-tool roles `critic`/`direct`; tool roles use `chat` and reject `responses`) · `--max-runtime <sec>`
 · `--json` (JSON v2 result object) · `--fail-on-verdict` (exit 6 on non-passing verdict)
 · `--detach` (run in background; inspect via `status`/`wait`/`cancel`)

@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { canonicalPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "./config.mjs";
+import { VALID_EFFORT_VALUES, canonicalPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "./config.mjs";
 import { fold, insideFolder } from "./io.mjs";
 import { writerRefusal } from "./isolated-copy.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "./sandbox.mjs";
@@ -406,7 +406,11 @@ export function validateDsRunArgs(args, serverCwd, cfgPath, env) {
         if (typeof args.effort !== "string" || args.effort.startsWith("-") || !EFFORT_RE.test(args.effort)) {
             return { ok: false, error: "effort must match ^[A-Za-z0-9._-]+$ and not start with '-'" };
         }
-        effort = args.effort;
+        const normalizedEffort = args.effort.toLowerCase();
+        if (!VALID_EFFORT_VALUES.has(normalizedEffort)) {
+            return { ok: false, error: "effort must be one of: none, low, medium, high, max, off, minimal, xhigh" };
+        }
+        effort = normalizedEffort;
     }
     let wire;
     if (args.wire !== undefined) {

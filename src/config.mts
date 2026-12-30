@@ -182,6 +182,15 @@ export type WireMode = "chat" | "responses";
 export type StreamUsageMode = "auto" | "on" | "off";
 export type VerifyNetworkMode = "none" | "loopback";
 
+export const EFFORT_LEVELS = ["none", "low", "medium", "high", "max"] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+export const VALID_EFFORT_VALUES: ReadonlySet<string> = new Set([
+  ...EFFORT_LEVELS,
+  "off",
+  "minimal",
+  "xhigh",
+]);
+
 export const V3_ROLE_SUFFIXES = [
   "MODEL",
   "ENDPOINT",
@@ -815,6 +824,16 @@ function checkNoCtrl(label: string, value: string): void {
   }
 }
 
+export function normalizeEffort(label: string, raw: string): string {
+  checkNoCtrl(label, raw);
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "") return "";
+  if (!VALID_EFFORT_VALUES.has(trimmed)) {
+    throw new ConfigError(`invalid ${label} '${raw}' (expected none|low|medium|high|max|off|minimal|xhigh)`);
+  }
+  return trimmed;
+}
+
 function parsePositiveInt(label: string, raw: string): number {
   if (!POSITIVE_INT_RE.test(raw)) {
     throw new ConfigError(`${label} must be a positive integer`);
@@ -1008,6 +1027,9 @@ export function resolveRoleConfig(
     apiKey = resolved;
   }
 
+  if (effort !== "") {
+    effort = normalizeEffort("EFFORT", effort);
+  }
   if (wireRaw !== "chat" && wireRaw !== "responses") {
     throw new ConfigError(`invalid WIRE mode '${wireRaw}' (expected 'chat' or 'responses')`);
   }

@@ -27,6 +27,7 @@ import {
   runMcp,
   trimIncompleteUtf8Tail,
 } from "../../src/mcp.mts";
+import { validateDsRunArgs } from "../../src/mcp-validation.mts";
 
 const DS_WORKER_SCRIPT = fileURLToPath(new URL("../../src/ds-worker.mjs", import.meta.url));
 
@@ -2702,4 +2703,26 @@ if (cmd === "cancel") {
   const events2 = readFileSync(eventsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { cmd: string; run?: string });
   const l3Cancels = events2.filter((e) => e.cmd === "cancel" && e.run === runL3).length;
   assert.equal(l3Cancels, 2, `expected auto-cancel #1 (fail) + explicit ds_cancel #2 (ok), zero shutdown cancel #3; got ${l3Cancels}: ${JSON.stringify(events2)}`);
+});
+
+test("MCP validateDsRunArgs accepts none..max effort ladder and legacy aliases while rejecting invalid values within 2000-byte tool budget", () => {
+  const toolsBytes = Buffer.byteLength(JSON.stringify({ tools: MCP_TOOLS }), "utf8");
+  assert.ok(toolsBytes < 2000, `MCP_TOOLS payload too large: ${toolsBytes} bytes`);
+  const tmpDir = mkdtempSync(join("/tmp", "ds-mcp-effort-"));
+  try {
+    const workDir = join(tmpDir, "work");
+    const cfgDir = join(tmpDir, "cfg");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config");
+    for (const lvl of ["none", "low", "medium", "high", "max", "off", "minimal", "xhigh"]) {
+      const res = validateDsRunArgs({ role: "direct", prompt: "hi", effort: lvl.toUpperCase() }, workDir, cfgPath, process.env);
+      assert.equal(res.ok, true, res.ok ? lvl : `${lvl}: ${res.error}`);
+      if (res.ok) assert.equal(res.value.effort, lvl);
+    }
+    const bad = validateDsRunArgs({ role: "direct", prompt: "hi", effort: "ultra" }, workDir, cfgPath, process.env);
+    assert.equal(bad.ok, false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

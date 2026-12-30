@@ -2733,3 +2733,124 @@ test("FINAL-r15 B6 (R15-M10): duplicate tool_call.id across increasing indices t
     break mockFetchStream;
   }
 });
+
+test("chat and responses transmit none..max reasoning_effort cleanly and fall back on 400/422 rejection", async (t) => {
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    seen.push({ url, body });
+    const model = String(body.model ?? "");
+    const effort = url.endsWith("/responses")
+      ? ((body.reasoning as { effort?: string } | undefined)?.effort)
+      : (body.reasoning_effort as string | undefined);
+
+    if (model === "reject-none-400" && effort === "none") {
+      return Response.json(
+        { error: { message: "Invalid value: 'none'. Supported values for reasoning_effort: low, medium, high", param: "reasoning_effort" } },
+        { status: 400 },
+      );
+    }
+    if (model === "reject-none-422" && effort === "none") {
+      return Response.json(
+        { detail: [{ type: "literal_error", loc: ["body", "reasoning_effort"], msg: "Input should be 'low', 'medium' or 'high'" }] },
+        { status: 422 },
+      );
+    }
+    if (model === "reject-minimal-400" && effort === "minimal") {
+      return Response.json(
+        { error: { message: "Invalid value: 'minimal'. Supported values for reasoning_effort: low, medium, high", param: "reasoning_effort" } },
+        { status: 400 },
+      );
+    }
+    if (model === "reject-xhigh-400" && effort === "xhigh") {
+      return Response.json(
+        { error: { message: "invalid reasoning_effort: xhigh, expected low|medium|high" } },
+        { status: 400 },
+      );
+    }
+    if (model === "reject-xhigh-and-high-400" && (effort === "xhigh" || effort === "high")) {
+      return Response.json(
+        { error: { message: "unsupported parameter: reasoning_effort", param: "reasoning_effort" } },
+        { status: 400 },
+      );
+    }
+    if (url.endsWith("/responses")) {
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      });
+    }
+    return Response.json({
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    });
+  });
+
+  const base = "http://127.0.0.1:8000/v1";
+  const msg = [{ role: "user" as const, content: "hi" }];
+
+  for (const level of ["none", "low", "medium", "high", "max", "minimal", "xhigh"]) {
+    seen.length = 0;
+    await callChatCompletions({ endpoint: base, model: "accept-all", effort: level, messages: msg });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.body.reasoning_effort, level);
+
+    seen.length = 0;
+    await callResponses({ endpoint: base, model: "accept-all", effort: level, input: "hi" });
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0]!.body.reasoning, { effort: level });
+  }
+
+  for (const omitted of ["off", ""]) {
+    seen.length = 0;
+    await callChatCompletions({ endpoint: base, model: "accept-all", effort: omitted, messages: msg });
+    assert.equal(seen.length, 1);
+    assert.equal("reasoning_effort" in seen[0]!.body, false);
+
+    seen.length = 0;
+    await callResponses({ endpoint: base, model: "accept-all", effort: omitted, input: "hi" });
+    assert.equal(seen.length, 1);
+    assert.equal("reasoning" in seen[0]!.body, false);
+  }
+
+  seen.length = 0;
+  await callChatCompletions({ endpoint: base, model: "reject-none-400", effort: "none", messages: msg });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.body.reasoning_effort, "none");
+  assert.equal("reasoning_effort" in seen[1]!.body, false);
+
+  seen.length = 0;
+  await callChatCompletions({ endpoint: base, model: "reject-none-422", effort: "none", messages: msg });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.body.reasoning_effort, "none");
+  assert.equal("reasoning_effort" in seen[1]!.body, false);
+
+  seen.length = 0;
+  await callChatCompletions({ endpoint: base, model: "reject-minimal-400", effort: "minimal", messages: msg });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.body.reasoning_effort, "minimal");
+  assert.equal("reasoning_effort" in seen[1]!.body, false);
+
+  seen.length = 0;
+  await callResponses({ endpoint: base, model: "reject-none-400", effort: "none", input: "hi" });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[0]!.body.reasoning, { effort: "none" });
+  assert.equal("reasoning" in seen[1]!.body, false);
+
+  seen.length = 0;
+  await callChatCompletions({ endpoint: base, model: "reject-xhigh-400", effort: "xhigh", messages: msg });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen.map((s) => s.body.reasoning_effort), ["xhigh", "high"]);
+
+  seen.length = 0;
+  await callResponses({ endpoint: base, model: "reject-xhigh-400", effort: "xhigh", input: "hi" });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen.map((s) => (s.body.reasoning as { effort?: string } | undefined)?.effort), ["xhigh", "high"]);
+
+  seen.length = 0;
+  await callChatCompletions({ endpoint: base, model: "reject-xhigh-and-high-400", effort: "xhigh", messages: msg });
+  assert.equal(seen.length, 3);
+  assert.equal(seen[0]!.body.reasoning_effort, "xhigh");
+  assert.equal(seen[1]!.body.reasoning_effort, "high");
+  assert.equal("reasoning_effort" in seen[2]!.body, false);
+});
