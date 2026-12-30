@@ -263,8 +263,12 @@ export function truncateUtf8(text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES, not
   return useNotice ? `${sliced}${notice}` : sliced;
 }
 
+function normalizeWin32Seg(seg: string): string {
+  return IS_WIN32 ? seg.split(":")[0]!.replace(/[. ]+$/, "") : seg;
+}
+
 export function hasGitComponent(relPath: string): boolean {
-  return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && fold(seg) === ".git");
+  return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && fold(normalizeWin32Seg(seg)) === ".git");
 }
 
 const ALLOWED_DOTENV_TEMPLATES = new Set([
@@ -296,7 +300,7 @@ const SECRET_EXTENSIONS = [
 ] as const;
 
 function isProjectSecretSegment(seg: string): boolean {
-  const lowered = fold(seg);
+  const lowered = fold(normalizeWin32Seg(seg));
   if (lowered === "") return false;
   if (lowered === ".env") return true;
   if (lowered.startsWith(".env.")) {
@@ -356,6 +360,13 @@ export function resolveContainedPath(
   if (rawPath === "" || rawPath.includes("\0")) {
     throw new Error("path must be non-empty and must not contain NUL bytes");
   }
+  if (IS_WIN32) {
+    let checkRaw = rawPath.startsWith("\\\\?\\") ? rawPath.slice(4) : rawPath;
+    if (/^[A-Za-z]:/.test(checkRaw)) checkRaw = checkRaw.slice(2);
+    if (checkRaw.includes(":")) {
+      throw new Error(`path must not contain ':' on Windows: ${rawPath}`);
+    }
+  }
   const rootReal = safeRealpath(rootDir);
   const cwdReal = safeRealpath(cwd);
   if (relativeWithinRoot(cwdReal, rootReal) === null) {
@@ -381,6 +392,9 @@ export function resolveContainedPath(
   }
   if (rel === null || rel.split("/").some((seg) => seg === "..")) {
     throw new Error(`path escapes workspace root: ${rawPath}`);
+  }
+  if (IS_WIN32 && rel.split("/").some((seg) => seg.includes(":"))) {
+    throw new Error(`path must not contain ':' on Windows: ${rawPath}`);
   }
   if (hasGitComponent(rel)) {
     throw new Error(`access to .git path is forbidden: ${rawPath}`);
@@ -437,12 +451,13 @@ export function resolveContainedPath(
   if (relativeWithinRoot(parentReal, rootReal) === null) {
     throw new Error(`resolved parent escapes workspace root: ${rawPath}`);
   }
-  if (opts.blockProjectSecrets) {
-    const finalReal = safeRealpath(cur);
-    const finalRel = relativeWithinRoot(finalReal, rootReal);
-    if (finalRel !== null && isProjectSecretPath(finalRel)) {
-      throw new Error(projectSecretBlockedMessage(rawPath));
-    }
+  const finalReal = safeRealpath(cur);
+  const finalRel = relativeWithinRoot(finalReal, rootReal);
+  if (finalRel !== null && hasGitComponent(finalRel)) {
+    throw new Error(`access to .git path is forbidden: ${rawPath}`);
+  }
+  if (opts.blockProjectSecrets && finalRel !== null && isProjectSecretPath(finalRel)) {
+    throw new Error(projectSecretBlockedMessage(rawPath));
   }
   return { abs: cur, rel };
 }
@@ -1168,8 +1183,8 @@ function execEdit(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
 
 function execWrite(ctx: FileToolContext, args: Record<string, unknown>): ToolExecResult {
   const rawPath = args.path as string;
-  if (rawPath.endsWith("/")) {
-    return { ok: false, output: "error: write path must not end with '/'" };
+  if (rawPath.endsWith("/") || (IS_WIN32 && rawPath.endsWith("\\"))) {
+    return { ok: false, output: rawPath.endsWith("/") ? "error: write path must not end with '/'" : "error: write path must not end with '\\'" };
   }
   const content = args.content as string;
   const outBuf = Buffer.from(content, "utf8");

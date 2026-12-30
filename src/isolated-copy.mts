@@ -226,7 +226,7 @@ export function candidates(before: Scan, after: Scan): string[] {
 
 export type PreparedRun = { run: string; work: string; cwd: string; base: string; before: Scan; excluded: Excluded[]; target: string; prefix: string; ignoreRules: boolean };
 
-const NO_PUSH = IS_WIN32 ? "NUL:\\ds-worker-copy" : "/dev/null/ds-worker-copy";
+const NO_PUSH = IS_WIN32 ? "file:////./NUL/ds-worker-copy" : "/dev/null/ds-worker-copy";
 const pad2 = (value: number): string => String(value).padStart(2, "0");
 
 function sleepSyncMs(ms: number): void {

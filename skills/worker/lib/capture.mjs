@@ -173,12 +173,23 @@ function pathStatMeta(abs) {
 export function linkRisk(path, target) {
     const text = target.toString("utf8");
     const validUtf8 = Buffer.from(text, "utf8").equals(target);
-    const rawParts = text.split("/");
-    if (rawParts.some((part) => fold(part) === ".git"))
+    const rawParts = text.split(/[\\/]/);
+    const normSeg = (part) => part.split(":")[0].replace(/[. ]+$/, "");
+    if (rawParts.some((part) => fold(normSeg(part)) === ".git"))
         return "refuse";
-    if (!validUtf8 || text.startsWith("/"))
+    if (!validUtf8
+        || text.startsWith("/")
+        || text.startsWith("//")
+        || text.startsWith("\\\\")
+        || text.startsWith("\\\\?\\")
+        || /^[A-Za-z]:/.test(text)
+        || text.includes("\\")) {
         return "flag";
-    if (rawParts.some((part) => fold(part).startsWith(".git") || FLAGGED_DIRS.has(fold(part))))
+    }
+    if (rawParts.some((part) => {
+        const f = fold(normSeg(part));
+        return f.startsWith(".git") || FLAGGED_DIRS.has(f);
+    }))
         return "flag";
     const stack = path.includes("/") ? path.split("/").slice(0, -1) : [];
     for (const part of rawParts) {
@@ -193,7 +204,10 @@ export function linkRisk(path, target) {
             stack.push(part);
         }
     }
-    return stack.some((part) => fold(part).startsWith(".git") || FLAGGED_DIRS.has(fold(part))) ? "flag" : "ok";
+    return stack.some((part) => {
+        const f = fold(normSeg(part));
+        return f.startsWith(".git") || FLAGGED_DIRS.has(f);
+    }) ? "flag" : "ok";
 }
 function hasSeq(parts, seq) {
     return parts.some((_, i) => i + seq.length <= parts.length && seq.every((s, j) => parts[i + j] === s));

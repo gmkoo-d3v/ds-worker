@@ -208,6 +208,7 @@ function openBrowser(url) {
                 detached: true,
                 windowsHide: true,
             });
+            child.on("error", () => { });
             child.unref();
         }
         catch { }
@@ -218,6 +219,7 @@ function openBrowser(url) {
         return;
     try {
         const child = spawn(cmd, [url], { stdio: "ignore", detached: true });
+        child.on("error", () => { });
         child.unref();
     }
     catch { }

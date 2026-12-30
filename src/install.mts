@@ -218,9 +218,10 @@ function renameWithWinRetry(src: string, dst: string): void {
 function installWinCmdShim(sourceCmd: string, destCmd: string): void {
   mkdirSync(dirname(destCmd), { recursive: true });
   const targetLib = join(SKILL, "lib", destCmd.endsWith("ds-doctor.cmd") ? "ds-doctor.mjs" : "ds-worker.mjs");
+  const escapedTargetLib = targetLib.replace(/%/g, "%%");
   const content = existsSync(sourceCmd) && !existsSync(targetLib)
     ? readFileSync(sourceCmd, "utf8")
-    : `@node "${targetLib}" %*\n`;
+    : `@setlocal DisableDelayedExpansion\n@node "${escapedTargetLib}" %*\n`;
   const st = lstatSync(destCmd, { throwIfNoEntry: false });
   if (st !== undefined) {
     if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {

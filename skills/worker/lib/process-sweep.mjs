@@ -222,11 +222,22 @@ export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
             if (!Number.isSafeInteger(leader) || leader <= 1 || leader === process.pid)
                 continue;
             const expectedStart = leaderStarts?.get(leader) ?? "";
+            const isFloor = expectedStart.startsWith("floor:");
+            const rawExpected = isFloor
+                ? expectedStart.slice(6)
+                : expectedStart.startsWith("exact:")
+                    ? expectedStart.slice(6)
+                    : expectedStart;
+            const expNum = rawExpected !== "" ? Number(rawExpected) : Number.NaN;
             const leaderRow = byPid.get(leader);
             if (leaderRow !== undefined) {
-                if (expectedStart !== "" && leaderRow.started !== "" && leaderRow.started !== expectedStart) {
-                    const expNum = Number(expectedStart);
-                    const curNum = Number(leaderRow.started);
+                const curNum = leaderRow.started !== "" ? Number(leaderRow.started) : Number.NaN;
+                const matchesLeader = rawExpected === ""
+                    || leaderRow.started === ""
+                    || (isFloor
+                        ? (Number.isFinite(expNum) && Number.isFinite(curNum) && curNum >= expNum - 32 && curNum <= expNum + 5000)
+                        : leaderRow.started === rawExpected);
+                if (!matchesLeader) {
                     if (Number.isFinite(expNum) && Number.isFinite(curNum)) {
                         for (const row of table.rows) {
                             if (row.pid <= 1 || row.pid === process.pid || row.ppid !== leader)
@@ -244,12 +255,11 @@ export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
                 ancestors.add(leader);
             }
             else {
-                const expNum = expectedStart !== "" ? Number(expectedStart) : Number.NaN;
                 for (const row of table.rows) {
                     if (row.pid <= 1 || row.pid === process.pid || row.ppid !== leader)
                         continue;
                     const childNum = row.started !== "" ? Number(row.started) : Number.NaN;
-                    if (!Number.isFinite(expNum) || !Number.isFinite(childNum) || childNum >= expNum) {
+                    if (!Number.isFinite(expNum) || !Number.isFinite(childNum) || childNum >= (isFloor ? expNum - 32 : expNum)) {
                         marked.add(row.pid);
                         ancestors.add(row.pid);
                     }

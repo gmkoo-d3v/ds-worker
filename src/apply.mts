@@ -1708,7 +1708,7 @@ function holder(path: string): string | null {
 
 function atomicReleaseLockDir(path: string): string[] {
   const releasing = `${path}.release-${randomBytes(8).toString("hex")}`;
-  const maxAttempts = IS_WIN32 ? 12 : 1;
+  const maxAttempts = IS_WIN32 ? 25 : 1;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       renameSync(path, releasing);
@@ -1717,7 +1717,9 @@ function atomicReleaseLockDir(path: string): string[] {
       if (absent(error)) return [];
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
-        sleepSyncMs(5);
+        const baseMs = Math.min(50, 4 * (2 ** Math.min(attempt, 4)));
+        const jitterMs = Math.floor(Math.random() * Math.max(2, Math.floor(baseMs / 2)));
+        sleepSyncMs(baseMs + jitterMs);
         continue;
       }
       throw error;

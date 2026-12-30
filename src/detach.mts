@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import {
   closeSync,
   constants,
+  existsSync,
   fchmodSync,
   fstatSync,
   lstatSync,
@@ -11,6 +12,7 @@ import {
   openSync,
   readSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -1380,9 +1382,45 @@ export async function runWait(
     }
 
     const { run, runDir } = resolveDetachedRunDir(stateDir, runArg, ctx.cwd);
+    let winVerified: {
+      pid: number;
+      verifiedAtMs: number;
+      metaMtimeMs: number;
+      inspection: Extract<RunInspection, { state: "running" }>;
+      redact: (s: string) => string;
+    } | null = null;
+    const resultPath = join(runDir, "result.json");
+    const metaPath = join(runDir, "detached.json");
 
     for (;;) {
-      const { inspection, redact } = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env);
+      let cachedResult: { inspection: RunInspection; redact: (s: string) => string } | null = null;
+      if (IS_WIN32 && winVerified !== null) {
+        const hasResult = existsSync(resultPath);
+        const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+        const alive = isPidAlive(winVerified.pid);
+        const nowMs = Date.now();
+        const needsRefresh = nowMs - winVerified.verifiedAtMs >= 5_000
+          && (!Number.isFinite(deadlineMs) || deadlineMs - nowMs > 1500);
+        if (!hasResult && alive && curMetaMtime === winVerified.metaMtimeMs && !needsRefresh) {
+          cachedResult = { inspection: winVerified.inspection, redact: winVerified.redact };
+        } else {
+          winVerified = null;
+        }
+      }
+      const { inspection, redact } = cachedResult ?? (() => {
+        const res = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env);
+        if (IS_WIN32 && res.inspection.state === "running" && res.inspection.pid !== null) {
+          const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+          winVerified = {
+            pid: res.inspection.pid,
+            verifiedAtMs: Date.now(),
+            metaMtimeMs: curMetaMtime,
+            inspection: res.inspection,
+            redact: res.redact,
+          };
+        }
+        return res;
+      })();
 
       if (inspection.state === "completed") {
         const finalExit = computeCompletedExit(inspection, failOnVerdictFlag);

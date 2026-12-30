@@ -97,7 +97,26 @@ export function absent(error: unknown): boolean {
 }
 
 export function canonicalPath(p: string, baseDir?: string): string {
-  const raw = isAbsolute(p) ? p : `${baseDir ?? process.cwd()}${sep}${p}`;
+  let raw: string;
+  if (IS_WIN32) {
+    const base = resolve(baseDir ?? process.cwd());
+    if (/^[A-Za-z]:(?![\\/])/.test(p)) {
+      const drive = p.slice(0, 2);
+      const restPart = p.slice(2);
+      const baseRoot = parse(base).root;
+      const driveBase = baseRoot.slice(0, 2).toLowerCase() === drive.toLowerCase() ? base : resolve(drive, ".");
+      raw = `${driveBase}${sep}${restPart}`;
+    } else if (/^[\\/](?![\\/])/.test(p)) {
+      const baseRoot = parse(base).root || "C:\\";
+      raw = `${baseRoot}${p.slice(1)}`;
+    } else if (isAbsolute(p)) {
+      raw = p;
+    } else {
+      raw = `${base}${sep}${p}`;
+    }
+  } else {
+    raw = isAbsolute(p) ? p : `${baseDir ?? process.cwd()}${sep}${p}`;
+  }
   try {
     return realpathSync.native(raw);
   } catch {
@@ -111,8 +130,7 @@ export function canonicalPath(p: string, baseDir?: string): string {
     if (seg === "..") {
       try {
         cur = realpathSync.native(cur);
-      } catch (error) {
-        if (!absent(error)) return cur;
+      } catch {
       }
       cur = dirname(cur);
       continue;
@@ -120,8 +138,7 @@ export function canonicalPath(p: string, baseDir?: string): string {
     const next = cur === root ? `${root}${seg}` : `${cur}${sep}${seg}`;
     try {
       cur = realpathSync.native(next);
-    } catch (error) {
-      if (!absent(error)) return next;
+    } catch {
       cur = next;
     }
   }
@@ -304,6 +321,25 @@ export function jqString(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+function splitWin32PathEnv(rawPath: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < rawPath.length; i += 1) {
+    const ch = rawPath[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ";" && !inQuotes) {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
 export function findOnPath(tool: string, pathEnv?: string): string | null {
   const rawPath = pathEnv !== undefined
     ? pathEnv
@@ -321,14 +357,23 @@ export function findOnPath(tool: string, pathEnv?: string): string | null {
   const rawExt = process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD";
   const exts = rawExt.split(";").map((e) => e.trim()).filter((e) => e !== "");
   const hasExt = /\.[A-Za-z0-9]+$/.test(tool);
-  for (const rawFolder of rawPath.split(";")) {
-    const folder = rawFolder.trim().replace(/^"+|"+$/g, "");
-    if (folder === "") continue;
-    const candidates = hasExt ? [tool] : [tool, ...exts.map((e) => `${tool}${e}`)];
-    for (const name of candidates) {
-      const file = join(folder, name);
+  const folders = splitWin32PathEnv(rawPath).map((f) => f.trim()).filter((f) => f !== "");
+  if (hasExt) {
+    for (const folder of folders) {
+      const file = join(folder, tool);
       if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
     }
+    return null;
+  }
+  for (const folder of folders) {
+    for (const e of exts) {
+      const file = join(folder, `${tool}${e}`);
+      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+    }
+  }
+  for (const folder of folders) {
+    const file = join(folder, tool);
+    if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
   }
   return null;
 }
@@ -342,13 +387,18 @@ function matchesWslBashString(p: string): boolean {
   if (
     norm.endsWith("\\windows\\system32\\bash.exe")
     || norm.endsWith("\\windows\\syswow64\\bash.exe")
+    || norm.endsWith("\\windows\\sysnative\\bash.exe")
     || norm.includes("\\microsoft\\windowsapps\\bash.exe")
   ) {
     return true;
   }
   const sysRoot = (process.env.SystemRoot || process.env.WINDIR || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
   if (sysRoot !== "") {
-    if (norm === `${sysRoot}\\system32\\bash.exe` || norm === `${sysRoot}\\syswow64\\bash.exe`) {
+    if (
+      norm === `${sysRoot}\\system32\\bash.exe`
+      || norm === `${sysRoot}\\syswow64\\bash.exe`
+      || norm === `${sysRoot}\\sysnative\\bash.exe`
+    ) {
       return true;
     }
   }
@@ -368,13 +418,16 @@ function isWslBashPath(p: string): boolean {
 
 export function resolveGitBashPath(envPath?: string): string | null {
   const candidates: string[] = [];
-  if (typeof process.env.DS_GIT_BASH === "string" && process.env.DS_GIT_BASH.trim() !== "") {
-    candidates.push(process.env.DS_GIT_BASH.trim());
+  const rawEnvBash = typeof process.env.DS_GIT_BASH === "string"
+    ? process.env.DS_GIT_BASH.trim().replace(/^"+|"+$/g, "").trim()
+    : "";
+  if (rawEnvBash !== "") {
+    candidates.push(rawEnvBash);
   }
   const gitBin = findOnPath("git", envPath);
   if (gitBin !== null) {
     const gitRoot = resolve(dirname(gitBin), "..");
-    candidates.push(join(gitRoot, "bin", "bash.exe"), join(gitRoot, "usr", "bin", "bash.exe"));
+    candidates.push(join(gitRoot, "usr", "bin", "bash.exe"), join(gitRoot, "bin", "bash.exe"));
   }
   const programFiles = [
     process.env.ProgramFiles || "C:\\Program Files",
@@ -382,11 +435,12 @@ export function resolveGitBashPath(envPath?: string): string | null {
     process.env.LocalAppData ? join(process.env.LocalAppData, "Programs") : "",
   ].filter(Boolean);
   for (const base of programFiles) {
-    candidates.push(join(base, "Git", "bin", "bash.exe"), join(base, "Git", "usr", "bin", "bash.exe"));
+    candidates.push(join(base, "Git", "usr", "bin", "bash.exe"), join(base, "Git", "bin", "bash.exe"));
   }
   for (const cand of candidates) {
-    if (isWslBashPath(cand)) continue;
-    if (statSync(cand, { throwIfNoEntry: false })?.isFile()) return cand;
+    const abs = resolve(cand);
+    if (isWslBashPath(abs)) continue;
+    if (statSync(abs, { throwIfNoEntry: false })?.isFile()) return abs;
   }
   return null;
 }

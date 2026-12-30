@@ -366,6 +366,11 @@ export function splitWin32CommandLine(cmdLine) {
                     cur += '"';
                     hasToken = true;
                 }
+                else if (inQuotes && i + 1 < cmdLine.length && cmdLine[i + 1] === '"') {
+                    cur += '"';
+                    i += 1;
+                    hasToken = true;
+                }
                 else {
                     inQuotes = !inQuotes;
                     hasToken = true;
@@ -408,13 +413,20 @@ function readWin32ProcessInfo(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) {
         return { ok: false, missing: true, reason: "dead" };
     }
-    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    const psCmd = `$c=(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine; if($null -ne $c){[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))}`;
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psCmd], { encoding: "utf8", timeout: 3000, windowsHide: true });
     if (res.error !== undefined || res.status !== 0 || typeof res.stdout !== "string") {
         if (!isPidAlive(pid))
             return { ok: false, missing: true, reason: "dead" };
         return { ok: false, missing: false, reason: "unavailable" };
     }
-    const cmdLine = res.stdout.trim();
+    const b64 = res.stdout.trim();
+    if (b64 === "") {
+        if (!isPidAlive(pid))
+            return { ok: false, missing: true, reason: "dead" };
+        return { ok: false, missing: false, reason: "unavailable" };
+    }
+    const cmdLine = Buffer.from(b64, "base64").toString("utf8").trim();
     if (cmdLine === "") {
         if (!isPidAlive(pid))
             return { ok: false, missing: true, reason: "dead" };

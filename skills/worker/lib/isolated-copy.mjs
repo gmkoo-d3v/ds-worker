@@ -228,7 +228,7 @@ export function candidates(before, after) {
     }
     return out.sort((x, y) => Buffer.compare(Buffer.from(x, "utf8"), Buffer.from(y, "utf8")));
 }
-const NO_PUSH = IS_WIN32 ? "NUL:\\ds-worker-copy" : "/dev/null/ds-worker-copy";
+const NO_PUSH = IS_WIN32 ? "file:////./NUL/ds-worker-copy" : "/dev/null/ds-worker-copy";
 const pad2 = (value) => String(value).padStart(2, "0");
 function sleepSyncMs(ms) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
