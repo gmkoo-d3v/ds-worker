@@ -1450,7 +1450,7 @@ test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EXDEV preserves rescue
     });
     fsCjs.renameSync = ((from: Parameters<typeof origRename>[0], to: Parameters<typeof origRename>[1]) => {
       if (String(from).includes(".ds-worker-rescue-") && String(to).includes("/rescue/")) {
-        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
       }
       return origRename(from, to);
     }) as typeof origRename;
@@ -1619,6 +1619,82 @@ test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EXDEV preserves rescue
     fsCjs.openSync = origOpen;
     fsCjs.fstatSync = origFstat;
     fsCjs.closeSync = origClose;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("FINAL-r17 B2: EXDEV rescue archive falls back to tmp copy with 0o600 mode, and openSync EIO on rescue .tmp- leaves no .tmp- behind", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-r17-")));
+  const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const origRename = fsCjs.renameSync;
+  const origOpen = fsCjs.openSync;
+  try {
+    const okRoot = join(root, "ok");
+    const okState = join(okRoot, "state");
+    const okRepo = join(okRoot, "repo");
+    initGitRepo(okRepo, { "a.txt": "before\n" });
+    const okRun = createFinalizedWorkerRun(okState, okRepo, "run-r17-exdev-ok", (work) => {
+      writeFileSync(join(work, "a.txt"), "after\n");
+    });
+    fsCjs.renameSync = ((from: Parameters<typeof origRename>[0], to: Parameters<typeof origRename>[1]) => {
+      if (String(from).includes(".ds-worker-rescue-") && String(to).includes("/rescue/")) {
+        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+      }
+      return origRename(from, to);
+    }) as typeof origRename;
+    syncBuiltinESMExports();
+    try {
+      const res = applyRun(okRun, okRepo, false, okState, false, "off");
+      assert.equal(res.code, 0, res.message);
+      assert.equal(readFileSync(join(okRepo, "a.txt"), "utf8"), "after\n");
+      assert.equal(readdirSync(okRepo).filter((n) => n.startsWith(".ds-worker-rescue-")).length, 0);
+      const okRescueDir = join(okRun, "rescue");
+      const okArchived = readdirSync(okRescueDir);
+      assert.equal(okArchived.length, 1, okArchived.join(","));
+      assert.equal(okArchived.filter((n) => n.startsWith(".tmp-")).length, 0);
+      const okPath = join(okRescueDir, okArchived[0]!);
+      assert.equal(readFileSync(okPath, "utf8"), "before\n");
+      assert.equal(statSync(okPath).mode & 0o777, 0o600);
+    } finally {
+      fsCjs.renameSync = origRename;
+      syncBuiltinESMExports();
+    }
+
+    const eioRoot = join(root, "eio");
+    const eioState = join(eioRoot, "state");
+    const eioRepo = join(eioRoot, "repo");
+    initGitRepo(eioRepo, { "b.txt": "before-eio\n" });
+    const eioRun = createFinalizedWorkerRun(eioState, eioRepo, "run-r17-exdev-eio", (work) => {
+      writeFileSync(join(work, "b.txt"), "after-eio\n");
+    });
+    fsCjs.renameSync = ((from: Parameters<typeof origRename>[0], to: Parameters<typeof origRename>[1]) => {
+      if (String(from).includes(".ds-worker-rescue-") && String(to).includes("/rescue/")) {
+        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+      }
+      return origRename(from, to);
+    }) as typeof origRename;
+    fsCjs.openSync = ((p: Parameters<typeof origOpen>[0], ...rest: unknown[]) => {
+      if (String(p).includes("/rescue/") && String(p).includes(".tmp-")) {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return (origOpen as (...a: unknown[]) => number)(p, ...rest);
+    }) as typeof origOpen;
+    syncBuiltinESMExports();
+    try {
+      const res = applyRun(eioRun, eioRepo, false, eioState, false, "off");
+      assert.equal(res.code, 1, res.message);
+      const eioRescueDir = join(eioRun, "rescue");
+      const leftovers = existsSync(eioRescueDir) ? readdirSync(eioRescueDir).filter((n) => n.startsWith(".tmp-")) : [];
+      assert.equal(leftovers.length, 0, leftovers.join(","));
+    } finally {
+      fsCjs.renameSync = origRename;
+      fsCjs.openSync = origOpen;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    fsCjs.renameSync = origRename;
+    fsCjs.openSync = origOpen;
     syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
   }

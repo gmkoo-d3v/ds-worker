@@ -1182,8 +1182,58 @@ function archiveOrUnlinkRescue(rescueTarget, expectedStat, relPath, isSymlink, r
             return { ok: true };
         }
         catch (error) {
-            onMutated();
-            return { ok: false, error: `rescue archive failed (${text(error)})` };
+            if (error.code !== "EXDEV") {
+                onMutated();
+                return { ok: false, error: `rescue archive failed (${text(error)})` };
+            }
+            let srcFd = null;
+            let dstFd = null;
+            let tmpBackup = null;
+            try {
+                srcFd = openSync(rescueTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+                const srcSt = fstatSync(srcFd, { bigint: true });
+                if (!srcSt.isFile() || !sameRescuedLeafStat(srcSt, expectedStat)) {
+                    throw new Error("rescue file changed during apply");
+                }
+                tmpBackup = join(rescueDir, `.tmp-${randomBytes(8).toString("hex")}`);
+                dstFd = openSync(tmpBackup, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+                fchmodSync(dstFd, 0o600);
+                const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+                let n = readSync(srcFd, chunk, 0, chunk.length, null);
+                while (n > 0) {
+                    writeFileSync(dstFd, chunk.subarray(0, n));
+                    n = readSync(srcFd, chunk, 0, chunk.length, null);
+                }
+                fsyncSync(dstFd);
+                closeSync(dstFd);
+                dstFd = null;
+                closeSync(srcFd);
+                srcFd = null;
+                renameSync(tmpBackup, destBackup);
+                tmpBackup = null;
+                fsyncDir(rescueDir);
+                unlinkSync(rescueTarget);
+                return { ok: true };
+            }
+            catch (error) {
+                if (dstFd !== null)
+                    try {
+                        closeSync(dstFd);
+                    }
+                    catch { }
+                if (srcFd !== null)
+                    try {
+                        closeSync(srcFd);
+                    }
+                    catch { }
+                if (tmpBackup !== null)
+                    try {
+                        unlinkSync(tmpBackup);
+                    }
+                    catch { }
+                onMutated();
+                return { ok: false, error: `rescue archive failed (${text(error)})` };
+            }
         }
     }
     catch (error) {
