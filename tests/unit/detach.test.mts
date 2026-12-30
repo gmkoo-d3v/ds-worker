@@ -192,6 +192,68 @@ require("node:module").syncBuiltinESMExports();
   return { root, home, realHome, stateDir, configFile, repoDir, docFile, env };
 }
 
+async function withProcfsDenied<T>(
+  pid: number,
+  code: "EACCES" | "ENOENT",
+  fn: () => T | Promise<T>,
+  allowInitialCmdlineReads = 0,
+): Promise<T> {
+  if (process.platform !== "linux") return await fn();
+  const cjsReq = createRequire(import.meta.url);
+  const fsCjs = cjsReq("node:fs") as typeof import("node:fs");
+  const origReadFileSync = fsCjs.readFileSync;
+  const statPath = `/proc/${pid}/stat`;
+  const cmdlinePath = `/proc/${pid}/cmdline`;
+  let cmdlineReads = 0;
+  fsCjs.readFileSync = (function (this: unknown, p: unknown, ...rest: unknown[]) {
+    if (p === statPath || p === cmdlinePath) {
+      if (cmdlineReads >= allowInitialCmdlineReads) {
+        const err = Object.assign(new Error(`${code}: ${String(p)}`), { code });
+        throw err;
+      }
+      if (p === cmdlinePath) cmdlineReads += 1;
+    }
+    return (origReadFileSync as (...a: unknown[]) => unknown).apply(this, [p, ...rest]);
+  }) as typeof fsCjs.readFileSync;
+  syncBuiltinESMExports();
+  try {
+    return await fn();
+  } finally {
+    fsCjs.readFileSync = origReadFileSync;
+    syncBuiltinESMExports();
+  }
+}
+
+function withProcfsDeniedEnv(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  pid: number,
+  code: "EACCES" | "ENOENT",
+): NodeJS.ProcessEnv {
+  if (process.platform !== "linux") return env;
+  const hookPath = join(root, `proc-deny-${pid}-${code}.cjs`);
+  writeFileSync(
+    hookPath,
+    `const fs = require("node:fs");
+const orig = fs.readFileSync;
+const statPath = ${JSON.stringify(`/proc/${pid}/stat`)};
+const cmdlinePath = ${JSON.stringify(`/proc/${pid}/cmdline`)};
+fs.readFileSync = function (p, ...rest) {
+  if (p === statPath || p === cmdlinePath) {
+    const err = new Error(${JSON.stringify(code)} + ": " + String(p));
+    err.code = ${JSON.stringify(code)};
+    throw err;
+  }
+  return orig.call(this, p, ...rest);
+};
+require("node:module").syncBuiltinESMExports();
+`,
+    { mode: 0o600 },
+  );
+  const existing = env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ` : "";
+  return { ...env, NODE_OPTIONS: `${existing}--require=${hookPath}` };
+}
+
 async function runCli(
   args: string[],
   env: NodeJS.ProcessEnv,
@@ -1027,11 +1089,26 @@ test("Bug #7: matchesDetachedRunArgs and cancel reject spoofed /bin/sh -c and mi
   });
 
   const noPsEnv: NodeJS.ProcessEnv = { ...h.env, PATH: "/nonexistent" };
-  assert.equal(
-    verifyDetachedProcessIdentity(h.stateDir, sleepDir, { pid: sleeperPid, run: sleepRunId }, noPsEnv),
-    "unverified",
-  );
-  const noPsCancel = await runCli(["cancel", sleepRunId, "--json"], noPsEnv, h.repoDir);
+  if (process.platform === "linux") {
+    assert.equal(
+      verifyDetachedProcessIdentity(h.stateDir, sleepDir, { pid: sleeperPid, run: sleepRunId }, noPsEnv),
+      "mismatch",
+    );
+    await withProcfsDenied(sleeperPid, "ENOENT", () => {
+      assert.equal(
+        verifyDetachedProcessIdentity(h.stateDir, sleepDir, { pid: sleeperPid, run: sleepRunId }, noPsEnv),
+        "unverified",
+      );
+    });
+  }
+  await withProcfsDenied(sleeperPid, "EACCES", () => {
+    assert.equal(
+      verifyDetachedProcessIdentity(h.stateDir, sleepDir, { pid: sleeperPid, run: sleepRunId }, noPsEnv),
+      "unverified",
+    );
+  });
+  const noPsCliEnv = withProcfsDeniedEnv(h.root, noPsEnv, sleeperPid, "EACCES");
+  const noPsCancel = await runCli(["cancel", sleepRunId, "--json"], noPsCliEnv, h.repoDir);
   assert.equal(noPsCancel.code, 1, noPsCancel.stdout);
   const noPsJson = JSON.parse(noPsCancel.stdout) as { state: string; signalled: boolean; pid_unverified?: boolean };
   assert.equal(noPsJson.state, "unverified");
@@ -1315,7 +1392,7 @@ test("Bug #18: ps EPERM startup grace window reports running during startup whil
     "#!/bin/sh\necho 'ps: Operation not permitted' >&2\nexit 1\n",
     { mode: 0o755 },
   );
-  const epermEnv: NodeJS.ProcessEnv = { ...h.env, PATH: `${fakeBin}:${h.env.PATH ?? "/usr/bin:/bin"}` };
+  const baseEpermEnv: NodeJS.ProcessEnv = { ...h.env, PATH: `${fakeBin}:${h.env.PATH ?? "/usr/bin:/bin"}` };
 
   const liveProc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
   const livePid = liveProc.pid!;
@@ -1323,6 +1400,7 @@ test("Bug #18: ps EPERM startup grace window reports running during startup whil
     try { liveProc.kill("SIGKILL"); } catch {}
   });
   assert.equal(isPidAlive(livePid), true);
+  const epermEnv = withProcfsDeniedEnv(h.root, baseEpermEnv, livePid, "EACCES");
 
   const runId = "20261228-120000-eperm-direct";
   const runDir = join(h.stateDir, "runs", runId);
@@ -1805,7 +1883,12 @@ setTimeout(() => {}, 30000);
   const countFile = join(h.root, "ps-call-count");
   writeFileSync(
     join(fakeBin, "ps"),
-    `#!/bin/sh
+    process.platform === "linux"
+      ? `#!/bin/sh
+echo 'ps: Operation not permitted' >&2
+exit 1
+`
+      : `#!/bin/sh
 n=0
 if [ -f ${JSON.stringify(countFile)} ]; then
   n=$(cat ${JSON.stringify(countFile)})
@@ -1823,12 +1906,18 @@ exit 1
   const postUnvEnv: NodeJS.ProcessEnv = { ...h.env, PATH: `${fakeBin}:${h.env.PATH ?? "/usr/bin:/bin"}` };
   const snap = readConfigSnapshot(h.configFile);
   let unvOut = "";
-  const unvCode = await runCancel(h.stateDir, [unvRunId, "--json"], {
-    cwd: h.repoDir,
-    snapshot: snap,
-    env: postUnvEnv,
-    stdout: { write: (chunk: string) => { unvOut += chunk; return true; } },
-  });
+  const unvCode = await withProcfsDenied(
+    trapPid,
+    "EACCES",
+    () =>
+      runCancel(h.stateDir, [unvRunId, "--json"], {
+        cwd: h.repoDir,
+        snapshot: snap,
+        env: postUnvEnv,
+        stdout: { write: (chunk: string) => { unvOut += chunk; return true; } },
+      }),
+    1,
+  );
   assert.equal(unvCode, 1, `expected exit 1 on post-SIGTERM unverified, got ${unvCode}: ${unvOut}`);
   const unvJson = JSON.parse(unvOut) as {
     state: string;

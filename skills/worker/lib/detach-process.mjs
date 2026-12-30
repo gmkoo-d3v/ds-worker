@@ -361,38 +361,38 @@ export function readProcessInfo(pid, env = process.env) {
             }
             catch (error) {
                 if (absent(error))
-                    return "missing";
+                    return isPidAlive(pid) ? "unreadable" : "missing";
                 const code = error.code;
                 if (code === "EPERM" || code === "EACCES")
                     procPermissionDenied = true;
-                return false;
+                return "unreadable";
             }
         };
         const zState = isProcZombie();
         if (zState === true || zState === "missing") {
             return { ok: false, missing: true, reason: "dead" };
         }
-        try {
-            const buf = readFileSync(`/proc/${pid}/cmdline`);
-            const tokens = buf.length === 0 ? [] : buf.toString("utf8").split("\0").filter((t) => t.length > 0);
-            if (tokens.length > 0) {
-                return { ok: true, kind: "tokens", tokens };
+        if (zState !== "unreadable") {
+            try {
+                const buf = readFileSync(`/proc/${pid}/cmdline`);
+                const tokens = buf.length === 0 ? [] : buf.toString("utf8").split("\0").filter((t) => t.length > 0);
+                if (tokens.length > 0) {
+                    return { ok: true, kind: "tokens", tokens };
+                }
+                if (!isPidAlive(pid))
+                    return { ok: false, missing: true, reason: "dead" };
+                const recheckZ = isProcZombie();
+                if (recheckZ === true || recheckZ === "missing") {
+                    return { ok: false, missing: true, reason: "dead" };
+                }
             }
-            if (!isPidAlive(pid))
-                return { ok: false, missing: true, reason: "dead" };
-            const recheckZ = isProcZombie();
-            if (recheckZ === true || recheckZ === "missing") {
-                return { ok: false, missing: true, reason: "dead" };
+            catch (error) {
+                if (absent(error) && !isPidAlive(pid))
+                    return { ok: false, missing: true, reason: "dead" };
+                const code = error.code;
+                if (code === "EPERM" || code === "EACCES")
+                    procPermissionDenied = true;
             }
-            // Live non-zombie process with empty /proc cmdline: fall through to ps (never claim dead).
-        }
-        catch (error) {
-            if (absent(error))
-                return { ok: false, missing: true, reason: "dead" };
-            const code = error.code;
-            if (code === "EPERM" || code === "EACCES")
-                procPermissionDenied = true;
-            // Fall through to ps if /proc is unreadable.
         }
     }
     const commRes = queryPsColumn(pid, "stat=,comm=", env, procPermissionDenied);
