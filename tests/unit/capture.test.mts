@@ -36,8 +36,10 @@ test("cleanGitEnv keeps only its own four GIT_ variables and the rest of the env
     GIT_CONFIG_PARAMETERS: "'a.b'='c'", GIT_EXTERNAL_DIFF: "/x", DS_KEEP: "1" });
   try {
     const e = cleanGitEnv();
-    assert.deepEqual(Object.keys(e).filter((k) => k.startsWith("GIT_")).sort().map((k) => `${k}=${e[k]}`),
-      ["GIT_ATTR_NOSYSTEM=1", "GIT_CONFIG_COUNT=0", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"]);
+    const expected = process.platform === "win32"
+      ? ["GIT_ATTR_NOSYSTEM=1", "GIT_CONFIG_COUNT=0", "GIT_CONFIG_GLOBAL=NUL", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_SYSTEM=NUL"]
+      : ["GIT_ATTR_NOSYSTEM=1", "GIT_CONFIG_COUNT=0", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"];
+    assert.deepEqual(Object.keys(e).filter((k) => k.startsWith("GIT_")).sort().map((k) => `${k}=${e[k]}`), expected);
     assert.equal(e.DS_KEEP, "1");
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
@@ -45,7 +47,7 @@ test("cleanGitEnv keeps only its own four GIT_ variables and the rest of the env
   }
 });
 
-test("captureVerifyChanges captures text edit, delete, recreate A-deleted, binary, chmod +x, and symlink target without changing change.patch", () => {
+test("captureVerifyChanges captures text edit, delete, recreate A-deleted, binary, chmod +x, and symlink target without changing change.patch", { skip: process.platform === "win32" }, () => {
   const root = mkdtempSync(join(tmpdir(), "ds-verify-cap-"));
   try {
     const base = join(root, "base");
@@ -158,7 +160,7 @@ test("captureVerifyChanges captures text edit, delete, recreate A-deleted, binar
   }
 });
 
-test("captureVerifyChanges fails closed when FIFO is replaced by Unix domain socket", async () => {
+test("captureVerifyChanges fails closed when FIFO is replaced by Unix domain socket", { skip: process.platform === "win32" }, async () => {
   const shortRoot = mkdtempSync("/tmp/ds-sock-");
   try {
     const sBase = join(shortRoot, "base");
@@ -274,7 +276,7 @@ test("capture fails closed on EIO from lstatSync instead of dropping edits", () 
     writeFileSync(hook, `const fs = require("node:fs");
 const orig = fs.lstatSync;
 fs.lstatSync = function (p, ...args) {
-  if (typeof p === "string" && p.endsWith("/work/tracked.txt")) {
+  if (typeof p === "string" && (p.endsWith("/work/tracked.txt") || p.endsWith("\\\\work\\\\tracked.txt"))) {
     throw Object.assign(new Error("fixture I/O error"), { code: "EIO" });
   }
   return orig.call(this, p, ...args);
@@ -301,7 +303,7 @@ require("node:module").syncBuiltinESMExports();
   }
 });
 
-test("capture in-process unchanged comparison catches exec-bit, multi-chunk (>64 KiB), and symlink target mismatches", () => {
+test("capture in-process unchanged comparison catches exec-bit, multi-chunk (>64 KiB), and symlink target mismatches", { skip: process.platform === "win32" }, () => {
   const root = mkdtempSync(join(tmpdir(), "ds-cap-side-"));
   try {
     const base = join(root, "base");

@@ -1,4 +1,5 @@
 import { basename, dirname, resolve } from "node:path";
+import { isAbsCleanPath } from "./io.mjs";
 export function heading(text) {
     return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
 }
@@ -694,14 +695,6 @@ function isUniquePathList(v) {
     return Array.isArray(v)
         && v.every((p) => typeof p === "string" && p !== "" && !p.includes("\0"))
         && new Set(v).size === v.length;
-}
-function isAbsCleanPath(v) {
-    if (typeof v !== "string" || !v.startsWith("/") || v.includes("\0"))
-        return false;
-    if (v === "/")
-        return true;
-    const parts = v.slice(1).split("/");
-    return parts.length > 0 && parts.every((p) => p !== "" && p !== "." && p !== "..");
 }
 function expectedExitForOutcome(outcome, verdict) {
     switch (outcome) {

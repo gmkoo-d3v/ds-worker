@@ -2,10 +2,10 @@ import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { type BigIntStats, chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, parse, relative, resolve, sep } from "node:path";
 import { cleanGitEnv, git } from "./capture.mts";
 import { canonicalPath, overlapsPi, pathsOverlap, realHome } from "./config.mts";
-import { absent, fold, foldPath, realPath } from "./io.mts";
+import { DEV_NULL, IS_WIN32, absent, fold, foldPath, realPath } from "./io.mts";
 import { DeadlineExceeded } from "./process-watchdog.mts";
 
 export type Excluded = {
@@ -178,15 +178,25 @@ export function copyTree(src: string, dst: string, skip: string[], deadlineMs?: 
       mkdirSync(target, { mode: 0o700 });
       dirs.push([target, mode]);
     } else if (stat.isSymbolicLink()) {
-      symlinkSync(readlinkSync(abs, { encoding: "buffer" }), target);
+      try {
+        symlinkSync(readlinkSync(abs, { encoding: "buffer" }), target);
+      } catch (error) {
+        if (IS_WIN32 && (error as NodeJS.ErrnoException | null)?.code === "EPERM") {
+          excluded.push({ path: rel, reason: "not a regular file" });
+        } else {
+          throw error;
+        }
+      }
     } else if (stat.nlink > 1n) {
       excluded.push({ path: rel, reason: "hard-linked file (nlink > 1)" });
     } else {
       copyFileSync(abs, target, constants.COPYFILE_FICLONE);
-      chmodSync(target, mode);
+      if (!IS_WIN32) chmodSync(target, mode);
     }
   }, excluded, deadlineMs);
-  for (const [dir, mode] of dirs.reverse()) chmodSync(dir, mode);
+  if (!IS_WIN32) {
+    for (const [dir, mode] of dirs.reverse()) chmodSync(dir, mode);
+  }
   return excluded;
 }
 
@@ -216,8 +226,12 @@ export function candidates(before: Scan, after: Scan): string[] {
 
 export type PreparedRun = { run: string; work: string; cwd: string; base: string; before: Scan; excluded: Excluded[]; target: string; prefix: string; ignoreRules: boolean };
 
-const NO_PUSH = "/dev/null/ds-worker-copy";
+const NO_PUSH = IS_WIN32 ? "NUL:\\ds-worker-copy" : "/dev/null/ds-worker-copy";
 const pad2 = (value: number): string => String(value).padStart(2, "0");
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 export function runStamp(now: Date = new Date()): string {
   return `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}-${process.pid}-${randomBytes(2).toString("hex")}`;
@@ -225,11 +239,13 @@ export function runStamp(now: Date = new Date()): string {
 
 export function writerRefusal(path: string): boolean {
   const here = foldPath(canonicalPath(path));
-  if (here === "/") return true;
-  const homes = [process.env.HOME || "", homedir(), realHome()].filter(Boolean);
+  const hereRoot = foldPath(parse(here).root);
+  if (here === "/" || (hereRoot !== "" && here === hereRoot)) return true;
+  const homes = [process.env.HOME || "", IS_WIN32 ? (process.env.USERPROFILE || "") : "", homedir(), realHome()].filter(Boolean);
+  const herePrefix = here.endsWith(sep) ? here : `${here}${sep}`;
   return homes.some((raw) => {
     const home = foldPath(canonicalPath(raw));
-    return home !== "" && (home === here || home.startsWith(`${here}/`));
+    return home !== "" && (home === here || home.startsWith(herePrefix));
   });
 }
 
@@ -246,8 +262,9 @@ function entryName(entry: string | Buffer): string {
 
 function joinEntry(dir: string | Buffer, name: Buffer): Buffer {
   const prefix = Buffer.isBuffer(dir) ? dir : Buffer.from(dir);
-  const sep = prefix.length > 0 && prefix[prefix.length - 1] === 0x2f ? Buffer.alloc(0) : Buffer.from("/");
-  return Buffer.concat([prefix, sep, name]);
+  const sepByte = IS_WIN32 ? 0x5c : 0x2f;
+  const sepBuf = prefix.length > 0 && prefix[prefix.length - 1] === sepByte ? Buffer.alloc(0) : Buffer.from(sep);
+  return Buffer.concat([prefix, sepBuf, name]);
 }
 
 function childEntryPath(dir: string | Buffer, name: Buffer): string | Buffer {
@@ -285,7 +302,21 @@ function removeEntry(path: string | Buffer, keepRoot = false, deferMetadata = fa
       unlinkSync(path);
       return [];
     } catch (error) {
-      return absent(error) ? [] : [entryName(path)];
+      if (absent(error)) return [];
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+        try { chmodSync(path, 0o666); } catch {}
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            unlinkSync(path);
+            return [];
+          } catch (retryErr) {
+            if (absent(retryErr)) return [];
+            if (attempt < 2) sleepSyncMs(20);
+          }
+        }
+      }
+      return [entryName(path)];
     }
   }
   try { chmodSync(path, 0o700); } catch {}
@@ -318,7 +349,20 @@ function removeEntry(path: string | Buffer, keepRoot = false, deferMetadata = fa
     rmdirSync(path);
     return [];
   } catch (error) {
-    return absent(error) ? [] : [entryName(path)];
+    if (absent(error)) return [];
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (IS_WIN32 && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        sleepSyncMs(20);
+        try {
+          rmdirSync(path);
+          return [];
+        } catch (retryErr) {
+          if (absent(retryErr)) return [];
+        }
+      }
+    }
+    return [entryName(path)];
   }
 }
 
@@ -328,17 +372,18 @@ export function removeRun(path: string, keepRoot = false): string[] {
 
 function sourceTop(dir: string, deadlineMs?: number): string | null {
   const timeout = remainingMs(deadlineMs);
-  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
+  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
     cwd: dir,
     env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
     encoding: "utf8",
     maxBuffer: Infinity,
+    windowsHide: true,
     ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
   });
   const stderr = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
   if (r.error !== undefined) throwIfGitTimedOut(r.error, deadlineMs);
   if (r.status === 128 && /^fatal: not a git repository\b/m.test(stderr)) return null;
-  const top = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
+  const top = r.status === 0 ? (r.stdout ?? "").replace(/\r?\n$/, "") : "";
   if (top === "") {
     checkDeadline(deadlineMs);
     throw new Error(`git cannot tell whether ${dir} is in a repository: ${stderr === "" ? `exit ${r.status ?? "?"}` : stderr}`);
@@ -348,15 +393,16 @@ function sourceTop(dir: string, deadlineMs?: number): string | null {
 
 function userExclude(top: string, deadlineMs?: number): Buffer {
   const timeout = remainingMs(deadlineMs);
-  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
     cwd: top,
     env: cleanGitEnv(),
     encoding: "utf8",
     maxBuffer: Infinity,
+    windowsHide: true,
     ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
   });
   if (r.error !== undefined) throwIfGitTimedOut(r.error, deadlineMs);
-  const path = r.status === 0 ? (r.stdout ?? "").replace(/\n$/, "") : "";
+  const path = r.status === 0 ? (r.stdout ?? "").replace(/\r?\n$/, "") : "";
   if (path === "") {
     checkDeadline(deadlineMs);
     throw new Error(`git cannot name the repository's info/exclude: ${`${r.stderr ?? ""}${r.error?.message ?? ""}`.trim()}`);
@@ -379,11 +425,12 @@ function mustGit(gitDir: string, args: string[], deadlineMs?: number): void {
 
 function gitAt(cwd: string, args: string[], deadlineMs?: number) {
   const timeout = remainingMs(deadlineMs);
-  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
+  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
     cwd,
     env: cleanGitEnv(),
     encoding: "utf8",
     maxBuffer: Infinity,
+    windowsHide: true,
     ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
   });
   if (r.error !== undefined) throwIfGitTimedOut(r.error, deadlineMs);
@@ -444,6 +491,11 @@ export function stateChild(stateDir: string, name: "runs" | "locks", create = fa
   if (overlapsPi(path)) throw new Error(`${path} overlaps ~/.pi`);
   if (!create) return path;
   mkdirSync(path, { recursive: true, mode: 0o700 });
+  if (IS_WIN32) {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`${path} must be a real directory`);
+    return path;
+  }
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     fchmodSync(fd, 0o700);

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { absent } from "./io.mjs";
+import { IS_WIN32, absent, foldPath } from "./io.mjs";
 const MAX_PID = 2_147_483_647;
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9._-]+$/;
 export const DETACHED_ROLES = new Set(["explorer", "reviewer", "worker", "critic", "direct"]);
@@ -276,7 +276,7 @@ export function matchesDetachedRunArgs(tokens, run, expectedScriptPath) {
         if (!isAbsoluteScriptPath(expectedScriptPath) || !isDsWorkerScript(expectedScriptPath)) {
             return false;
         }
-        if (script !== expectedScriptPath)
+        if (IS_WIN32 ? foldPath(script) !== foldPath(expectedScriptPath) : script !== expectedScriptPath)
             return false;
     }
     idx += 1;
@@ -347,7 +347,90 @@ function queryPsColumn(pid, columnSpec, env, procPermissionDenied) {
     }
     return { ok: true, stat: row.stat, field: row.field };
 }
+export function splitWin32CommandLine(cmdLine) {
+    const tokens = [];
+    let cur = "";
+    let inQuotes = false;
+    let hasToken = false;
+    for (let i = 0; i < cmdLine.length; i += 1) {
+        const ch = cmdLine[i];
+        if (ch === "\\") {
+            let slashes = 0;
+            while (i < cmdLine.length && cmdLine[i] === "\\") {
+                slashes += 1;
+                i += 1;
+            }
+            if (i < cmdLine.length && cmdLine[i] === '"') {
+                cur += "\\".repeat(Math.floor(slashes / 2));
+                if (slashes % 2 === 1) {
+                    cur += '"';
+                    hasToken = true;
+                }
+                else {
+                    inQuotes = !inQuotes;
+                    hasToken = true;
+                }
+            }
+            else {
+                cur += "\\".repeat(slashes);
+                hasToken = true;
+                i -= 1;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            if (inQuotes && i + 1 < cmdLine.length && cmdLine[i + 1] === '"') {
+                cur += '"';
+                i += 1;
+            }
+            else {
+                inQuotes = !inQuotes;
+            }
+            hasToken = true;
+            continue;
+        }
+        if (!inQuotes && /\s/.test(ch)) {
+            if (hasToken) {
+                tokens.push(cur);
+                cur = "";
+                hasToken = false;
+            }
+            continue;
+        }
+        cur += ch;
+        hasToken = true;
+    }
+    if (hasToken)
+        tokens.push(cur);
+    return tokens;
+}
+function readWin32ProcessInfo(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) {
+        return { ok: false, missing: true, reason: "dead" };
+    }
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    if (res.error !== undefined || res.status !== 0 || typeof res.stdout !== "string") {
+        if (!isPidAlive(pid))
+            return { ok: false, missing: true, reason: "dead" };
+        return { ok: false, missing: false, reason: "unavailable" };
+    }
+    const cmdLine = res.stdout.trim();
+    if (cmdLine === "") {
+        if (!isPidAlive(pid))
+            return { ok: false, missing: true, reason: "dead" };
+        return { ok: false, missing: false, reason: "unavailable" };
+    }
+    const tokens = splitWin32CommandLine(cmdLine);
+    if (tokens.length === 0) {
+        if (!isPidAlive(pid))
+            return { ok: false, missing: true, reason: "dead" };
+        return { ok: false, missing: false, reason: "unavailable" };
+    }
+    return { ok: true, kind: "tokens", tokens };
+}
 export function readProcessInfo(pid, env = process.env) {
+    if (IS_WIN32)
+        return readWin32ProcessInfo(pid);
     let procPermissionDenied = false;
     if (process.platform === "linux") {
         const isProcZombie = () => {

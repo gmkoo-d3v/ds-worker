@@ -98,7 +98,7 @@ function createFinalizedWorkerRun(
   return prep.run;
 }
 
-test("applyRun cleanly applies creates, edits, executable bits, symlinks, and deletes", () => {
+test("applyRun cleanly applies creates, edits, executable bits, symlinks, and deletes", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-apply-basic-")));
   const stateDir = join(root, "state");
   const repo = join(root, "repo");
@@ -129,7 +129,7 @@ test("applyRun cleanly applies creates, edits, executable bits, symlinks, and de
   }
 });
 
-test("holder() and readRecord() never hang on FIFOs and never follow symlinks", () => {
+test("holder() and readRecord() never hang on FIFOs and never follow symlinks", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-apply-fifo-")));
   const stateDir = join(root, "state");
   const locksDir = join(stateDir, "locks");
@@ -257,7 +257,7 @@ test("parallel lock() contention never throws spurious ENOTEMPTY on atomic relea
   }
 });
 
-test("applyRun defends writes and deletes against concurrent ancestor symlink swap (multi-round)", async () => {
+test("applyRun defends writes and deletes against concurrent ancestor symlink swap (multi-round)", { skip: process.platform === "win32" }, async () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-apply-toctou-")));
   const swapWatcherScript = `
     import { existsSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
@@ -413,7 +413,7 @@ while time.time() - t0 < 8.0:
   }
 });
 
-test("applyRun closes deterministic pre-unlinkSync, pre-openSync, and pre-renameSync TOCTOU via pinned cwd vnode", () => {
+test("applyRun closes deterministic pre-unlinkSync, pre-openSync, and pre-renameSync TOCTOU via pinned cwd vnode", { skip: process.platform === "win32" }, () => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     lstatSync: typeof import("node:fs").lstatSync;
@@ -604,7 +604,7 @@ test("atomic lock release propagates EACCES on rmdirSync matching LOCK_DIR prefi
   }
 });
 
-test("Astra #1 + Kimi F1: applyRun refuses post-preflight leaf drift on M, A (file & symlink), D, mode, and symlink without clobbering", () => {
+test("Astra #1 + Kimi F1: applyRun refuses post-preflight leaf drift on M, A (file & symlink), D, mode, and symlink without clobbering", { skip: process.platform === "win32" }, () => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     renameSync: typeof import("node:fs").renameSync;
@@ -812,7 +812,7 @@ test("Astra #1 + Kimi F1: applyRun refuses post-preflight leaf drift on M, A (fi
   }
 });
 
-test("Astra #5: post-write/post-delete lstatSync EIO still records mutated paths in partial written", () => {
+test("Astra #5: post-write/post-delete lstatSync EIO still records mutated paths in partial written", { skip: process.platform === "win32" }, () => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     lstatSync: typeof import("node:fs").lstatSync;
@@ -986,7 +986,7 @@ test("Astra #5: post-write/post-delete lstatSync EIO still records mutated paths
   }
 });
 
-test("H6 (Astra #1): applyRun aborts without clobbering if editor atomically replaces target file mid-hash in readSync", () => {
+test("H6 (Astra #1): applyRun aborts without clobbering if editor atomically replaces target file mid-hash in readSync", { skip: process.platform === "win32" }, () => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     readSync: typeof import("node:fs").readSync;
@@ -1042,7 +1042,7 @@ test("H6 (Astra #1): applyRun aborts without clobbering if editor atomically rep
   }
 });
 
-test("M9 (Astra #7): inspectLock and lock() treat confirmed zombie Z+ holder as dead while keeping unverified ps conservatively alive", (t) => {
+test("M9 (Astra #7): inspectLock and lock() treat confirmed zombie Z+ holder as dead while keeping unverified ps conservatively alive", { skip: process.platform === "win32" }, (t) => {
   if (process.platform === "linux") return;
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-apply-zombie-lock-")));
   const stateDir = join(root, "state");
@@ -1109,7 +1109,7 @@ test("M9 (Astra #7): inspectLock and lock() treat confirmed zombie Z+ holder as 
   }
 });
 
-test("L6: applyNamed and applyRun cleanly promote valid .result.staged.json for finalized and dead-active runs while refusing symlinks/mismatches", async () => {
+test("L6: applyNamed and applyRun cleanly promote valid .result.staged.json for finalized and dead-active runs while refusing symlinks/mismatches", { skip: process.platform === "win32" }, async () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-apply-staged-")));
   const stateDir = join(root, "state");
   const dead = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
@@ -1327,7 +1327,7 @@ test("P5.9 H5 + H3 + M1 + M2 + M4 + M7: apply rescue-move preserves post-lstat e
   }
 });
 
-test("FINAL-r15 B2 (R15-H5, M3, M5, M6, M7, L2, L3): rescue archive preserves open-FD edits, readLifecycleDetailed EIO, corrupt staged publish_error, and closeSync EIO", async () => {
+test("FINAL-r15 B2 (R15-H5, M3, M5, M6, M7, L2, L3): rescue archive preserves open-FD edits, readLifecycleDetailed EIO, corrupt staged publish_error, and closeSync EIO", { skip: process.platform === "win32" }, async () => {
   const { readLifecycleDetailed, readJsonResultFile, promoteStagedResultFile, STAGED_RESULT_FILENAME } = await import("../../src/apply.mts");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-r15-")));
   const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
@@ -1433,7 +1433,7 @@ test("FINAL-r15 B2 (R15-H5, M3, M5, M6, M7, L2, L3): rescue archive preserves op
   }
 });
 
-test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EIO preserves rescue inode, 245B filename succeeds, delete recreation partial, placeholder cleanup, readRecord EIO, and detached consistency", () => {
+test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EIO preserves rescue inode, 245B filename succeeds, delete recreation partial, placeholder cleanup, readRecord EIO, and detached consistency", { skip: process.platform === "win32" }, () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-r16-")));
   const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
   const origRename = fsCjs.renameSync;
@@ -1624,7 +1624,7 @@ test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EIO preserves rescue i
   }
 });
 
-test("FINAL-r17 B2: EXDEV rescue archive falls back to tmp copy with 0o600 mode, and openSync EIO on rescue .tmp- leaves no .tmp- behind", () => {
+test("FINAL-r17 B2: EXDEV rescue archive falls back to tmp copy with 0o600 mode, and openSync EIO on rescue .tmp- leaves no .tmp- behind", { skip: process.platform === "win32" }, () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-r17-")));
   const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
   const origRename = fsCjs.renameSync;
@@ -1800,6 +1800,29 @@ test("FINAL-r17 B2: EXDEV rescue archive falls back to tmp copy with 0o600 mode,
     fsCjs.renameSync = origRename;
     fsCjs.openSync = origOpen;
     syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("win32 native: capture and applyRun roundtrip create, modify, and delete on Windows paths", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-win32-rt-")));
+  const state = join(root, "state");
+  const repo = join(root, "repo");
+  try {
+    initGitRepo(repo, { "keep.txt": "original\n", "drop.txt": "remove me\n" });
+    const run = createFinalizedWorkerRun(state, repo, "run-win32-rt", (work) => {
+      writeFileSync(join(work, "keep.txt"), "modified\n");
+      mkdirSync(join(work, "sub"), { recursive: true });
+      writeFileSync(join(work, "sub", "added.txt"), "new file\n");
+      unlinkSync(join(work, "drop.txt"));
+    });
+    const res = applyNamed(state, "run-win32-rt", repo, false, false, "off");
+    assert.equal(res.code, 0, res.message);
+    assert.equal(readFileSync(join(repo, "keep.txt"), "utf8"), "modified\n");
+    assert.equal(readFileSync(join(repo, "sub", "added.txt"), "utf8"), "new file\n");
+    assert.equal(existsSync(join(repo, "drop.txt")), false);
+    assert.equal(existsSync(join(run, "work")), false);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

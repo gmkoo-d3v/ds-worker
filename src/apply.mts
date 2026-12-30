@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fold, gitRaw, hasExactName, isFlagged, linkRisk, readBlobs, unreadable } from "./capture.mts";
 import { canonicalPath, overlapsPi, pathsOverlap, protectedPaths } from "./config.mts";
-import { absent, realPath } from "./io.mts";
+import { IS_WIN32, absent, foldPath, isAbsCleanPath, openNoFollowSync, realPath } from "./io.mts";
 import { removeRunInHelperSandboxSync } from "./hands.mts";
 import { hasGitEntry, removeRun, stateChild } from "./isolated-copy.mts";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mts";
@@ -44,13 +44,56 @@ function readFdBounded(fd: number, maxBytes: number): Buffer | null {
   return Buffer.concat(parts);
 }
 
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameWithWinRetry(src: string, dst: string): void {
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        if (code === "EPERM" || code === "EACCES") {
+          try { chmodSync(dst, 0o666); } catch {}
+          try { chmodSync(src, 0o666); } catch {}
+        }
+        sleepSyncMs(20);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function unlinkWithWinRetry(target: string): void {
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      unlinkSync(target);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        try { chmodSync(target, 0o666); } catch {}
+        sleepSyncMs(20);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function fsyncDir(dir: string): void {
+  if (IS_WIN32) return;
   let fd: number | null = null;
   try {
     fd = openSync(dir, constants.O_RDONLY);
     fsyncSync(fd);
   } catch {
-    // Best-effort on filesystems that reject directory fsync.
   } finally {
     if (fd !== null) try { closeSync(fd); } catch {}
   }
@@ -65,7 +108,7 @@ export function writeLifecycle(run: string, state: LifecycleState, note?: string
   };
   const tmp = join(run, `.lifecycle-${randomBytes(8).toString("hex")}`);
   const final = join(run, "lifecycle.json");
-  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
     writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`);
     fsyncSync(fd);
@@ -73,7 +116,7 @@ export function writeLifecycle(run: string, state: LifecycleState, note?: string
     closeSync(fd);
   }
   try {
-    renameSync(tmp, final);
+    renameWithWinRetry(tmp, final);
     fsyncDir(run);
   } catch (error) {
     rmSync(tmp, { force: true });
@@ -90,7 +133,7 @@ export type LifecycleReadResult =
 export function readLifecycleDetailed(run: string): LifecycleReadResult {
   let fd: number;
   try {
-    fd = openSync(join(run, "lifecycle.json"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(join(run, "lifecycle.json"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (absent(error)) return { status: "absent" };
@@ -196,7 +239,7 @@ export function readJsonResultFile(
 ): { exists: boolean; symlink: boolean; result: { data: globalThis.Record<string, unknown>; mtimeMs: number } | null; readError?: string } {
   let fd: number;
   try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ELOOP") return { exists: true, symlink: true, result: null };
@@ -394,7 +437,7 @@ function readDetachedExpectationForApply(runDir: string, expectedRun: string): D
   const detachedMaxBytes = 64 * 1024;
   let fd: number;
   try {
-    fd = openSync(join(runDir, "detached.json"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(join(runDir, "detached.json"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (absent(error)) return { isDetached: false };
@@ -564,14 +607,15 @@ export function resolveRun(stateDir: string, arg: string, cwd: string): string {
     throw new Refused(`${runs} does not exist`);
   }
   if (arg === "") throw new Refused("no run given");
-  const given = arg.includes("/") ? resolve(cwd, arg) : join(realRuns, arg);
+  const isPathArg = arg.includes("/") || (IS_WIN32 && (arg.includes("\\") || isAbsolute(arg)));
+  const given = isPathArg ? resolve(cwd, arg) : join(realRuns, arg);
   let real: string;
   try {
     real = realpathSync.native(given);
   } catch {
     throw new Refused(`no run ${arg}`);
   }
-  if (dirname(real) !== realRuns || !lstatSync(real).isDirectory()) throw new Refused(`${arg} is not a run folder in ${runs}`);
+  if (foldPath(dirname(real)) !== foldPath(realRuns) || !lstatSync(real).isDirectory()) throw new Refused(`${arg} is not a run folder in ${runs}`);
   return real;
 }
 
@@ -597,7 +641,7 @@ function insideGit(path: string): boolean {
 }
 
 function readNoFollow(abs: string): Buffer {
-  const fd = openSync(abs, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  const fd = openNoFollowSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     if (!fstatSync(fd).isFile()) throw new Refused(`${abs} is no longer a regular file`);
     const parts: Buffer[] = [];
@@ -627,7 +671,7 @@ function current(target: string, path: string, hash: (bytes: Buffer) => string, 
     } else if (stat.isSymbolicLink()) {
       return { kind: "blob", mode: "120000", oid: hash(readlinkSync(abs, { encoding: "buffer" })) };
     } else if (stat.isFile()) {
-      return { kind: "blob", mode: stat.mode & 0o100 ? "100755" : "100644", oid: hash(readNoFollow(abs)) };
+      return { kind: "blob", mode: IS_WIN32 ? "100644" : (stat.mode & 0o100 ? "100755" : "100644"), oid: hash(readNoFollow(abs)) };
     }
   }
   return { kind: "other" };
@@ -875,10 +919,13 @@ class ApplyGuard {
       this.checkPin(dir, parts.slice(0, i + 1).join("/"));
     }
     const realDir = realpathSync.native(dir);
-    if (realDir !== dir) {
+    if (foldPath(realDir) !== foldPath(dir)) {
       throw new Error(`resolved directory ${realDir} diverges from pinned ancestor ${dir}`);
     }
-    if (realDir !== this.rootReal && !realDir.startsWith(`${this.rootReal}/`)) {
+    const foldedReal = foldPath(realDir);
+    const foldedRoot = foldPath(this.rootReal);
+    const rootPrefix = foldedRoot.endsWith(sep) ? foldedRoot : `${foldedRoot}${sep}`;
+    if (foldedReal !== foldedRoot && !foldedReal.startsWith(rootPrefix)) {
       throw new Error(`resolved directory ${realDir} escapes target root ${this.rootReal}`);
     }
     const finalSt = lstatSync(dir, { bigint: true });
@@ -935,22 +982,30 @@ class ApplyGuard {
     const origCwd = process.cwd();
     try {
       this.verifyChain([]);
-      const rootFd = openSync(this.rootReal, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-      let rootFdStat: BigIntStats;
-      try {
-        rootFdStat = fstatSync(rootFd, { bigint: true });
-        if (!rootFdStat.isDirectory() || rootFdStat.dev !== this.rootPin.dev || rootFdStat.ino !== this.rootPin.ino) {
+      if (IS_WIN32) {
+        const rootSt = lstatSync(this.rootReal, { bigint: true });
+        if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.rootPin.dev || rootSt.ino !== this.rootPin.ino) {
           throw new Error(`target root ${this.rootReal} changed during apply`);
         }
         process.chdir(this.rootReal);
-      } finally {
-        closeSync(rootFd);
+      } else {
+        const rootFd = openSync(this.rootReal, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        let rootFdStat: BigIntStats;
+        try {
+          rootFdStat = fstatSync(rootFd, { bigint: true });
+          if (!rootFdStat.isDirectory() || rootFdStat.dev !== this.rootPin.dev || rootFdStat.ino !== this.rootPin.ino) {
+            throw new Error(`target root ${this.rootReal} changed during apply`);
+          }
+          process.chdir(this.rootReal);
+        } finally {
+          closeSync(rootFd);
+        }
       }
       const cwdRootStat = lstatSync(".", { bigint: true });
       if (!cwdRootStat.isDirectory() || cwdRootStat.dev !== this.rootPin.dev || cwdRootStat.ino !== this.rootPin.ino) {
         throw new Error(`target root ${this.rootReal} changed during chdir`);
       }
-      if (realpathSync.native(".") !== this.rootReal) {
+      if (foldPath(realpathSync.native(".")) !== foldPath(this.rootReal)) {
         throw new Error(`target root ${this.rootReal} diverged during chdir`);
       }
 
@@ -988,16 +1043,24 @@ class ApplyGuard {
         }
 
         const expectedPin = this.pinned.get(nextAbs)!;
-        const segFd = openSync(seg, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
         let segFdStat: BigIntStats;
-        try {
-          segFdStat = fstatSync(segFd, { bigint: true });
-          if (!segFdStat.isDirectory() || segFdStat.dev !== expectedPin.dev || segFdStat.ino !== expectedPin.ino) {
+        if (IS_WIN32) {
+          segFdStat = lstatSync(seg, { bigint: true });
+          if (segFdStat.isSymbolicLink() || !segFdStat.isDirectory() || segFdStat.dev !== expectedPin.dev || segFdStat.ino !== expectedPin.ino) {
             throw new Error(`${label} changed during apply (possible ancestor swap)`);
           }
           process.chdir(seg);
-        } finally {
-          closeSync(segFd);
+        } else {
+          const segFd = openSync(seg, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+          try {
+            segFdStat = fstatSync(segFd, { bigint: true });
+            if (!segFdStat.isDirectory() || segFdStat.dev !== expectedPin.dev || segFdStat.ino !== expectedPin.ino) {
+              throw new Error(`${label} changed during apply (possible ancestor swap)`);
+            }
+            process.chdir(seg);
+          } finally {
+            closeSync(segFd);
+          }
         }
 
         const dotStat = lstatSync(".", { bigint: true });
@@ -1009,7 +1072,10 @@ class ApplyGuard {
       }
 
       const pinnedReal = realpathSync.native(".");
-      if (pinnedReal !== curAbs || (pinnedReal !== this.rootReal && !pinnedReal.startsWith(`${this.rootReal}/`))) {
+      const foldedPinned = foldPath(pinnedReal);
+      const foldedRoot = foldPath(this.rootReal);
+      const rootPrefix = foldedRoot.endsWith(sep) ? foldedRoot : `${foldedRoot}${sep}`;
+      if (foldedPinned !== foldPath(curAbs) || (foldedPinned !== foldedRoot && !foldedPinned.startsWith(rootPrefix))) {
         throw new Error(`pinned directory ${pinnedReal} diverges from ${curAbs} (possible ancestor swap)`);
       }
       this.verifyChain(parts, curPin);
@@ -1096,7 +1162,7 @@ function verifyLeafBefore(
   }
   let fd: number;
   try {
-    fd = openSync(finalTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(finalTarget, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT" || code === "ELOOP") {
@@ -1114,8 +1180,8 @@ function verifyLeafBefore(
     if (!sameNode(fdStat, st)) {
       throw new Error(`${relPath} changed during apply (inode changed)`);
     }
-    const actualMode = Number(fdStat.mode) & 0o100 ? "100755" : "100644";
-    if (actualMode !== before.mode) {
+    const actualMode = IS_WIN32 ? "100644" : (Number(fdStat.mode) & 0o100 ? "100755" : "100644");
+    if (!IS_WIN32 && actualMode !== before.mode) {
       throw new Error(`${relPath} changed during apply (mode drifted: expected ${before.mode}, got ${actualMode})`);
     }
     const parts: Buffer[] = [];
@@ -1210,7 +1276,7 @@ function archiveOrUnlinkRescue(
       : `${sha256(Buffer.from(relPath, "utf8")).slice(0, 12)}-${truncateUtf8Bytes(base, 80)}`;
     const destBackup = join(rescueDir, safeBase.length > 0 ? `${id}-${safeBase}` : id);
     try {
-      renameSync(rescueTarget, destBackup);
+      renameWithWinRetry(rescueTarget, destBackup);
       return { ok: true };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EXDEV") {
@@ -1221,15 +1287,15 @@ function archiveOrUnlinkRescue(
       let dstFd: number | null = null;
       let tmpBackup: string | null = null;
       try {
-        srcFd = openSync(rescueTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        srcFd = openNoFollowSync(rescueTarget, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
         const srcSt = fstatSync(srcFd, { bigint: true });
         if (!srcSt.isFile() || !sameRescuedLeafStat(srcSt, expectedStat)) {
           throw new Error("rescue file changed during apply");
         }
         const candidateTmp = join(rescueDir, `.tmp-${randomBytes(8).toString("hex")}`);
-        dstFd = openSync(candidateTmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        dstFd = openNoFollowSync(candidateTmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
         tmpBackup = candidateTmp;
-        fchmodSync(dstFd, 0o600);
+        if (!IS_WIN32) fchmodSync(dstFd, 0o600);
         const chunk = Buffer.alloc(READ_CHUNK_BYTES);
         let copiedBytes = 0n;
         let n = readSync(srcFd, chunk, 0, chunk.length, null);
@@ -1245,14 +1311,14 @@ function archiveOrUnlinkRescue(
           throw new Error("rescue file changed during apply");
         }
         const s = srcFd; srcFd = null; closeSync(s);
-        renameSync(tmpBackup, destBackup);
+        renameWithWinRetry(tmpBackup, destBackup);
         tmpBackup = null;
         fsyncDir(rescueDir);
         const preUnlink = lstatSync(rescueTarget, { bigint: true, throwIfNoEntry: false });
         if (preUnlink === undefined || preUnlink.isDirectory() || !sameRescuedLeafStat(preUnlink, expectedStat)) {
           throw new Error("rescue file changed during apply");
         }
-        unlinkSync(rescueTarget);
+        unlinkWithWinRetry(rescueTarget);
         return { ok: true };
       } catch (error) {
         if (dstFd !== null) try { closeSync(dstFd); } catch {}
@@ -1282,7 +1348,7 @@ function moveLeafToRescue(
   if (recheck === undefined || recheck.isDirectory() || !sameLeafStat(recheck, existingStat)) {
     throw new Error(`${relPath} changed before ${op === "write" ? "rename" : "unlink"} (possible concurrent edit or ancestor swap)`);
   }
-  const placeholderFd = openSync(rescueTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const placeholderFd = openNoFollowSync(rescueTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   let placeholderPin: DirPin | null = null;
   try {
     const pSt = fstatSync(placeholderFd, { bigint: true });
@@ -1295,11 +1361,11 @@ function moveLeafToRescue(
       const cur = lstatSync(rescueTarget, { bigint: true, throwIfNoEntry: false });
       if (placeholderPin !== null) {
         if (cur !== undefined && sameNode(cur, placeholderPin)) {
-          unlinkSync(rescueTarget);
+          unlinkWithWinRetry(rescueTarget);
           cleaned = true;
         }
       } else if (cur !== undefined && cur.isFile() && cur.size === 0n) {
-        unlinkSync(rescueTarget);
+        unlinkWithWinRetry(rescueTarget);
         cleaned = true;
       }
     } catch {}
@@ -1310,11 +1376,11 @@ function moveLeafToRescue(
     throw error;
   }
   try {
-    renameSync(finalTarget, rescueTarget);
+    renameWithWinRetry(finalTarget, rescueTarget);
   } catch (error) {
     try {
       const cur = lstatSync(rescueTarget, { bigint: true });
-      if (sameNode(cur, placeholderPin)) unlinkSync(rescueTarget);
+      if (sameNode(cur, placeholderPin)) unlinkWithWinRetry(rescueTarget);
     } catch {}
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
@@ -1343,7 +1409,7 @@ function moveLeafToRescue(
     } else if (rescueStat.isFile()) {
       let fd = -1;
       try {
-        fd = openSync(rescueTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(rescueTarget, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
         const fdSt = fstatSync(fd, { bigint: true });
         if (fdSt.isFile() && sameRescuedLeafStat(fdSt, existingStat)) {
           const chunks: Buffer[] = [];
@@ -1436,7 +1502,7 @@ function put(
           throw error;
         }
         onMutated();
-        if (realpathSync.native(".") !== dir) {
+        if (foldPath(realpathSync.native(".")) !== foldPath(dir)) {
           throw new Error(`pinned directory moved during apply (possible ancestor swap)`);
         }
         guard.verifyChain(parts, dirPin);
@@ -1449,7 +1515,7 @@ function put(
       if (after.mode !== "120000") {
         const exec = after.mode === "100755";
         guard.verifyChain(parts, dirPin);
-        const fd = openSync(tempTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o666);
+        const fd = openNoFollowSync(tempTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
         try {
           const fdSt = fstatSync(fd, { bigint: true });
           if (!fdSt.isFile()) throw new Error(`staged temp file ${tempTarget} is not a regular file`);
@@ -1460,8 +1526,10 @@ function put(
             throw new Error(`staged temp file changed during apply (possible ancestor swap)`);
           }
           writeFileSync(fd, bytes);
-          const kept = (existing?.isFile() ? existing.mode : Number(fdSt.mode)) & 0o777;
-          fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
+          if (!IS_WIN32) {
+            const kept = (existing?.isFile() ? existing.mode : Number(fdSt.mode)) & 0o777;
+            fchmodSync(fd, exec ? kept | ((kept & 0o444) >> 2) : kept & ~0o111);
+          }
         } finally {
           closeSync(fd);
         }
@@ -1518,7 +1586,7 @@ function put(
         const archived = archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, change.before.mode === "120000", rescueDir, onMutated);
         if (!archived.ok) throw new Error(`${change.path} ${archived.error} (preserved at ${rescueTarget})`);
       }
-      if (realpathSync.native(".") !== dir) {
+      if (foldPath(realpathSync.native(".")) !== foldPath(dir)) {
         throw new Error(`pinned directory moved during apply (possible ancestor swap)`);
       }
       guard.verifyChain(parts, dirPin);
@@ -1568,7 +1636,7 @@ function remove(
     const archived = archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, before.mode === "120000", rescueDir, onMutated);
     if (!archived.ok) throw new Error(`${change.path} ${archived.error} (preserved at ${rescueTarget})`);
     onMutated();
-    if (realpathSync.native(".") !== dir) {
+    if (foldPath(realpathSync.native(".")) !== foldPath(dir)) {
       throw new Error(`pinned directory moved during delete (possible ancestor swap)`);
     }
     guard.verifyChain(parts, dirPin);
@@ -1599,8 +1667,9 @@ function claim(locks: string, at: string, token: string, warnings: string[]): bo
     const left = removeRun(fresh);
     if (left.length > 0) warnings.push(`could not remove ${left.join(", ")}`);
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
-    return false;
+    if (code === "EEXIST" || code === "ENOTEMPTY") return false;
+    if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) return false;
+    throw error;
   }
 }
 
@@ -1615,7 +1684,7 @@ function holder(path: string): string | null {
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return "";
   let fd: number;
   try {
-    fd = openSync(join(path, "pid"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(join(path, "pid"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (absent(error)) return null;
     return "";
@@ -1639,13 +1708,22 @@ function holder(path: string): string | null {
 
 function atomicReleaseLockDir(path: string): string[] {
   const releasing = `${path}.release-${randomBytes(8).toString("hex")}`;
-  try {
-    renameSync(path, releasing);
-  } catch (error) {
-    if (absent(error)) return [];
-    throw error;
+  const maxAttempts = IS_WIN32 ? 12 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(path, releasing);
+      return removeRun(releasing);
+    } catch (error) {
+      if (absent(error)) return [];
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        sleepSyncMs(5);
+        continue;
+      }
+      throw error;
+    }
   }
-  return removeRun(releasing);
+  return [];
 }
 
 const MAX_PID = 2_147_483_647;
@@ -1740,6 +1818,7 @@ export function isProcessAliveNonZombie(pid: number, env: NodeJS.ProcessEnv = pr
   if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID) return true;
   if (!alive(pid)) return false;
   if (pid === process.pid) return true;
+  if (IS_WIN32) return true;
   if (process.platform === "linux") {
     try {
       const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -1750,12 +1829,12 @@ export function isProcessAliveNonZombie(pid: number, env: NodeJS.ProcessEnv = pr
       return true;
     } catch (error) {
       if (absent(error)) return false;
-      // Fall through to ps when /proc is unreadable.
     }
   }
   const res = spawnSync("ps", ["-p", String(pid), "-o", "stat="], {
     encoding: "utf8",
     timeout: 3000,
+    windowsHide: true,
     env: { ...env, LC_ALL: "C" },
   });
   if (res.error !== undefined) return true;
@@ -1881,7 +1960,7 @@ export function applyNamed(stateDir: string, arg: string, cwd: string, allowFlag
   } catch (error) {
     return { code: 2, written: [], message: text(error) };
   }
-  if (typeof target !== "string" || !target.startsWith("/")) return { code: 2, written: [], message: `${run}/result.json names no folder to apply to` };
+  if (!isAbsCleanPath(target)) return { code: 2, written: [], message: `${run}/result.json names no folder to apply to` };
   if (overlapsPi(target, cwd)) return { code: 2, written: [], message: `${target} overlaps ~/.pi; nothing was written` };
   const targetCan = canonicalPath(target, cwd);
   for (const prot of protectedPaths(stateDir, cwd)) {

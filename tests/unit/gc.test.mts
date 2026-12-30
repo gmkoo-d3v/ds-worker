@@ -26,7 +26,7 @@ test("parseDurationMs accepts positive s/m/h/d and rejects 0 or invalid strings"
   assert.equal(parseDurationMs(""), null);
 });
 
-test("runGc preserves active, applying, partial, unknown, symlinks, and unapplied CLEAN_RESULT/VERIFY_DIRTY without --include-unapplied", () => {
+test("runGc preserves active, applying, partial, unknown, symlinks, and unapplied CLEAN_RESULT/VERIFY_DIRTY without --include-unapplied", { skip: process.platform === "win32" }, () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ds-gc-unit-"));
   try {
     const runs = join(stateDir, "runs");
@@ -464,7 +464,7 @@ test("runGc skips young and active starting detached runs without touching locks
   }
 });
 
-test("runGc reclaims expired provably dead SIGKILLed detached runs while preserving live/locked/young ones", async () => {
+test("runGc reclaims expired provably dead SIGKILLed detached runs while preserving live/locked/young ones", { skip: process.platform === "win32" }, async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ds-gc-sigkill-"));
   const sleeper = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
   try {
@@ -600,7 +600,7 @@ test("runGc reports active/running lock reasons before applying/TTL reasons and 
   }
 });
 
-test("Astra #7: runGc resumes and deletes valid quarantined .gc-<hex>-<run> runs while still keeping corrupt or protected .gc- dirs", () => {
+test("Astra #7: runGc resumes and deletes valid quarantined .gc-<hex>-<run> runs while still keeping corrupt or protected .gc- dirs", { skip: process.platform === "win32" }, () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ds-gc-quarantine-"));
   const extTarget = mkdtempSync(join(tmpdir(), "ds-gc-q-ext-"));
   try {
@@ -756,7 +756,7 @@ test("Astra #7: runGc resumes and deletes valid quarantined .gc-<hex>-<run> runs
   }
 });
 
-test("Neon #2 + Astra #19: failed payload removal in GC quarantine preserves metadata and retry GC cleanly deletes .gc- dir", () => {
+test("Neon #2 + Astra #19: failed payload removal in GC quarantine preserves metadata and retry GC cleanly deletes .gc- dir", { skip: process.platform === "win32" }, () => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     unlinkSync: typeof import("node:fs").unlinkSync;
@@ -898,7 +898,7 @@ test("Neon #2 + Astra #19: failed payload removal in GC quarantine preserves met
   }
 });
 
-test("Neon #6: isDetachedPidDeadOrMismatched treats macOS empty-args zombie Z+ as dead while keeping empty-args live S+", (t) => {
+test("Neon #6: isDetachedPidDeadOrMismatched treats macOS empty-args zombie Z+ as dead while keeping empty-args live S+", { skip: process.platform === "win32" }, (t) => {
   if (process.platform === "linux") return;
   const stateDir = mkdtempSync(join(tmpdir(), "ds-gc-zombie-"));
   const zombieMockChild = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
@@ -965,7 +965,7 @@ test("Neon #6: isDetachedPidDeadOrMismatched treats macOS empty-args zombie Z+ a
   }
 });
 
-test("Qwen B5 + Astra #4: GC handles starting/pid:0 placeholders, dead no-detached active runs, and .result.staged.json fallback", (t) => {
+test("Qwen B5 + Astra #4: GC handles starting/pid:0 placeholders, dead no-detached active runs, and .result.staged.json fallback", { skip: process.platform === "win32" }, (t) => {
   const stateDir = mkdtempSync(join(tmpdir(), "ds-gc-b5-a4-"));
   const liveForeground = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
   const zombieForeground = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
@@ -1150,7 +1150,7 @@ test("Qwen B5 + Astra #4: GC handles starting/pid:0 placeholders, dead no-detach
   }
 });
 
-test("M5 (Astra #8 / Qwen #2) + M9 (Astra #7) + M8 (Sol #8 / Astra #13): dead active staged runs, zombie locks, and metadata unlink failure quarantines", (t) => {
+test("M5 (Astra #8 / Qwen #2) + M9 (Astra #7) + M8 (Sol #8 / Astra #13): dead active staged runs, zombie locks, and metadata unlink failure quarantines", { skip: process.platform === "win32" }, (t) => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     unlinkSync: typeof import("node:fs").unlinkSync;
@@ -1509,6 +1509,65 @@ test("FINAL-r17b Option A (Astra #4): runGc keeps timestamped -critic run withou
     assert.ok(kept !== undefined);
     assert.match(kept.reason, /corrupt\/inconsistent/);
   } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("win32 native: runGc recognizes live vs dead detached Windows PIDs via CIM without spawning ps", { skip: process.platform !== "win32" }, async () => {
+  const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "ds-gc-win32-cim-")));
+  const runs = join(stateDir, "runs");
+  const liveRunId = "20200101-000000-1234-live-worker";
+  const deadRunId = "20200101-000000-1234-dead-worker";
+  const liveDir = join(runs, liveRunId);
+  const deadDir = join(runs, deadRunId);
+  mkdirSync(liveDir, { recursive: true });
+  mkdirSync(deadDir, { recursive: true });
+  const oldDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  const oldIso = oldDate.toISOString();
+  const child = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 10000);", "--", "--internal-detached-run", liveRunId],
+    { stdio: "ignore", windowsHide: true },
+  );
+  try {
+    assert.ok(typeof child.pid === "number" && child.pid > 0);
+    writeJson(join(liveDir, "lifecycle.json"), { state: "active", pid: child.pid, updated_at: oldIso }, oldDate);
+    writeJson(join(liveDir, "detached.json"), {
+      schema_version: 1,
+      run: liveRunId,
+      role: "worker",
+      pid: child.pid,
+      started_at: oldIso,
+      state: "running",
+      dir: stateDir,
+      fail_on_verdict: false,
+      json_mode: true,
+      result_path: join(liveDir, "result.json"),
+      stdout_log: join(liveDir, "detached.stdout.log"),
+      stderr_log: join(liveDir, "detached.stderr.log"),
+    }, oldDate);
+
+    writeJson(join(deadDir, "lifecycle.json"), { state: "active", pid: 999999, updated_at: oldIso }, oldDate);
+    writeJson(join(deadDir, "detached.json"), {
+      schema_version: 1,
+      run: deadRunId,
+      role: "worker",
+      pid: 999999,
+      started_at: oldIso,
+      state: "running",
+      dir: stateDir,
+      fail_on_verdict: false,
+      json_mode: true,
+      result_path: join(deadDir, "result.json"),
+      stdout_log: join(deadDir, "detached.stdout.log"),
+      stderr_log: join(deadDir, "detached.stderr.log"),
+    }, oldDate);
+
+    const res = runGc(stateDir, { olderThanMs: 1000, dryRun: true, includeUnapplied: true, sandbox: "off" });
+    assert.equal(res.kept.some((e) => e.name === liveRunId && e.reason.includes("active")), true);
+    assert.equal(res.deleted.some((e) => e.name === deadRunId), true);
+  } finally {
+    try { child.kill(); } catch {}
     rmSync(stateDir, { recursive: true, force: true });
   }
 });

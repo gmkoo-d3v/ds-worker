@@ -42,7 +42,7 @@ test("truncateUtf8 never splits multibyte UTF-8 codepoints", () => {
   assert.ok(out.includes("truncated"));
 });
 
-test("file tools enforce containment, .git block, symlink refusal, nlink>1 reader refusal, overlapping edit, and atomic write", () => {
+test("file tools enforce containment, .git block, symlink refusal, nlink>1 reader refusal, overlapping edit, and atomic write", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-")));
   const work = join(root, "work");
   const outside = join(root, "outside");
@@ -131,7 +131,7 @@ test("file tools enforce containment, .git block, symlink refusal, nlink>1 reade
   }
 });
 
-test("resolveContainedPath and file tools work with symlinked root/cwd (e.g. macOS /tmp) and case variants", () => {
+test("resolveContainedPath and file tools work with symlinked root/cwd (e.g. macOS /tmp) and case variants", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-symroot-")));
   const realWs = join(root, "real-ws");
   const linkWs = join(root, "link-ws");
@@ -269,7 +269,7 @@ test("Astra #8: splitFileLines, read, and grep do not synthesize a phantom trail
   }
 });
 
-test("Astra #6: walkFiles, grep, and glob report truncation accurately even with 0 matches and never false-positive at exact limit", () => {
+test("Astra #6: walkFiles, grep, and glob report truncation accurately even with 0 matches and never false-positive at exact limit", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-trunc-")));
   try {
     mkdirSync(join(root, ".git"), { recursive: true });
@@ -359,7 +359,7 @@ test("Astra #6: default grep 5000-file walk limit does not false-positive at 500
   }
 });
 
-test("Astra #9: list returns ok:false for regular files, missing paths, and unreadable root dirs, while keeping empty-dir ok:true", () => {
+test("Astra #9: list returns ok:false for regular files, missing paths, and unreadable root dirs, while keeping empty-dir ok:true", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-list-")));
   const emptyDir = join(root, "empty-dir");
   const unreadableDir = join(root, "unreadable-dir");
@@ -408,7 +408,7 @@ test("Astra #9: list returns ok:false for regular files, missing paths, and unre
   }
 });
 
-test("Qwen B1 / Kimi F2 / F3 / Astra #18: grep caps line length, byte budget, deadline, and reports single-file errors & dir skips", () => {
+test("Qwen B1 / Kimi F2 / F3 / Astra #18: grep caps line length, byte budget, deadline, and reports single-file errors & dir skips", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-grep-hardening-")));
   const lockedFile = join(root, "locked.txt");
   try {
@@ -723,7 +723,7 @@ test("L10 (Astra #18): edit returns clean no-op error without writing when CRLF 
   }
 });
 
-test("isProjectSecretPath and file tools block secret files and symlinks when blockProjectSecrets is enabled", () => {
+test("isProjectSecretPath and file tools block secret files and symlinks when blockProjectSecrets is enabled", { skip: process.platform === "win32" }, () => {
   for (const blocked of [
     ".env",
     ".ENV",
@@ -843,6 +843,41 @@ test("isProjectSecretPath and file tools block secret files and symlinks when bl
     const gUnlocked = executeFileTool(allowedCtx, "grep", { pattern: "SENTINEL_SECRET_111" });
     assert.equal(gUnlocked.ok, true, gUnlocked.output);
     assert.ok(gUnlocked.output.includes(".env:1:"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("win32 native: isProjectSecretPath and file tools block .env, .ENV, KEY.PEM, and sub\\.env.local on Windows", { skip: process.platform !== "win32" }, () => {
+  for (const blocked of [".env", ".ENV", "KEY.PEM", "sub\\.env.local", "config\\.ENV.staging"]) {
+    assert.equal(isProjectSecretPath(blocked), true, blocked);
+  }
+  assert.equal(isProjectSecretPath(".env.example"), false);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-win32-sec-")));
+  try {
+    mkdirSync(join(root, "sub"), { recursive: true });
+    writeFileSync(join(root, ".env"), "SECRET=WIN_SENTINEL_1\n");
+    writeFileSync(join(root, "KEY.PEM"), "SECRET=WIN_SENTINEL_2\n");
+    writeFileSync(join(root, "sub", ".env.local"), "SECRET=WIN_SENTINEL_3\n");
+    writeFileSync(join(root, ".env.example"), "PUBLIC=OK\n");
+    const ctx = {
+      role: "worker" as const,
+      rootDir: root,
+      cwd: root,
+      rejectHardlinks: false,
+      blockProjectSecrets: true,
+    };
+    for (const p of [".env", ".ENV", "KEY.PEM", "sub\\.env.local"]) {
+      const r = executeFileTool(ctx, "read", { path: p });
+      assert.equal(r.ok, false, p);
+      assert.match(r.output, /access to project secret file .* is blocked/);
+      assert.equal(r.output.includes("WIN_SENTINEL_"), false);
+    }
+    const okEx = executeFileTool(ctx, "read", { path: ".env.example" });
+    assert.equal(okEx.ok, true, okEx.output);
+    const grepRes = executeFileTool(ctx, "grep", { pattern: "WIN_SENTINEL_" });
+    assert.equal(grepRes.ok, true, grepRes.output);
+    assert.equal(grepRes.output, "(no matches)");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -31,21 +31,21 @@ import {
 import { validateWorkerResultV2 } from "../../src/outcome.mts";
 
 test("secret collisions preserve v2 enums, hashes and apply paths while masking free text", () => {
+  const root = process.platform === "win32" ? "C:\\worker" : "/worker";
   const record = {
     schema_version: 2, role: "worker", outcome: "VERIFY_DIRTY", execution: "completed", verdict: "DONE",
     exit: 0, status: "completed", sweep_ok: true, survivors: [], errors: [],
-    verify: { command: "echo worker", log: "/worker/worker.verify", exit: 0 },
+    verify: { command: "echo worker", log: join(root, "worker.verify"), exit: 0 },
     verify_changes: {
-      state: "ok", dirty: true, diff_path: "/worker/verify.patch",
+      state: "ok", dirty: true, diff_path: join(root, "verify.patch"),
       paths: ["worker.ts"], ignored: ["worker.log"],
     },
-    target: "/worker/repo", patch: "/worker/change.patch", changed_files: ["worker.ts"],
+    target: join(root, "repo"), patch: join(root, "change.patch"), changed_files: ["worker.ts"],
     flagged: ["worker.env"], ignored: ["worker.tmp"],
     patch_sha256: "a".repeat(64), base_tree: "b".repeat(40), work_tree: "c".repeat(40),
-    text: "worker", model: "worker", raw_log: "/worker/raw.json",
+    text: "worker", model: "worker", raw_log: join(root, "raw.json"),
   };
   const redact = buildRedactor(["worker", "DONE", "completed", "VERIFY_DIRTY", "ok", "aaaa", "bbbb", "cccc"]);
-  // Private result.json preserves apply path lists for validation/apply, but never flagged or top-level ignored.
   const forResultJson = redactJsonValue(record, redact, { preserveApplyPaths: true }) as typeof record;
   assert.equal(forResultJson.role, "worker");
   assert.equal(validateWorkerResultV2(forResultJson).ok, true);
@@ -57,13 +57,12 @@ test("secret collisions preserve v2 enums, hashes and apply paths while masking 
     text: "[REDACTED]",
     model: "[REDACTED]",
   });
-  // Default (public stdout) redacts changed_files, verify_changes.paths, verify_changes.ignored, flagged, ignored, and nested collisions.
   const forStdout = redactJsonValue(record, redact) as typeof record;
   assert.deepEqual(forStdout.changed_files, ["[REDACTED].ts"]);
   assert.deepEqual(forStdout.flagged, ["[REDACTED].env"]);
   assert.deepEqual(forStdout.ignored, ["[REDACTED].tmp"]);
   assert.deepEqual(forStdout.verify_changes, {
-    state: "ok", dirty: true, diff_path: "/worker/verify.patch",
+    state: "ok", dirty: true, diff_path: join(root, "verify.patch"),
     paths: ["[REDACTED].ts"], ignored: ["[REDACTED].log"],
   });
   assert.deepEqual(

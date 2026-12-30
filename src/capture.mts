@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { absent, fold } from "./io.mts";
+import { DEV_NULL, IS_WIN32, absent, fold, openNoFollowSync } from "./io.mts";
 import { candidates, scanTree } from "./isolated-copy.mts";
 import type { Excluded, Scan } from "./isolated-copy.mts";
 import { DeadlineExceeded } from "./process-watchdog.mts";
@@ -47,7 +47,7 @@ const FLAGGED_FILE_SEQS = [
 const FLAGGED_CONFD_SEQS = [
   [".mise", "conf.d"], ["mise", "conf.d"], [".config", "mise", "conf.d"],
 ];
-const ARGS_PER_CALL = 64 * 1024;
+const ARGS_PER_CALL = IS_WIN32 ? 16 * 1024 : 64 * 1024;
 const COMPARE_CHUNK_BYTES = 64 * 1024;
 
 function readFullChunk(fd: number, buf: Buffer, expected: number): number {
@@ -96,15 +96,15 @@ function compareUnchangedSideBySide(
     let workFd: number | undefined;
     let baseFd: number | undefined;
     try {
-      workFd = openSync(workAbs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      baseFd = openSync(baseAbs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      workFd = openNoFollowSync(workAbs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+      baseFd = openNoFollowSync(baseAbs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
       const workStat = fstatSync(workFd);
       const baseStat = fstatSync(baseFd);
       if (
         !workStat.isFile() ||
         !baseStat.isFile() ||
         workStat.size !== baseStat.size ||
-        ((workStat.mode & 0o100) !== 0) !== ((baseStat.mode & 0o100) !== 0)
+        (!IS_WIN32 && ((workStat.mode & 0o100) !== 0) !== ((baseStat.mode & 0o100) !== 0))
       ) {
         throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
       }
@@ -133,17 +133,25 @@ export function cleanGitEnv(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.startsWith("GIT_")) env[key] = value;
   }
-  return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1" };
+  return {
+    ...env,
+    GIT_CONFIG_GLOBAL: DEV_NULL,
+    ...(IS_WIN32 ? { GIT_CONFIG_SYSTEM: DEV_NULL } : {}),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "0",
+    GIT_ATTR_NOSYSTEM: "1",
+  };
 }
 
 export function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): { status: number; stdout: Buffer; stderr: string; timedOut?: boolean } {
   const dir = resolve(gitDir);
   const timeout = opts.timeoutMs === undefined ? undefined : Math.max(1, Math.floor(opts.timeoutMs));
-  const r = spawnSync("git", [`--git-dir=${dir}`, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null", ...args], {
+  const r = spawnSync("git", [`--git-dir=${dir}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...args], {
     cwd: opts.cwd ?? dirname(dir),
     env: { ...cleanGitEnv(), ...opts.env },
     input: opts.input,
     maxBuffer: Infinity,
+    windowsHide: true,
     ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
   });
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
@@ -244,7 +252,7 @@ function entryAt(root: string, rel: string, names: Map<string, Set<string>>): En
       } else if (stat.isSymbolicLink()) {
         return { kind: "link", target: readlinkSync(abs, { encoding: "buffer" }) };
       } else if (stat.isFile()) {
-        return { kind: "file", mode: stat.mode & 0o100 ? "100755" : "100644", abs };
+        return { kind: "file", mode: IS_WIN32 ? "100644" : (stat.mode & 0o100 ? "100755" : "100644"), abs };
       }
     }
   } catch (error) {
@@ -348,7 +356,7 @@ function pastLinkOrFile(base: string, path: string): boolean {
 function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: number): string[] {
   const asked = paths.filter((path) => !pastLinkOrFile(base, path));
   if (asked.length === 0) return [];
-  const r = gitRaw(gitDir, [`--work-tree=${base}`, "-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "--stdin", "-z"], {
+  const r = gitRaw(gitDir, [`--work-tree=${base}`, "-c", `core.excludesFile=${DEV_NULL}`, "check-ignore", "--no-index", "--stdin", "-z"], {
     input: Buffer.concat(asked.map((path) => Buffer.from(`./${path}\0`, "utf8"))),
     cwd: base,
     timeoutMs,
@@ -371,21 +379,34 @@ function remainingMs(deadlineMs?: number): number | undefined {
   return Math.max(1, Math.floor(left));
 }
 
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function writeFileAtomic(dest: string, bytes: Buffer, mode: number): void {
   const dir = dirname(dest);
   const tmp = join(dir, `.${randomBytes(8).toString("hex")}.tmp`);
-  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+  const fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
   try {
     writeFileSync(fd, bytes);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
-  try {
-    renameSync(tmp, dest);
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw error;
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(tmp, dest);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
+        sleepSyncMs(20);
+        continue;
+      }
+      rmSync(tmp, { force: true });
+      throw error;
+    }
   }
 }
 

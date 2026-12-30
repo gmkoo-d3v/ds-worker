@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { join, sep } from "node:path";
 import { alive, inspectLock, isProcessAliveNonZombie, lock, LockHeldError, parsePid, parseTimestampedRunRole, readLifecycle } from "./apply.mjs";
-import { absent, realPath } from "./io.mjs";
+import { readProcessInfo } from "./detach-process.mjs";
+import { IS_WIN32, absent, foldPath, isAbsCleanPath, openNoFollowSync, realPath } from "./io.mjs";
 import { removeRunInHelperSandboxSync } from "./hands.mjs";
 import { removeRun } from "./isolated-copy.mjs";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mjs";
@@ -33,14 +34,17 @@ function parseQuarantinedRunName(name) {
 function isWorkDirInRun(workDir, expectedRunDir) {
     if (workDir === undefined || workDir === null)
         return true;
-    if (typeof workDir !== "string" || !workDir.startsWith("/") || workDir.includes("\0"))
+    if (!isAbsCleanPath(workDir))
         return false;
     const expectedWork = join(expectedRunDir, "work");
-    if (workDir === expectedWork)
+    const fw = foldPath(workDir);
+    const fe = foldPath(expectedWork);
+    if (fw === fe)
         return true;
-    if (!workDir.startsWith(`${expectedWork}/`))
+    const prefix = fe.endsWith(sep) ? fe : `${fe}${sep}`;
+    if (!fw.startsWith(prefix))
         return false;
-    const segs = workDir.slice(expectedWork.length + 1).split("/");
+    const segs = workDir.slice(expectedWork.length + 1).split(IS_WIN32 ? /[\\/]/ : "/");
     return segs.length > 0 && segs.every((s) => s !== "" && s !== "." && s !== "..");
 }
 function matchesExpectedRunField(record, expectedRunName) {
@@ -69,7 +73,7 @@ function isPlainObject(v) {
 function readBoundedRegularText(filePath, maxBytes) {
     let fd;
     try {
-        fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     }
     catch (error) {
         if (absent(error))
@@ -208,6 +212,13 @@ function isDetachedPidDeadOrMismatched(pid, runName) {
         }
         return false;
     };
+    if (IS_WIN32) {
+        const proc = readProcessInfo(pid);
+        if (proc.ok) {
+            return proc.kind === "tokens" ? !matchesArgs(proc.tokens) : false;
+        }
+        return proc.missing;
+    }
     if (process.platform === "linux") {
         try {
             const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -286,7 +297,7 @@ function readResultSummary(runDir, expectedRunDir, expectedRunName, detachedFile
         if (!isPlainObject(parsed))
             return bad;
         const role = typeof parsed.role === "string" ? parsed.role : null;
-        const target = typeof parsed.target === "string" && parsed.target.startsWith("/") && !parsed.target.includes("\0") ? parsed.target : null;
+        const target = isAbsCleanPath(parsed.target) ? parsed.target : null;
         const runMatches = (record) => fromStaged ? record.run === expectedRunName : matchesExpectedRunField(record, expectedRunName);
         const suffixRole = detachedFile.exists ? null : parseTimestampedRunRole(expectedRunName);
         const matchesDetached = (record, actualRole) => {
@@ -534,7 +545,7 @@ function isProtectedState(state) {
 function lockHolderPid(dir) {
     let fd;
     try {
-        fd = openSync(join(dir, "pid"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(join(dir, "pid"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     }
     catch {
         return null;

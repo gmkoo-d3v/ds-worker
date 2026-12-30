@@ -50,7 +50,7 @@ function baseConfig(role: ResolvedRoleConfig["role"], endpoint: string, override
   };
 }
 
-test("stripThinkBlocks removes <think> outside fences only and loadAttachmentsNoFollow rejects nlink>1", () => {
+test("stripThinkBlocks removes <think> outside fences only and loadAttachmentsNoFollow rejects nlink>1", { skip: process.platform === "win32" }, () => {
   const raw = "<think>secret</think>visible\n```md\n<think>keep-in-fence</think>\n```\n";
   const cleaned = stripThinkBlocks(raw);
   assert.ok(!cleaned.includes("secret"));

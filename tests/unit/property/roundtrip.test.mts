@@ -256,7 +256,7 @@ require("module").syncBuiltinESMExports();
   }
 }
 
-test("worker, capture and apply: exit 0 makes the folder equal the worker's copy; exit 2 leaves it untouched", { timeout: 600000 }, () => {
+test("worker, capture and apply: exit 0 makes the folder equal the worker's copy; exit 2 leaves it untouched", { timeout: 600000, skip: process.platform === "win32" }, () => {
   fc.assert(
     fc.property(fc.array(node, { maxLength: 6 }), fc.array(op, { minLength: 1, maxLength: 6 }), fc.boolean(), fc.constantFrom("", "*.log\n", "build/\n*.log\n", "[ab]\n"), (nodes, ops, useGit, ignoreRules) => {
       caseRun(nodes, ops, useGit, ignoreRules);
@@ -270,7 +270,7 @@ test("worker, capture and apply: exit 0 makes the folder equal the worker's copy
   }
 });
 
-test("plain edits always apply: a changed file, a new executable, a deletion, a new link, with and without git", { timeout: 120000 }, () => {
+test("plain edits always apply: a changed file, a new executable, a deletion, a new link, with and without git", { timeout: 120000, skip: process.platform === "win32" }, () => {
   const nodes: Node[] = [{ path: "a", kind: "file", bytes: [97], mode: 0o644 }, { path: "d/gone", kind: "file", bytes: [98], mode: 0o644 }];
   const ops: Op[] = [{ op: "write", path: "a", bytes: [120, 10] }, { op: "write", path: "new/tool", bytes: [35, 33] }, { op: "chmod", path: "new/tool", mode: 0o755 },
     { op: "delete", path: "d/gone" }, { op: "link", path: "l", target: "a" }];
@@ -284,7 +284,7 @@ test("plain edits always apply: a changed file, a new executable, a deletion, a 
   for (const useGit of [false, true]) assert.equal(caseRun(nodes, ops, useGit, useGit ? "*.log\n" : "", expect), 0, `useGit=${useGit}`);
 });
 
-test("an ignored file the worker wrote is listed in ignored and never applied; the rest is", { timeout: 120000 }, () => {
+test("an ignored file the worker wrote is listed in ignored and never applied; the rest is", { timeout: 120000, skip: process.platform === "win32" }, () => {
   const nodes: Node[] = [{ path: "a", kind: "file", bytes: [97], mode: 0o644 }];
   const ops: Op[] = [{ op: "write", path: "x.log", bytes: [108] }, { op: "write", path: "a", bytes: [98] }];
   const expect: Check = (user, result) => {
@@ -295,7 +295,7 @@ test("an ignored file the worker wrote is listed in ignored and never applied; t
   assert.equal(caseRun(nodes, ops, true, "*.log\n", expect), 0);
 });
 
-test("a case-only rename and a sharp-s rename are always refused, and leave the folder untouched", { timeout: 120000 }, () => {
+test("a case-only rename and a sharp-s rename are always refused, and leave the folder untouched", { timeout: 120000, skip: process.platform === "win32" }, () => {
   const nodes: Node[] = [{ path: "Readme.md", kind: "file", bytes: [114], mode: 0o644 }, { path: "ss.txt", kind: "file", bytes: [115], mode: 0o644 }];
   for (const op of [{ op: "rename", from: "Readme.md", to: "README.md" }, { op: "rename", from: "ss.txt", to: "\u1e9e.txt" }] as Op[]) {
     for (const useGit of [false, true]) assert.equal(caseRun(nodes, [op], useGit, ""), 2, `${JSON.stringify(op)} useGit=${useGit}`);

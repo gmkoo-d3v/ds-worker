@@ -6,7 +6,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, 
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RepoRefusalError, copyTree, prepareRunInto, removeRun, runStamp, scanTree, writerRefusal } from "../../src/isolated-copy.mts";
+import { RepoRefusalError, copyTree, prepareRun, prepareRunInto, removeRun, runStamp, scanTree, writerRefusal } from "../../src/isolated-copy.mts";
 import { buildV3SandboxCommand, ensureMktempShim } from "../../src/sandbox.mts";
 
 function git(cwd: string, args: string[]): string {
@@ -156,7 +156,7 @@ test("writerRefusal rejects case-variant HOME on macOS/Windows", () => {
   assert.equal(writerRefusal(home.toUpperCase()), true);
 });
 
-test("removeRun deletes payload entries first and preserves run metadata if any payload removal fails", () => {
+test("removeRun deletes payload entries first and preserves run metadata if any payload removal fails", { skip: process.platform === "win32" }, () => {
   const req = createRequire(import.meta.url);
   const fsCjs = req("node:fs") as {
     unlinkSync: typeof import("node:fs").unlinkSync;
@@ -328,6 +328,38 @@ test("single-pass walk excludes nested .git repositories while copying and scann
     assert.equal(scanned.scan.has("nested-repo/secret.txt"), false);
     assert.equal(scanned.excluded.some((e) => e.path === "nested-repo" && e.reason === "a repository of its own"), true);
     assert.ok(scanned.excludedMeta.get("nested-repo")?.startsWith("a repository of its own\0dir:.git:dir:"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("win32 native: prepareRun clones repo with read-only git packfiles and removeRun cleans up without EPERM", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-iso-win32-pack-")));
+  const repo = join(root, "repo");
+  const state = join(root, "state");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(state, { recursive: true });
+  try {
+    const runGit = (args: string[]) => {
+      const r = spawnSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    runGit(["init", "-q"]);
+    runGit(["config", "user.email", "test@example.com"]);
+    runGit(["config", "user.name", "Test"]);
+    writeFileSync(join(repo, "file.txt"), "hello\n");
+    runGit(["add", "."]);
+    runGit(["commit", "-q", "-m", "init"]);
+    runGit(["gc", "-q"]);
+    const prep = prepareRun(state, repo);
+    const packDir = join(prep.work, ".git", "objects", "pack");
+    mkdirSync(packDir, { recursive: true });
+    const roPack = join(packDir, "dummy.pack");
+    writeFileSync(roPack, "packdata");
+    chmodSync(roPack, 0o444);
+    const left = removeRun(prep.run);
+    assert.deepEqual(left, []);
+    assert.equal(existsSync(prep.run), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

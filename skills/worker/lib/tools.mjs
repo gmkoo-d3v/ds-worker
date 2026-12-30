@@ -1,6 +1,6 @@
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeSync, } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { absent, canonicalPath, fold, foldPath } from "./io.mjs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, readdirSync, readSync, realpathSync, renameSync, unlinkSync, writeSync, } from "node:fs";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { IS_WIN32, absent, canonicalPath, fold, foldPath, openNoFollowSync } from "./io.mjs";
 export const TOOL_NAMES_READER = ["read", "grep", "glob", "list"];
 export const TOOL_NAMES_WORKER = ["read", "grep", "glob", "list", "edit", "write", "bash"];
 export const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
@@ -297,21 +297,27 @@ function safeRealpath(path) {
     }
 }
 function relativeWithinRoot(target, root) {
-    const t = target.length > 1 && target.endsWith(sep) ? target.slice(0, -1) : target;
-    const r = root.length > 1 && root.endsWith(sep) ? root.slice(0, -1) : root;
+    const tRoot = parse(target).root;
+    const rRoot = parse(root).root;
+    const t = target.length > Math.max(1, tRoot.length) && target.endsWith(sep) ? target.slice(0, -1) : target;
+    const r = root.length > Math.max(1, rRoot.length) && root.endsWith(sep) ? root.slice(0, -1) : root;
     const ft = foldPath(t);
     const fr = foldPath(r);
-    if (fr === sep) {
-        if (!ft.startsWith(sep))
+    if (IS_WIN32 && tRoot !== "" && rRoot !== "" && foldPath(tRoot) !== foldPath(rRoot)) {
+        return null;
+    }
+    const fRoot = foldPath(rRoot);
+    if (fr === sep || (IS_WIN32 && fRoot !== "" && fr === fRoot)) {
+        if (!ft.startsWith(fr))
             return null;
-        return t.slice(1).split(sep).join("/");
+        return t.slice(r.length).split(IS_WIN32 ? /[\\/]/ : sep).filter(Boolean).join("/");
     }
     if (ft === fr)
         return "";
     if (!ft.startsWith(`${fr}${sep}`))
         return null;
-    const rSegs = r.split(sep).filter(Boolean);
-    const tSegs = t.split(sep).filter(Boolean);
+    const rSegs = r.slice(rRoot.length).split(IS_WIN32 ? /[\\/]/ : sep).filter(Boolean);
+    const tSegs = t.slice(tRoot.length).split(IS_WIN32 ? /[\\/]/ : sep).filter(Boolean);
     return tSegs.slice(rSegs.length).join("/");
 }
 export function resolveContainedPath(rootDir, cwd, rawPath, opts = {}) {
@@ -421,7 +427,7 @@ function displayRelativePath(cwdReal, abs) {
     return rel === "" ? "." : rel;
 }
 function readRegularNoFollowFd(abs, maxBytes, rejectHardlinks) {
-    const fd = openSync(abs, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const fd = openNoFollowSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     try {
         const st = fstatSync(fd);
         if (!st.isFile()) {
@@ -461,6 +467,9 @@ function isBinaryBuffer(buf) {
     }
     return false;
 }
+function sleepSyncMs(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 function atomicWriteFile(abs, data, mode) {
     const dir = dirname(abs);
     let tmp = "";
@@ -468,7 +477,7 @@ function atomicWriteFile(abs, data, mode) {
     for (let attempt = 0; attempt < 16; attempt += 1) {
         tmp = join(dir, `.ds-tmp-${process.pid.toString(36)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
         try {
-            fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+            fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
             break;
         }
         catch (error) {
@@ -483,7 +492,8 @@ function atomicWriteFile(abs, data, mode) {
         while (off < data.length) {
             off += writeSync(fd, data, off, data.length - off);
         }
-        fchmodSync(fd, mode);
+        if (!IS_WIN32)
+            fchmodSync(fd, mode);
     }
     catch (error) {
         closeSync(fd);
@@ -494,15 +504,24 @@ function atomicWriteFile(abs, data, mode) {
         throw error;
     }
     closeSync(fd);
-    try {
-        renameSync(tmp, abs);
-    }
-    catch (error) {
+    const maxAttempts = IS_WIN32 ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
-            unlinkSync(tmp);
+            renameSync(tmp, abs);
+            return;
         }
-        catch { }
-        throw error;
+        catch (error) {
+            const code = error?.code;
+            if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
+                sleepSyncMs(20);
+                continue;
+            }
+            try {
+                unlinkSync(tmp);
+            }
+            catch { }
+            throw error;
+        }
     }
 }
 export function splitFileLines(text) {

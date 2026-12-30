@@ -1,4 +1,5 @@
 import { basename, dirname, resolve } from "node:path";
+import { isAbsCleanPath } from "./io.mts";
 import type { GivenUp } from "./process-watchdog.mts";
 
 export type Reason = GivenUp | "unrestricted" | "sandbox";
@@ -725,13 +726,6 @@ function isUniquePathList(v: unknown): v is string[] {
   return Array.isArray(v)
     && v.every((p) => typeof p === "string" && p !== "" && !p.includes("\0"))
     && new Set(v).size === v.length;
-}
-
-function isAbsCleanPath(v: unknown): v is string {
-  if (typeof v !== "string" || !v.startsWith("/") || v.includes("\0")) return false;
-  if (v === "/") return true;
-  const parts = v.slice(1).split("/");
-  return parts.length > 0 && parts.every((p) => p !== "" && p !== "." && p !== "..");
 }
 
 function expectedExitForOutcome(outcome: string, verdict: Verdict): number[] {

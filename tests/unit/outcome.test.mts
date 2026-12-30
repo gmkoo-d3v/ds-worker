@@ -6,6 +6,7 @@ import {
   parseWorkerVerdict,
   reportCompleteV2,
   stripNonReportContent,
+  validateWorkerResultV2,
 } from "../../src/outcome.mts";
 
 const WORKER_HEADINGS = [
@@ -658,4 +659,31 @@ test("FINAL-r17b Option A: quoted fence closer non-reopen, masked-fence quoted r
   // 6. Unclosed blockquoted fence at EOF with no trailing newline fails closed
   const eofQuotedFence = "<think>\n> ```xml\n> </think>";
   assert.equal(parseCriticVerdict(eofQuotedFence), null);
+});
+
+test("win32 native: validateWorkerResultV2 accepts Windows drive target paths and rejects traversal or forward slashes", { skip: process.platform !== "win32" }, () => {
+  const base = {
+    schema_version: 2,
+    role: "worker",
+    outcome: "CLEAN_RESULT",
+    execution: "completed",
+    verdict: "DONE",
+    exit: 0,
+    status: "completed",
+    sweep_ok: true,
+    survivors: [],
+    verify: null,
+    verify_changes: null,
+    changed_files: [],
+    patch: "C:\\Users\\demo\\state\\runs\\r1\\change.patch",
+    patch_sha256: "a".repeat(64),
+    base_tree: "b".repeat(40),
+    work_tree: "c".repeat(40),
+    errors: [],
+    target: "C:\\Users\\demo\\repo",
+  };
+  assert.equal(validateWorkerResultV2(base).ok, true);
+  assert.equal(validateWorkerResultV2({ ...base, target: "C:\\Users\\..\\repo" }).ok, false);
+  assert.equal(validateWorkerResultV2({ ...base, target: "C:relative" }).ok, false);
+  assert.equal(validateWorkerResultV2({ ...base, target: "C:/Users/demo/repo" }).ok, false);
 });

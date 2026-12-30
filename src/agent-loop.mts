@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   canonicalPath,
@@ -11,7 +11,7 @@ import {
   resolveStateDirFromSnapshot,
 } from "./config.mts";
 import type { ResolvedRoleConfig } from "./config.mts";
-import { fold } from "./io.mts";
+import { fold, openNoFollowSync, resolveHome } from "./io.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "./sandbox.mts";
 import { runBashInHands, runFileToolInHands } from "./hands.mts";
 import type { HandsContext } from "./hands.mts";
@@ -82,7 +82,7 @@ function collectAttachmentDenyRoots(): string[] {
     add("/proc");
     add("/sys");
   }
-  const homes = new Set([realHome(), process.env.HOME].filter((v): v is string => Boolean(v)));
+  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME].filter((v): v is string => Boolean(v)));
   for (const h of homes) {
     for (const sub of USER_SECRET_SUBPATHS) {
       add(resolve(h, sub));
@@ -136,7 +136,7 @@ export function loadAttachmentsNoFollow(paths: string[]): AttachedFile[] {
     }
     let fd: number;
     try {
-      fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+      fd = openNoFollowSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     } catch (error) {
       throw new RefusalError(`cannot open attachment ${filePath}: ${error instanceof Error ? error.message : String(error)}`, 2);
     }

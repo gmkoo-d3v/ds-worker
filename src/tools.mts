@@ -5,7 +5,6 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readSync,
   realpathSync,
@@ -13,10 +12,10 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { V3Role } from "./config.mts";
 import type { ToolDefinition } from "./http-client.mts";
-import { absent, canonicalPath, fold, foldPath } from "./io.mts";
+import { IS_WIN32, absent, canonicalPath, fold, foldPath, openNoFollowSync } from "./io.mts";
 
 export const TOOL_NAMES_READER = ["read", "grep", "glob", "list"] as const;
 export const TOOL_NAMES_WORKER = ["read", "grep", "glob", "list", "edit", "write", "bash"] as const;
@@ -327,18 +326,24 @@ function safeRealpath(path: string): string {
 }
 
 function relativeWithinRoot(target: string, root: string): string | null {
-  const t = target.length > 1 && target.endsWith(sep) ? target.slice(0, -1) : target;
-  const r = root.length > 1 && root.endsWith(sep) ? root.slice(0, -1) : root;
+  const tRoot = parse(target).root;
+  const rRoot = parse(root).root;
+  const t = target.length > Math.max(1, tRoot.length) && target.endsWith(sep) ? target.slice(0, -1) : target;
+  const r = root.length > Math.max(1, rRoot.length) && root.endsWith(sep) ? root.slice(0, -1) : root;
   const ft = foldPath(t);
   const fr = foldPath(r);
-  if (fr === sep) {
-    if (!ft.startsWith(sep)) return null;
-    return t.slice(1).split(sep).join("/");
+  if (IS_WIN32 && tRoot !== "" && rRoot !== "" && foldPath(tRoot) !== foldPath(rRoot)) {
+    return null;
+  }
+  const fRoot = foldPath(rRoot);
+  if (fr === sep || (IS_WIN32 && fRoot !== "" && fr === fRoot)) {
+    if (!ft.startsWith(fr)) return null;
+    return t.slice(r.length).split(IS_WIN32 ? /[\\/]/ : sep).filter(Boolean).join("/");
   }
   if (ft === fr) return "";
   if (!ft.startsWith(`${fr}${sep}`)) return null;
-  const rSegs = r.split(sep).filter(Boolean);
-  const tSegs = t.split(sep).filter(Boolean);
+  const rSegs = r.slice(rRoot.length).split(IS_WIN32 ? /[\\/]/ : sep).filter(Boolean);
+  const tSegs = t.slice(tRoot.length).split(IS_WIN32 ? /[\\/]/ : sep).filter(Boolean);
   return tSegs.slice(rSegs.length).join("/");
 }
 
@@ -459,7 +464,7 @@ function displayRelativePath(cwdReal: string, abs: string): string {
 }
 
 function readRegularNoFollowFd(abs: string, maxBytes: number, rejectHardlinks: boolean): { buf: Buffer; mode: number } {
-  const fd = openSync(abs, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  const fd = openNoFollowSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
@@ -498,6 +503,10 @@ function isBinaryBuffer(buf: Buffer): boolean {
   return false;
 }
 
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function atomicWriteFile(abs: string, data: Buffer, mode: number): void {
   const dir = dirname(abs);
   let tmp = "";
@@ -505,7 +514,7 @@ function atomicWriteFile(abs: string, data: Buffer, mode: number): void {
   for (let attempt = 0; attempt < 16; attempt += 1) {
     tmp = join(dir, `.ds-tmp-${process.pid.toString(36)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
     try {
-      fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+      fd = openNoFollowSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
@@ -517,18 +526,27 @@ function atomicWriteFile(abs: string, data: Buffer, mode: number): void {
     while (off < data.length) {
       off += writeSync(fd, data, off, data.length - off);
     }
-    fchmodSync(fd, mode);
+    if (!IS_WIN32) fchmodSync(fd, mode);
   } catch (error) {
     closeSync(fd);
     try { unlinkSync(tmp); } catch {}
     throw error;
   }
   closeSync(fd);
-  try {
-    renameSync(tmp, abs);
-  } catch (error) {
-    try { unlinkSync(tmp); } catch {}
-    throw error;
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(tmp, abs);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
+        sleepSyncMs(20);
+        continue;
+      }
+      try { unlinkSync(tmp); } catch {}
+      throw error;
+    }
   }
 }
 

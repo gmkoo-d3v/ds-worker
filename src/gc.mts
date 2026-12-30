@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { join, sep } from "node:path";
 import { alive, inspectLock, isProcessAliveNonZombie, lock, LockHeldError, parsePid, parseTimestampedRunRole, readLifecycle } from "./apply.mts";
 import type { LifecycleRecord } from "./apply.mts";
-import { absent, realPath } from "./io.mts";
+import { readProcessInfo } from "./detach-process.mts";
+import { IS_WIN32, absent, foldPath, isAbsCleanPath, openNoFollowSync, realPath } from "./io.mts";
 import { removeRunInHelperSandboxSync } from "./hands.mts";
 import { removeRun } from "./isolated-copy.mts";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mts";
@@ -59,11 +60,14 @@ function parseQuarantinedRunName(name: string): string | null {
 
 function isWorkDirInRun(workDir: unknown, expectedRunDir: string): boolean {
   if (workDir === undefined || workDir === null) return true;
-  if (typeof workDir !== "string" || !workDir.startsWith("/") || workDir.includes("\0")) return false;
+  if (!isAbsCleanPath(workDir)) return false;
   const expectedWork = join(expectedRunDir, "work");
-  if (workDir === expectedWork) return true;
-  if (!workDir.startsWith(`${expectedWork}/`)) return false;
-  const segs = workDir.slice(expectedWork.length + 1).split("/");
+  const fw = foldPath(workDir);
+  const fe = foldPath(expectedWork);
+  if (fw === fe) return true;
+  const prefix = fe.endsWith(sep) ? fe : `${fe}${sep}`;
+  if (!fw.startsWith(prefix)) return false;
+  const segs = workDir.slice(expectedWork.length + 1).split(IS_WIN32 ? /[\\/]/ : "/");
   return segs.length > 0 && segs.every((s) => s !== "" && s !== "." && s !== "..");
 }
 
@@ -113,7 +117,7 @@ type DetachedSummary = {
 function readBoundedRegularText(filePath: string, maxBytes: number): { exists: boolean; text: string | null } {
   let fd: number;
   try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (absent(error)) return { exists: false, text: null };
     return { exists: true, text: null };
@@ -236,6 +240,14 @@ function isDetachedPidDeadOrMismatched(pid: number, runName: string): boolean {
     return false;
   };
 
+  if (IS_WIN32) {
+    const proc = readProcessInfo(pid);
+    if (proc.ok) {
+      return proc.kind === "tokens" ? !matchesArgs(proc.tokens) : false;
+    }
+    return proc.missing;
+  }
+
   if (process.platform === "linux") {
     try {
       const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -307,7 +319,7 @@ function readResultSummary(
     const parsed: unknown = JSON.parse(raw.text);
     if (!isPlainObject(parsed)) return bad;
     const role = typeof parsed.role === "string" ? parsed.role : null;
-    const target = typeof parsed.target === "string" && parsed.target.startsWith("/") && !parsed.target.includes("\0") ? parsed.target : null;
+    const target = isAbsCleanPath(parsed.target) ? parsed.target : null;
     const runMatches = (record: Record<string, unknown>): boolean =>
       fromStaged ? record.run === expectedRunName : matchesExpectedRunField(record, expectedRunName);
     const suffixRole = detachedFile.exists ? null : parseTimestampedRunRole(expectedRunName);
@@ -586,7 +598,7 @@ function isProtectedState(state: string): boolean {
 function lockHolderPid(dir: string): number | null {
   let fd: number;
   try {
-    fd = openSync(join(dir, "pid"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(join(dir, "pid"), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch {
     return null;
   }
