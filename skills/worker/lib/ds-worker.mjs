@@ -1036,7 +1036,8 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
                     }
                     else {
                         const vRes = await runBashInHands(hands, options.verify, { isVerify: true, combinedLogPath: logs.verify });
-                        verifyRc = vRes.exitCode;
+                        const normVerifyExit = Number.isInteger(vRes.exitCode) && vRes.exitCode >= 0 && vRes.exitCode <= 255 ? vRes.exitCode : 125;
+                        verifyRc = normVerifyExit;
                         if (!vRes.sweepOk) {
                             finalSweepOk = false;
                             finalSurvivors = [...new Set([...finalSurvivors, ...vRes.survivors])];
@@ -1051,7 +1052,7 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
                             givenUp = "max-runtime";
                         verifyResult = {
                             command: safeVerifyCmd,
-                            exit: vRes.exitCode,
+                            exit: normVerifyExit,
                             ...(vRes.timedOut ? { timed_out: true } : {}),
                             log: logs.verify,
                         };

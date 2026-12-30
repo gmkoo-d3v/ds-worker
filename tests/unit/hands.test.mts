@@ -148,13 +148,25 @@ test("Qwen B1: runFileToolInHands runs in a watchdog-supervised child under sand
     writeFileSync(join(ctx.rootDir, "backtrack.txt"), `${"a".repeat(38)}!\n`);
 
     // Normal file tool runs via hands-runner child (records leader PID) with clean sweepOk: true
+    const expectedRetained = process.platform === "win32" ? 0 : 1;
+    const trackLeaders = (target: Set<number>, seen: Set<number>): Set<number> => {
+      const origAdd = target.add.bind(target);
+      target.add = (v: number) => {
+        seen.add(v);
+        return origAdd(v);
+      };
+      return target;
+    };
     const leaders = new Set<number>();
+    const leadersSeen = new Set<number>();
+    trackLeaders(leaders, leadersSeen);
     const okRes = await runFileToolInHands({ ...ctx, leaders }, "read", { path: "normal.txt" });
     assert.equal(okRes.ok, true, okRes.output);
     assert.ok(okRes.output.includes("hello-hands"));
     assert.equal(okRes.sweepOk, true);
     assert.deepEqual(okRes.survivors, []);
-    assert.equal(leaders.size, 1, "sandbox=off file tool must spawn supervised hands-runner child");
+    assert.equal(leadersSeen.size, 1, "sandbox=off file tool must spawn supervised hands-runner child");
+    assert.equal(leaders.size, expectedRetained);
 
     const canListProcs = processTable() !== null;
     const assertPidDead = (pid: number): void => {
@@ -167,6 +179,8 @@ test("Qwen B1: runFileToolInHands runs in a watchdog-supervised child under sand
 
     // Aborting catastrophic-backtracking grep via cancel.abort() under sandbox=off
     const cancelLeaders = new Set<number>();
+    const cancelSeen = new Set<number>();
+    trackLeaders(cancelLeaders, cancelSeen);
     const ac = new AbortController();
     const cancelTimer = setTimeout(() => ac.abort(), 150);
     cancelTimer.unref();
@@ -180,8 +194,9 @@ test("Qwen B1: runFileToolInHands runs in a watchdog-supervised child under sand
     const cancelElapsed = performance.now() - tCancel0;
     assert.equal(cancelRes.ok, false);
     assert.equal(cancelRes.interrupted, true);
-    assert.equal(cancelLeaders.size, 1);
-    for (const pid of cancelLeaders) assertPidDead(pid);
+    assert.equal(cancelSeen.size, 1);
+    assert.equal(cancelLeaders.size, expectedRetained);
+    for (const pid of cancelSeen) assertPidDead(pid);
     if (canListProcs) {
       assert.equal(cancelRes.sweepOk, true);
       assert.deepEqual(cancelRes.survivors, []);
@@ -190,6 +205,8 @@ test("Qwen B1: runFileToolInHands runs in a watchdog-supervised child under sand
 
     // Aborting catastrophic-backtracking grep via deadlineMs under sandbox=off
     const deadlineLeaders = new Set<number>();
+    const deadlineSeen = new Set<number>();
+    trackLeaders(deadlineLeaders, deadlineSeen);
     const tDeadline0 = performance.now();
     const deadlineRes = await runFileToolInHands(
       { ...ctx, deadlineMs: performance.now() + 200, leaders: deadlineLeaders },
@@ -199,8 +216,9 @@ test("Qwen B1: runFileToolInHands runs in a watchdog-supervised child under sand
     const deadlineElapsed = performance.now() - tDeadline0;
     assert.equal(deadlineRes.ok, false);
     assert.equal(deadlineRes.timedOut, true);
-    assert.equal(deadlineLeaders.size, 1);
-    for (const pid of deadlineLeaders) assertPidDead(pid);
+    assert.equal(deadlineSeen.size, 1);
+    assert.equal(deadlineLeaders.size, expectedRetained);
+    for (const pid of deadlineSeen) assertPidDead(pid);
     if (canListProcs) {
       assert.equal(deadlineRes.sweepOk, true);
       assert.deepEqual(deadlineRes.survivors, []);

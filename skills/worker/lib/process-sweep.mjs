@@ -222,21 +222,33 @@ export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
             if (!Number.isSafeInteger(leader) || leader <= 1 || leader === process.pid)
                 continue;
             const expectedStart = leaderStarts?.get(leader) ?? "";
-            const isFloor = expectedStart.startsWith("floor:");
-            const rawExpected = isFloor
-                ? expectedStart.slice(6)
-                : expectedStart.startsWith("exact:")
-                    ? expectedStart.slice(6)
-                    : expectedStart;
-            const expNum = rawExpected !== "" ? Number(rawExpected) : Number.NaN;
+            let isFloor = false;
+            let expStr = expectedStart;
+            let endNum = Number.NaN;
+            if (expectedStart !== undefined) {
+                let rest = expectedStart;
+                if (expectedStart.startsWith("floor:")) {
+                    isFloor = true;
+                    rest = expectedStart.slice(6);
+                }
+                else if (expectedStart.startsWith("exact:")) {
+                    rest = expectedStart.slice(6);
+                }
+                const parts = rest.split(":");
+                expStr = parts[0] ?? "";
+                if (parts.length >= 2 && parts[1] !== "") {
+                    endNum = Number(parts[1]);
+                }
+            }
+            const expNum = expStr !== "" ? Number(expStr) : Number.NaN;
             const leaderRow = byPid.get(leader);
             if (leaderRow !== undefined) {
                 const curNum = leaderRow.started !== "" ? Number(leaderRow.started) : Number.NaN;
-                const matchesLeader = rawExpected === ""
+                const matchesLeader = expStr === ""
                     || leaderRow.started === ""
                     || (isFloor
                         ? (Number.isFinite(expNum) && Number.isFinite(curNum) && curNum >= expNum - 32 && curNum <= expNum + 5000)
-                        : leaderRow.started === rawExpected);
+                        : leaderRow.started === expStr);
                 if (!matchesLeader) {
                     if (Number.isFinite(expNum) && Number.isFinite(curNum)) {
                         for (const row of table.rows) {
@@ -259,10 +271,16 @@ export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
                     if (row.pid <= 1 || row.pid === process.pid || row.ppid !== leader)
                         continue;
                     const childNum = row.started !== "" ? Number(row.started) : Number.NaN;
-                    if (!Number.isFinite(expNum) || !Number.isFinite(childNum) || childNum >= (isFloor ? expNum - 32 : expNum)) {
-                        marked.add(row.pid);
-                        ancestors.add(row.pid);
+                    if (Number.isFinite(expNum) && Number.isFinite(childNum) && childNum < (isFloor ? expNum - 32 : expNum))
+                        continue;
+                    if (Number.isFinite(endNum) && Number.isFinite(childNum) && childNum > endNum + 32) {
+                        continue;
                     }
+                    if (!Number.isFinite(endNum) && isFloor && Number.isFinite(expNum) && Number.isFinite(childNum) && childNum > expNum + 300_000) {
+                        continue;
+                    }
+                    marked.add(row.pid);
+                    ancestors.add(row.pid);
                 }
             }
         }

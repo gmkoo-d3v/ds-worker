@@ -215,6 +215,7 @@ export function linkRisk(path: string, target: Buffer): LinkRisk {
     || text.startsWith("\\\\?\\")
     || /^[A-Za-z]:/.test(text)
     || text.includes("\\")
+    || text.includes(":")
   ) {
     return "flag";
   }
@@ -224,8 +225,9 @@ export function linkRisk(path: string, target: Buffer): LinkRisk {
   })) return "flag";
   const stack = path.includes("/") ? path.split("/").slice(0, -1) : [];
   for (const part of rawParts) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") {
+    const trimmedSpace = part.replace(/ +$/, "");
+    if (part === "" || trimmedSpace === ".") continue;
+    if (trimmedSpace === ".." || /^\.{2,}[. ]+$/.test(part)) {
       if (stack.length === 0) return "flag";
       stack.pop();
     } else {
@@ -247,7 +249,7 @@ function endsWithSeq(parts: string[], seq: string[]): boolean {
 }
 
 export function isFlagged(path: string): boolean {
-  const parts = path.split("/").map(fold);
+  const parts = path.split("/").map((seg) => fold(seg.replace(/[. ]+$/, "")));
   const last = parts[parts.length - 1] ?? "";
   if (FLAGGED_NAMES.has(last) || FLAGGED_NAME_PATTERNS.some((pattern) => pattern.test(last))) return true;
   if (parts.some((part) => part.startsWith(".git") || FLAGGED_DIRS.has(part))) return true;

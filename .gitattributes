@@ -1,2 +1,6 @@
 src/*.mts text eol=lf
 skills/worker/lib/*.mjs text eol=lf
+skills/worker/bin/* text eol=lf
+skills/worker/prompts/*.md text eol=lf
+tests/**/*.sh text eol=lf
+tests/unit/**/*.mts text eol=lf

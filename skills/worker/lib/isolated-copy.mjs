@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, parse, relative, resolve, sep } from "node:path";
+import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanGitEnv, git } from "./capture.mjs";
 import { canonicalPath, overlapsPi, pathsOverlap, realHome } from "./config.mjs";
@@ -388,10 +388,29 @@ function removeEntry(path, keepRoot = false, deferMetadata = false) {
 export function removeRun(path, keepRoot = false) {
     return removeEntry(path, keepRoot, true);
 }
+function win32GitCwdArgs(dir, args) {
+    if (IS_WIN32 && dir.length >= 248) {
+        const root = parse(dir).root || "C:\\";
+        return { cwd: root, args: ["-C", dir, ...args] };
+    }
+    return { cwd: dir, args };
+}
 function sourceTop(dir, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
-    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), "rev-parse", "--show-toplevel"], {
-        cwd: dir,
+    let probe = dir;
+    if (IS_WIN32 && dir.length >= 248) {
+        while (probe.length >= 248) {
+            if (lstatSync(join(probe, ".git"), { throwIfNoEntry: false }) !== undefined)
+                return probe;
+            const parent = dirname(probe);
+            if (parent === probe)
+                break;
+            probe = parent;
+        }
+    }
+    const call = win32GitCwdArgs(probe, ["rev-parse", "--show-toplevel"]);
+    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
+        cwd: call.cwd,
         env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
         encoding: "utf8",
         maxBuffer: Infinity,
@@ -412,8 +431,9 @@ function sourceTop(dir, deadlineMs) {
 }
 function userExclude(top, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
-    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
-        cwd: top,
+    const call = win32GitCwdArgs(top, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]);
+    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
+        cwd: call.cwd,
         env: cleanGitEnv(),
         encoding: "utf8",
         maxBuffer: Infinity,
@@ -445,8 +465,9 @@ function mustGit(gitDir, args, deadlineMs) {
 }
 function gitAt(cwd, args, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
-    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...args], {
-        cwd,
+    const call = win32GitCwdArgs(cwd, args);
+    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
+        cwd: call.cwd,
         env: cleanGitEnv(),
         encoding: "utf8",
         maxBuffer: Infinity,

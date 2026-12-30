@@ -31,12 +31,23 @@ export function isAbsCleanPath(p, maxLen) {
         const parts = p.slice(1).split("/");
         return parts.length > 0 && parts.every((s) => s !== "" && s !== "." && s !== "..");
     }
-    if (!/^[A-Za-z]:\\/.test(p) || p.includes("/"))
+    if (p.includes("/"))
         return false;
-    if (p.length === 3)
+    if (p.startsWith("\\\\")) {
+        if (p.startsWith("\\\\.\\") || p.startsWith("\\\\?\\"))
+            return false;
+        const parts = p.slice(2).split("\\");
+        if (parts.length < 2)
+            return false;
+        return parts.every((seg) => seg !== "" && seg !== "." && seg !== "..");
+    }
+    if (!/^[A-Za-z]:\\/.test(p))
+        return false;
+    const tail = p.slice(3);
+    if (tail === "")
         return true;
-    const parts = p.slice(3).split("\\");
-    return parts.length > 0 && parts.every((s) => s !== "" && s !== "." && s !== "..");
+    const parts = tail.split("\\");
+    return parts.every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
 export function openNoFollowSync(path, flags, mode) {
     if (!IS_WIN32) {

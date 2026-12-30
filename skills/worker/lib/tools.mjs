@@ -334,6 +334,20 @@ export function resolveContainedPath(rootDir, cwd, rawPath, opts = {}) {
         if (checkRaw.includes(":")) {
             throw new Error(`path must not contain ':' on Windows: ${rawPath}`);
         }
+        const rawSegs = checkRaw.split(/[\\/]/).filter(Boolean);
+        for (const seg of rawSegs) {
+            if (seg !== "." && seg !== ".." && /^\.{1,2}[. ]+$/.test(seg)) {
+                throw new Error(`invalid Windows path segment: ${rawPath}`);
+            }
+            if (opts.allowMissingLeaf || opts.createParents) {
+                if (/[. ]$/.test(seg) && seg !== "." && seg !== "..") {
+                    throw new Error(`Windows path segment cannot end with dot or space: ${rawPath}`);
+                }
+                if (/^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i.test(seg)) {
+                    throw new Error(`reserved Windows device name not allowed: ${rawPath}`);
+                }
+            }
+        }
     }
     const rootReal = safeRealpath(rootDir);
     const cwdReal = safeRealpath(cwd);

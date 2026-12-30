@@ -420,6 +420,18 @@ export async function runFileToolInHands(ctx, toolName, args) {
         streams,
         leaderStarts: ctx.leaderStarts,
     });
+    if (IS_WIN32 && child.pid !== undefined) {
+        if (waited.sweepOk) {
+            ctx.leaders?.delete(child.pid);
+            ctx.leaderStarts?.delete(child.pid);
+        }
+        else {
+            const prev = ctx.leaderStarts?.get(child.pid);
+            if (prev !== undefined && prev.split(":").length === 2) {
+                ctx.leaderStarts?.set(child.pid, `${prev}:${Date.now()}`);
+            }
+        }
+    }
     const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
     const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
     const refusal = useOsSandbox
@@ -521,6 +533,9 @@ const WIN32_JOB_RUNNER_CS = [
     "  private const uint FILE_SHARE_READ = 1;",
     "  private const uint FILE_SHARE_WRITE = 2;",
     "  private const uint OPEN_EXISTING = 3;",
+    "  private const uint GENERIC_WRITE = 0x40000000;",
+    "  private const uint CREATE_ALWAYS = 2;",
+    "  private const uint FILE_ATTRIBUTE_NORMAL = 0x80;",
     "  [StructLayout(LayoutKind.Sequential)] private struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }",
     "  [StructLayout(LayoutKind.Sequential)] private struct JOBOBJECT_BASIC_LIMIT_INFORMATION { public long PerProcessUserTimeLimit; public long PerJobUserTimeLimit; public uint LimitFlags; public UIntPtr MinimumWorkingSetSize; public UIntPtr MaximumWorkingSetSize; public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass; }",
     "  [StructLayout(LayoutKind.Sequential)] private struct IO_COUNTERS { public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount; public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount; }",
@@ -535,6 +550,8 @@ const WIN32_JOB_RUNNER_CS = [
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength, out uint lpReturnLength);",
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern IntPtr GetStdHandle(int nStdHandle);",
     "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);",
+    "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);",
+    "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);",
     "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool CreateProcessW(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);",
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern uint ResumeThread(IntPtr hThread);",
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);",
@@ -555,15 +572,38 @@ const WIN32_JOB_RUNNER_CS = [
     "    return sb.ToString();",
     "  }",
     "  private static uint[] QueryJobPids(IntPtr hJob, out bool ok) {",
-    "    ok = false; int bufSize = 4096; IntPtr buf = Marshal.AllocHGlobal(bufSize);",
-    "    try { uint retLen; if (!QueryInformationJobObject(hJob, JobObjectBasicProcessIdList, buf, (uint)bufSize, out retLen)) return new uint[0]; ok = true; int inList = Marshal.ReadInt32(buf, 4); uint[] pids = new uint[inList]; for (int i = 0; i < inList; i++) { pids[i] = (uint)Marshal.ReadIntPtr(buf, 8 + i * IntPtr.Size).ToInt64(); } return pids; } finally { Marshal.FreeHGlobal(buf); }",
+    "    ok = false; int bufSize = 4096;",
+    "    for (int attempt = 0; attempt < 4; attempt++) {",
+    "      IntPtr buf = Marshal.AllocHGlobal(bufSize);",
+    "      try {",
+    "        uint retLen;",
+    "        if (QueryInformationJobObject(hJob, JobObjectBasicProcessIdList, buf, (uint)bufSize, out retLen)) {",
+    "          ok = true; int inList = Marshal.ReadInt32(buf, 4); uint[] pids = new uint[inList];",
+    "          for (int i = 0; i < inList; i++) { pids[i] = (uint)Marshal.ReadIntPtr(buf, 8 + i * IntPtr.Size).ToInt64(); }",
+    "          return pids;",
+    "        }",
+    "        if (Marshal.GetLastWin32Error() == 234) { int total = Marshal.ReadInt32(buf, 0); if (total > 0) { bufSize = 8 + (total + 16) * IntPtr.Size; continue; } }",
+    "        return new uint[0];",
+    "      } finally { Marshal.FreeHGlobal(buf); }",
+    "    }",
+    "    return new uint[0];",
+    "  }",
+    "  private static string ToLongPath(string p) {",
+    "    if (p.Length < 240 || p.StartsWith(\"\\\\\\\\?\\\\\")) return p;",
+    "    if (p.StartsWith(\"\\\\\\\\\")) return \"\\\\\\\\?\\\\UNC\\\\\" + p.Substring(2);",
+    "    if (p.Length >= 3 && p[1] == ':' && p[2] == '\\\\') return \"\\\\\\\\?\\\\\" + p;",
+    "    return p;",
     "  }",
     "  private static void WriteStatus(string path, int exitCode, bool sweepOk, uint[] survivors, int spawnError) {",
     "    StringBuilder sb = new StringBuilder();",
     "    sb.Append(\"{\\\"exitCode\\\":\").Append(exitCode).Append(\",\\\"sweepOk\\\":\").Append(sweepOk ? \"true\" : \"false\").Append(\",\\\"survivors\\\":[\");",
     "    for (int i = 0; i < survivors.Length; i++) { if (i > 0) sb.Append(','); sb.Append(survivors[i]); }",
     "    sb.Append(\"],\\\"spawnError\\\":\").Append(spawnError).Append('}');",
-    "    File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));",
+    "    byte[] data = new UTF8Encoding(false).GetBytes(sb.ToString());",
+    "    IntPtr h = CreateFileW(ToLongPath(path), GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);",
+    "    if (h != IntPtr.Zero && h != new IntPtr(-1)) {",
+    "      try { uint written; WriteFile(h, data, (uint)data.Length, out written, IntPtr.Zero); } finally { CloseHandle(h); }",
+    "    }",
     "  }",
     "  public static int Main(string[] args) {",
     "    if (args.Length < 2) return 127;",
@@ -618,7 +658,7 @@ function verifyWin32JobRunnerCache(entry) {
 function ensureWin32JobRunnerExe() {
     if (sessionWin32JobRunner !== null) {
         if (verifyWin32JobRunnerCache(sessionWin32JobRunner)) {
-            return sessionWin32JobRunner.exePath;
+            return { dir: sessionWin32JobRunner.dir, exePath: sessionWin32JobRunner.exePath };
         }
         const staleDir = sessionWin32JobRunner.dir;
         sessionWin32JobRunner = null;
@@ -670,7 +710,7 @@ function ensureWin32JobRunnerExe() {
             });
         }
         compiled = true;
-        return exePath;
+        return { dir, exePath };
     }
     finally {
         try {
@@ -721,6 +761,17 @@ export async function runBashInHands(ctx, command, opts = {}) {
     const isBwrap = useOsSandbox && sandboxBackendForPlatform(process.platform) === "bwrap";
     let spawnEpochMs = Date.now();
     if (IS_WIN32) {
+        if (ctx.cwd.length >= 258) {
+            return {
+                ok: false,
+                exitCode: 125,
+                output: formatBashToolOutput("error: working directory path exceeds Windows CreateProcessW limit (258 chars)", 125, false, false),
+                sweepOk: true,
+                survivors: [],
+                timedOut: false,
+                interrupted: false,
+            };
+        }
         const bashExe = resolveGitBashPath();
         if (bashExe === null) {
             return {
@@ -744,8 +795,9 @@ export async function runBashInHands(ctx, command, opts = {}) {
             finally {
                 closeSync(sFd);
             }
-            winJobStatusPath = join(scriptsDir, `${id}.job.json`);
-            const jobExe = ensureWin32JobRunnerExe();
+            const runner = ensureWin32JobRunnerExe();
+            winJobStatusPath = join(runner.dir, `${id}.job.json`);
+            const jobExe = runner.exePath;
             spawnEpochMs = Date.now();
             const env = buildNonSandboxEnv(ctx);
             const bashDir = dirname(bashExe);
@@ -915,10 +967,18 @@ export async function runBashInHands(ctx, command, opts = {}) {
         mkdirSync(dirname(opts.combinedLogPath), { recursive: true, mode: 0o700 });
         writeFileSync(opts.combinedLogPath, combined.endsWith("\n") || combined === "" ? combined : `${combined}\n`, { mode: 0o600 });
     }
-    const code = waited.interrupted ? 130 : waited.timedOut ? 124 : (waited.exitCode ?? 127);
+    const rawCode = waited.interrupted ? 130 : waited.timedOut ? 124 : (waited.exitCode ?? 127);
+    const code = IS_WIN32 && (rawCode < 0 || rawCode > 255) ? 125 : rawCode;
+    const combinedWithRawCode = IS_WIN32 && rawCode !== code
+        ? `${combined}${combined === "" || combined.endsWith("\n") ? "" : "\n"}[win32_raw_exit_code: ${rawCode}]`
+        : combined;
     const refused = useOsSandbox && launchRefusal(waited.exitCode, rawErr, process.platform, isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined) !== null;
-    const output = formatBashToolOutput(combined, code, waited.timedOut, waited.interrupted);
+    const output = formatBashToolOutput(combinedWithRawCode, code, waited.timedOut, waited.interrupted);
     if (IS_WIN32 && winJobStatus !== null && typeof winJobStatus.spawnError === "number" && winJobStatus.spawnError !== 0 && combined === "") {
+        if (IS_WIN32 && child.pid !== undefined) {
+            ctx.leaders?.delete(child.pid);
+            ctx.leaderStarts?.delete(child.pid);
+        }
         return {
             ok: false,
             exitCode: 127,
@@ -943,6 +1003,21 @@ export async function runBashInHands(ctx, command, opts = {}) {
         }
         else {
             finalSweepOk = false;
+        }
+    }
+    if (!finalSweepOk && finalSurvivors.length === 0) {
+        finalSurvivors = [child.pid !== undefined && child.pid > 0 ? child.pid : process.pid];
+    }
+    if (IS_WIN32 && child.pid !== undefined) {
+        if (finalSweepOk && (waited.timedOut || waited.interrupted || winJobStatus?.sweepOk === true)) {
+            ctx.leaders?.delete(child.pid);
+            ctx.leaderStarts?.delete(child.pid);
+        }
+        else {
+            const prev = ctx.leaderStarts?.get(child.pid);
+            if (prev !== undefined && prev.split(":").length === 2) {
+                ctx.leaderStarts?.set(child.pid, `${prev}:${Date.now()}`);
+            }
         }
     }
     return {

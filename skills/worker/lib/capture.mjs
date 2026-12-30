@@ -194,7 +194,8 @@ export function linkRisk(path, target) {
         || text.startsWith("\\\\")
         || text.startsWith("\\\\?\\")
         || /^[A-Za-z]:/.test(text)
-        || text.includes("\\")) {
+        || text.includes("\\")
+        || text.includes(":")) {
         return "flag";
     }
     if (rawParts.some((part, idx) => {
@@ -204,9 +205,10 @@ export function linkRisk(path, target) {
         return "flag";
     const stack = path.includes("/") ? path.split("/").slice(0, -1) : [];
     for (const part of rawParts) {
-        if (part === "" || part === ".")
+        const trimmedSpace = part.replace(/ +$/, "");
+        if (part === "" || trimmedSpace === ".")
             continue;
-        if (part === "..") {
+        if (trimmedSpace === ".." || /^\.{2,}[. ]+$/.test(part)) {
             if (stack.length === 0)
                 return "flag";
             stack.pop();
@@ -227,7 +229,7 @@ function endsWithSeq(parts, seq) {
     return parts.length >= seq.length && seq.every((s, i) => parts[parts.length - seq.length + i] === s);
 }
 export function isFlagged(path) {
-    const parts = path.split("/").map(fold);
+    const parts = path.split("/").map((seg) => fold(seg.replace(/[. ]+$/, "")));
     const last = parts[parts.length - 1] ?? "";
     if (FLAGGED_NAMES.has(last) || FLAGGED_NAME_PATTERNS.some((pattern) => pattern.test(last)))
         return true;
