@@ -1195,23 +1195,36 @@ function archiveOrUnlinkRescue(rescueTarget, expectedStat, relPath, isSymlink, r
                 if (!srcSt.isFile() || !sameRescuedLeafStat(srcSt, expectedStat)) {
                     throw new Error("rescue file changed during apply");
                 }
-                tmpBackup = join(rescueDir, `.tmp-${randomBytes(8).toString("hex")}`);
-                dstFd = openSync(tmpBackup, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+                const candidateTmp = join(rescueDir, `.tmp-${randomBytes(8).toString("hex")}`);
+                dstFd = openSync(candidateTmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+                tmpBackup = candidateTmp;
                 fchmodSync(dstFd, 0o600);
                 const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+                let copiedBytes = 0n;
                 let n = readSync(srcFd, chunk, 0, chunk.length, null);
                 while (n > 0) {
                     writeFileSync(dstFd, chunk.subarray(0, n));
+                    copiedBytes += BigInt(n);
                     n = readSync(srcFd, chunk, 0, chunk.length, null);
                 }
                 fsyncSync(dstFd);
-                closeSync(dstFd);
+                const d = dstFd;
                 dstFd = null;
-                closeSync(srcFd);
+                closeSync(d);
+                const postSrcSt = fstatSync(srcFd, { bigint: true });
+                if (!postSrcSt.isFile() || !sameRescuedLeafStat(postSrcSt, expectedStat) || copiedBytes !== srcSt.size) {
+                    throw new Error("rescue file changed during apply");
+                }
+                const s = srcFd;
                 srcFd = null;
+                closeSync(s);
                 renameSync(tmpBackup, destBackup);
                 tmpBackup = null;
                 fsyncDir(rescueDir);
+                const preUnlink = lstatSync(rescueTarget, { bigint: true, throwIfNoEntry: false });
+                if (preUnlink === undefined || preUnlink.isDirectory() || !sameRescuedLeafStat(preUnlink, expectedStat)) {
+                    throw new Error("rescue file changed during apply");
+                }
                 unlinkSync(rescueTarget);
                 return { ok: true };
             }

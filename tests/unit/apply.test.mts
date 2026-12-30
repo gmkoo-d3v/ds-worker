@@ -1433,7 +1433,7 @@ test("FINAL-r15 B2 (R15-H5, M3, M5, M6, M7, L2, L3): rescue archive preserves op
   }
 });
 
-test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EXDEV preserves rescue inode, 245B filename succeeds, delete recreation partial, placeholder cleanup, readRecord EIO, and detached consistency", () => {
+test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EIO preserves rescue inode, 245B filename succeeds, delete recreation partial, placeholder cleanup, readRecord EIO, and detached consistency", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-r16-")));
   const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
   const origRename = fsCjs.renameSync;
@@ -1441,7 +1441,7 @@ test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EXDEV preserves rescue
   const origFstat = fsCjs.fstatSync;
   const origClose = fsCjs.closeSync;
   try {
-    // 1. Astra H1 / Neon H1: EXDEV on archive rename keeps rescue file intact (nlink=1) & exits 1 partial
+    // 1. Astra H1 / Neon H1: EIO on archive rename keeps rescue file intact (nlink=1) & exits 1 partial
     const exRepo = join(root, "ex-repo");
     const exState = join(root, "ex-state");
     initGitRepo(exRepo, { "a.txt": "before\n" });
@@ -1460,7 +1460,7 @@ test("FINAL-r16 B2 (Astra H1/H3/M3/M7/L4/L5, Neon H1/M1): EXDEV preserves rescue
       assert.equal(res.code, 1, res.message);
       assert.equal(readLifecycle(exRun)?.state, "partial");
       const rescues = readdirSync(exRepo).filter((n) => n.startsWith(".ds-worker-rescue-"));
-      assert.equal(rescues.length, 1, `expected preserved rescue file on EXDEV: ${res.message}`);
+      assert.equal(rescues.length, 1, `expected preserved rescue file on EIO: ${res.message}`);
       assert.equal(readFileSync(join(exRepo, rescues[0]!), "utf8"), "before\n");
     } finally {
       fsCjs.renameSync = origRename;
@@ -1687,9 +1687,113 @@ test("FINAL-r17 B2: EXDEV rescue archive falls back to tmp copy with 0o600 mode,
       const eioRescueDir = join(eioRun, "rescue");
       const leftovers = existsSync(eioRescueDir) ? readdirSync(eioRescueDir).filter((n) => n.startsWith(".tmp-")) : [];
       assert.equal(leftovers.length, 0, leftovers.join(","));
+      const eioRescues = readdirSync(eioRepo).filter((n) => n.startsWith(".ds-worker-rescue-"));
+      assert.equal(eioRescues.length, 1, eioRescues.join(","));
+      assert.equal(readFileSync(join(eioRepo, eioRescues[0]!), "utf8"), "before-eio\n");
     } finally {
       fsCjs.renameSync = origRename;
       fsCjs.openSync = origOpen;
+      syncBuiltinESMExports();
+    }
+
+    const bigBlock = (i: number) => `${String(i).padStart(4, "0")}${String.fromCharCode(65 + (i % 26)).repeat(1020)}`;
+    const bigContent = Array.from({ length: 150 }, (_, i) => bigBlock(i)).join("");
+    const bigRoot = join(root, "big");
+    const bigState = join(bigRoot, "state");
+    const bigRepo = join(bigRoot, "repo");
+    initGitRepo(bigRepo, { "big.bin": bigContent });
+    const bigRun = createFinalizedWorkerRun(bigState, bigRepo, "run-r17-exdev-big", (work) => {
+      writeFileSync(join(work, "big.bin"), "after-big\n");
+    });
+    fsCjs.renameSync = ((from: Parameters<typeof origRename>[0], to: Parameters<typeof origRename>[1]) => {
+      if (String(from).includes(".ds-worker-rescue-") && String(to).includes("/rescue/")) {
+        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+      }
+      return origRename(from, to);
+    }) as typeof origRename;
+    syncBuiltinESMExports();
+    try {
+      const res = applyRun(bigRun, bigRepo, false, bigState, false, "off");
+      assert.equal(res.code, 0, res.message);
+      assert.equal(readdirSync(bigRepo).filter((n) => n.startsWith(".ds-worker-rescue-")).length, 0);
+      const bigRescueDir = join(bigRun, "rescue");
+      const bigArchived = readdirSync(bigRescueDir);
+      assert.equal(bigArchived.filter((n) => n.startsWith(".tmp-")).length, 0, bigArchived.join(","));
+      assert.equal(bigArchived.length, 1, bigArchived.join(","));
+      const bigPath = join(bigRescueDir, bigArchived[0]!);
+      assert.ok(readFileSync(bigPath).equals(Buffer.from(bigContent, "utf8")));
+      assert.equal(statSync(bigPath).mode & 0o777, 0o600);
+    } finally {
+      fsCjs.renameSync = origRename;
+      syncBuiltinESMExports();
+    }
+
+    const eioTmpRoot = join(root, "eio-tmp");
+    const eioTmpState = join(eioTmpRoot, "state");
+    const eioTmpRepo = join(eioTmpRoot, "repo");
+    initGitRepo(eioTmpRepo, { "c.txt": "before-eio-tmp\n" });
+    const eioTmpRun = createFinalizedWorkerRun(eioTmpState, eioTmpRepo, "run-r17-exdev-eio-tmp", (work) => {
+      writeFileSync(join(work, "c.txt"), "after-eio-tmp\n");
+    });
+    fsCjs.renameSync = ((from: Parameters<typeof origRename>[0], to: Parameters<typeof origRename>[1]) => {
+      if (String(from).includes(".ds-worker-rescue-") && String(to).includes("/rescue/")) {
+        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+      }
+      if (String(from).includes("/rescue/") && String(from).includes(".tmp-")) {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      }
+      return origRename(from, to);
+    }) as typeof origRename;
+    syncBuiltinESMExports();
+    try {
+      const res = applyRun(eioTmpRun, eioTmpRepo, false, eioTmpState, false, "off");
+      assert.equal(res.code, 1, res.message);
+      const eioTmpRescueDir = join(eioTmpRun, "rescue");
+      const eioTmpLeftovers = existsSync(eioTmpRescueDir) ? readdirSync(eioTmpRescueDir).filter((n) => n.startsWith(".tmp-")) : [];
+      assert.equal(eioTmpLeftovers.length, 0, eioTmpLeftovers.join(","));
+      const eioTmpRescues = readdirSync(eioTmpRepo).filter((n) => n.startsWith(".ds-worker-rescue-"));
+      assert.equal(eioTmpRescues.length, 1, eioTmpRescues.join(","));
+      assert.equal(readFileSync(join(eioTmpRepo, eioTmpRescues[0]!), "utf8"), "before-eio-tmp\n");
+    } finally {
+      fsCjs.renameSync = origRename;
+      syncBuiltinESMExports();
+    }
+
+    const swapRoot = join(root, "swap");
+    const swapState = join(swapRoot, "state");
+    const swapRepo = join(swapRoot, "repo");
+    initGitRepo(swapRepo, { "d.txt": "before-swap\n" });
+    const swapRun = createFinalizedWorkerRun(swapState, swapRepo, "run-r17-exdev-swap", (work) => {
+      writeFileSync(join(work, "d.txt"), "after-swap\n");
+    });
+    fsCjs.renameSync = ((from: Parameters<typeof origRename>[0], to: Parameters<typeof origRename>[1]) => {
+      if (String(from).includes(".ds-worker-rescue-") && String(to).includes("/rescue/")) {
+        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+      }
+      if (String(from).includes("/rescue/") && String(from).includes(".tmp-")) {
+        origRename(from, to);
+        for (const n of readdirSync(swapRepo).filter((x) => x.startsWith(".ds-worker-rescue-"))) {
+          const p = join(swapRepo, n);
+          unlinkSync(p);
+          writeFileSync(p, "swapped\n");
+        }
+        return;
+      }
+      return origRename(from, to);
+    }) as typeof origRename;
+    syncBuiltinESMExports();
+    try {
+      const res = applyRun(swapRun, swapRepo, false, swapState, false, "off");
+      assert.equal(res.code, 1, res.message);
+      const swapRescueDir = join(swapRun, "rescue");
+      const swapArchived = existsSync(swapRescueDir) ? readdirSync(swapRescueDir) : [];
+      assert.equal(swapArchived.length, 1, swapArchived.join(","));
+      assert.equal(readFileSync(join(swapRescueDir, swapArchived[0]!), "utf8"), "before-swap\n");
+      const swapRescues = readdirSync(swapRepo).filter((n) => n.startsWith(".ds-worker-rescue-"));
+      assert.equal(swapRescues.length, 1, swapRescues.join(","));
+      assert.equal(readFileSync(join(swapRepo, swapRescues[0]!), "utf8"), "swapped\n");
+    } finally {
+      fsCjs.renameSync = origRename;
       syncBuiltinESMExports();
     }
   } finally {
