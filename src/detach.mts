@@ -349,7 +349,7 @@ export function resolveDetachedRunDir(
 ): { run: string; runDir: string } {
   if (arg === "") throw new DetachRefusalError("no run given", 2);
   if (arg.includes("\0")) throw new DetachRefusalError("invalid run identifier", 2);
-  if (arg.split(/[\\/]/).some((seg) => seg === "..")) {
+  if (arg.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg === "..")) {
     throw new DetachRefusalError(`run '${arg}' must not contain '..'`, 2);
   }
   if (overlapsPi(arg, cwd)) {

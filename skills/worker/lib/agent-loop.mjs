@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { canonicalPath, configPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "./config.mjs";
-import { fold, openNoFollowSync, resolveHome } from "./io.mjs";
+import { IS_WIN32, fold, openNoFollowSync, resolveHome } from "./io.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "./sandbox.mjs";
 import { runBashInHands, runFileToolInHands } from "./hands.mjs";
 import { HttpClientError, ProtocolError, callChatCompletions, callResponses, } from "./http-client.mjs";
@@ -33,7 +33,7 @@ export function estimateTokens(text) {
     return Math.ceil((Buffer.byteLength(text, "utf8") / 3) * 1.15);
 }
 function hasGitSegment(path) {
-    return path.split(/[\\/]/).some((seg) => {
+    return path.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => {
         if (seg === "")
             return false;
         try {

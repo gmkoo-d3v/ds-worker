@@ -11,7 +11,7 @@ import {
   resolveStateDirFromSnapshot,
 } from "./config.mts";
 import type { ResolvedRoleConfig } from "./config.mts";
-import { fold, openNoFollowSync, resolveHome } from "./io.mts";
+import { IS_WIN32, fold, openNoFollowSync, resolveHome } from "./io.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "./sandbox.mts";
 import { runBashInHands, runFileToolInHands } from "./hands.mts";
 import type { HandsContext } from "./hands.mts";
@@ -57,7 +57,7 @@ export function estimateTokens(text: string): number {
 }
 
 function hasGitSegment(path: string): boolean {
-  return path.split(/[\\/]/).some((seg) => {
+  return path.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => {
     if (seg === "") return false;
     try {
       return fold(seg) === ".git";

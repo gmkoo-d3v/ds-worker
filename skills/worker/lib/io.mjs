@@ -19,7 +19,7 @@ export function resolveHome(env = process.env) {
     }
 }
 export function isAbsCleanPath(p, maxLen) {
-    if (typeof p !== "string" || p === "" || /[\0\r\n]/.test(p))
+    if (typeof p !== "string" || p === "" || /[\x00-\x1f\x7f]/.test(p))
         return false;
     if (maxLen !== undefined && p.length > maxLen)
         return false;
@@ -88,7 +88,7 @@ export function foldPath(path) {
     if (!CASE_INSENSITIVE_FS || trimmed === "" || trimmed === sep)
         return trimmed;
     if (IS_WIN32 && trimmed === root)
-        return trimmed.toLowerCase();
+        return trimmed.replace(/\//g, "\\").toLowerCase();
     return trimmed.split(IS_WIN32 ? /[\\/]/ : sep).map((seg) => {
         if (seg === "")
             return "";
@@ -112,7 +112,7 @@ export function canonicalPath(p, baseDir) {
     catch {
     }
     const parsed = parse(raw);
-    const root = parsed.root || sep;
+    const root = (IS_WIN32 ? parsed.root.replace(/\//g, "\\") : parsed.root) || sep;
     const rest = parsed.root ? raw.slice(parsed.root.length) : raw;
     let cur = root;
     for (const seg of rest.split(IS_WIN32 ? /[\\/]/ : sep)) {
@@ -408,11 +408,34 @@ export function findOnPath(tool, pathEnv) {
 export function onPath(tool) {
     return findOnPath(tool) !== null;
 }
-function isWslBashPath(p) {
+function matchesWslBashString(p) {
     const norm = p.replace(/\//g, "\\").toLowerCase();
-    return norm.endsWith("\\windows\\system32\\bash.exe")
+    if (norm.endsWith("\\windows\\system32\\bash.exe")
         || norm.endsWith("\\windows\\syswow64\\bash.exe")
-        || norm.includes("\\microsoft\\windowsapps\\bash.exe");
+        || norm.includes("\\microsoft\\windowsapps\\bash.exe")) {
+        return true;
+    }
+    const sysRoot = (process.env.SystemRoot || process.env.WINDIR || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    if (sysRoot !== "") {
+        if (norm === `${sysRoot}\\system32\\bash.exe` || norm === `${sysRoot}\\syswow64\\bash.exe`) {
+            return true;
+        }
+    }
+    return false;
+}
+function isWslBashPath(p) {
+    if (matchesWslBashString(p))
+        return true;
+    const resolved = resolve(p);
+    if (matchesWslBashString(resolved))
+        return true;
+    try {
+        const real = realpathSync.native(resolved);
+        if (matchesWslBashString(real))
+            return true;
+    }
+    catch { }
+    return false;
 }
 export function resolveGitBashPath(envPath) {
     const candidates = [];

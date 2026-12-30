@@ -264,7 +264,7 @@ function isSameOrInsidePath(child: string, parent: string): boolean {
 }
 
 function hasGitSegment(pathStr: string): boolean {
-  return pathStr.split(/[\\/]/).some((part) => part !== "" && fold(part) === ".git");
+  return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
 }
 
 function isInsidePi(pathStr: string, base: string): boolean {
@@ -695,7 +695,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
   } catch {}
   if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
   if (foldPath(named) !== foldPath(real)) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-  if (real.split(/[\\/]/).some((part) => fold(part) === ".git")) {
+  if (real.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => fold(part) === ".git")) {
     throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
   }
   if (!onPath("git")) throw new Refusal("git not found on PATH");
@@ -980,9 +980,11 @@ async function runV3(
       };
       const reserve = totalReserveMs(options.maxRuntime, options.verify !== "");
       const leaders = new Set<number>();
+      const leaderStarts = new Map<number, string>();
       const agentHands: HandsContext = {
         ...hands,
         leaders,
+        leaderStarts,
         deadlineMs: Math.max(performance.now(), options.deadlineMs - reserve),
       };
 
@@ -1025,7 +1027,7 @@ async function runV3(
         givenUp = "max-runtime";
       }
 
-      const lastSweep = finalSweep(leaders);
+      const lastSweep = finalSweep(leaders, leaderStarts);
       let finalSweepOk = loopRes.sweepOk && lastSweep.ok;
       let finalSurvivors = [...new Set([...loopRes.survivors, ...lastSweep.survivors])];
       const checkCaptureDeadline = (): void => {

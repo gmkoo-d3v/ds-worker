@@ -134,7 +134,7 @@ function isSameOrInsidePath(child, parent) {
     return c === p || c.startsWith(`${p}${sep}`);
 }
 function hasGitSegment(pathStr) {
-    return pathStr.split(/[\\/]/).some((part) => part !== "" && fold(part) === ".git");
+    return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
 }
 function isInsidePi(pathStr, base) {
     const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];
@@ -648,7 +648,7 @@ async function parseArgs(argv, snapshot) {
         throw new Refusal("--dir does not exist");
     if (foldPath(named) !== foldPath(real))
         throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-    if (real.split(/[\\/]/).some((part) => fold(part) === ".git")) {
+    if (real.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => fold(part) === ".git")) {
         throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
     }
     if (!onPath("git"))
@@ -921,9 +921,11 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
             };
             const reserve = totalReserveMs(options.maxRuntime, options.verify !== "");
             const leaders = new Set();
+            const leaderStarts = new Map();
             const agentHands = {
                 ...hands,
                 leaders,
+                leaderStarts,
                 deadlineMs: Math.max(performance.now(), options.deadlineMs - reserve),
             };
             lifecycle.started = true;
@@ -966,7 +968,7 @@ async function runV3(options, stateDir, snapshot, policy, validated, detachedRun
                 else if (Number.isFinite(options.deadlineMs) && performance.now() >= options.deadlineMs && givenUp === "") {
                     givenUp = "max-runtime";
                 }
-                const lastSweep = finalSweep(leaders);
+                const lastSweep = finalSweep(leaders, leaderStarts);
                 let finalSweepOk = loopRes.sweepOk && lastSweep.ok;
                 let finalSurvivors = [...new Set([...loopRes.survivors, ...lastSweep.survivors])];
                 const checkCaptureDeadline = () => {

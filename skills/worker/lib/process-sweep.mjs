@@ -208,25 +208,52 @@ export function snapshotOf(leader) {
 }
 // Recheck all detached groups in one table immediately before freezing Stage A.
 // Never signal a historical PID here. An unconfirmed group blocks capture.
-export function finalSweep(leaders) {
+export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
     if (leaders.size === 0)
         return { ok: true, survivors: [] };
-    const table = look(LIST_TIMEOUT);
+    const table = look(timeout);
     if (!table || table.malformed)
         return { ok: false, survivors: [...leaders] };
     if (IS_WIN32) {
+        const byPid = new Map(table.rows.map((row) => [row.pid, row]));
         const ancestors = new Set();
         const marked = new Set();
         for (const leader of leaders) {
-            if (Number.isSafeInteger(leader) && leader > 1 && leader !== process.pid) {
+            if (!Number.isSafeInteger(leader) || leader <= 1 || leader === process.pid)
+                continue;
+            const expectedStart = leaderStarts?.get(leader) ?? "";
+            const leaderRow = byPid.get(leader);
+            if (leaderRow !== undefined) {
+                if (expectedStart !== "" && leaderRow.started !== "" && leaderRow.started !== expectedStart) {
+                    const expNum = Number(expectedStart);
+                    const curNum = Number(leaderRow.started);
+                    if (Number.isFinite(expNum) && Number.isFinite(curNum)) {
+                        for (const row of table.rows) {
+                            if (row.pid <= 1 || row.pid === process.pid || row.ppid !== leader)
+                                continue;
+                            const childNum = Number(row.started);
+                            if (row.started !== "" && Number.isFinite(childNum) && childNum >= expNum && childNum < curNum) {
+                                marked.add(row.pid);
+                                ancestors.add(row.pid);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                marked.add(leader);
                 ancestors.add(leader);
             }
-        }
-        for (const row of table.rows) {
-            if (row.pid <= 1 || row.pid === process.pid)
-                continue;
-            if (ancestors.has(row.pid)) {
-                marked.add(row.pid);
+            else {
+                const expNum = expectedStart !== "" ? Number(expectedStart) : Number.NaN;
+                for (const row of table.rows) {
+                    if (row.pid <= 1 || row.pid === process.pid || row.ppid !== leader)
+                        continue;
+                    const childNum = row.started !== "" ? Number(row.started) : Number.NaN;
+                    if (!Number.isFinite(expNum) || !Number.isFinite(childNum) || childNum >= expNum) {
+                        marked.add(row.pid);
+                        ancestors.add(row.pid);
+                    }
+                }
             }
         }
         let changed = true;
@@ -243,9 +270,6 @@ export function finalSweep(leaders) {
             }
         }
         const survivors = [...marked];
-        for (const pid of survivors) {
-            killProcessTreeWin32(pid);
-        }
         return { ok: survivors.length === 0, survivors };
     }
     const survivors = table.rows

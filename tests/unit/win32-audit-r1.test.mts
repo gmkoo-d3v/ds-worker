@@ -1,0 +1,219 @@
+import "./isolated-env.mts";
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { pathsOverlap } from "../../src/config.mts";
+import { resolveDetachedRunDir } from "../../src/detach.mts";
+import { splitWin32CommandLine } from "../../src/detach-process.mts";
+import { runBashInHands } from "../../src/hands.mts";
+import { canonicalPath, foldPath, isAbsCleanPath, resolveGitBashPath } from "../../src/io.mts";
+import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
+import { finalSweep } from "../../src/process-sweep.mts";
+
+test("F1 (win32): finalSweep never kills a live dummy PID and ignores recycled StartMs", { skip: process.platform !== "win32" }, async () => {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  const pid = child.pid!;
+  assert.ok(pid > 1);
+  try {
+    await new Promise((r) => setTimeout(r, 150));
+    const withoutStart = finalSweep(new Set([pid]));
+    assert.equal(withoutStart.ok, false);
+    assert.ok(withoutStart.survivors.includes(pid));
+    assert.doesNotThrow(() => process.kill(pid, 0));
+
+    const withDifferentStart = finalSweep(new Set([pid]), new Map([[pid, "1000"]]));
+    assert.deepEqual(withDifferentStart, { ok: true, survivors: [] });
+    assert.doesNotThrow(() => process.kill(pid, 0));
+  } finally {
+    try { child.kill("SIGKILL"); } catch {}
+  }
+});
+
+test("F2 (win32): prepareRun succeeds with >260-char deep DS_STATE_DIR on repacked repo", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-f2-")));
+  try {
+    const repo = join(root, "repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "a.txt"), "hello longpath\n");
+    execFileSync("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["config", "user.email", "f2@test.invalid"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["config", "user.name", "f2"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["add", "a.txt"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["repack", "-ad"], { cwd: repo, windowsHide: true });
+
+    const seg = "long_segment_1234567890";
+    const deepState = join(root, "lp", seg, seg, seg);
+    mkdirSync(deepState, { recursive: true });
+    assert.ok(deepState.length >= 140);
+
+    const prepared = prepareRun(deepState, repo, []);
+    try {
+      assert.equal(readFileSync(join(prepared.work, "a.txt"), "utf8"), "hello longpath\n");
+    } finally {
+      removeRun(prepared.run);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F3 (win32): runBashInHands catches synchronous spawn errors cleanly with 0 leftover scripts", { skip: process.platform !== "win32" }, async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-f3-")));
+  const orig = process.env.DS_GIT_BASH;
+  try {
+    const corruptExe = join(root, "corrupt-bash.exe");
+    writeFileSync(corruptExe, "not a valid PE executable");
+    process.env.DS_GIT_BASH = corruptExe;
+
+    const work = join(root, "work");
+    const run = join(root, "run");
+    const tmp = join(root, "tmp");
+    const fakeHome = join(root, "home");
+    mkdirSync(work, { recursive: true });
+    mkdirSync(run, { recursive: true });
+    mkdirSync(tmp, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+
+    const res = await runBashInHands(
+      {
+        role: "worker",
+        rootDir: work,
+        cwd: work,
+        runDir: run,
+        tmpDir: tmp,
+        fakeHome,
+        stateDir: root,
+        sandbox: "off",
+        cancel: new AbortController().signal,
+        redact: (s) => s,
+      },
+      "echo hi",
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.exitCode, 127);
+    assert.equal(res.sweepOk, true);
+    assert.deepEqual(res.survivors, []);
+    const scriptsDir = join(run, "scripts");
+    const leftovers = existsSync(scriptsDir) ? readdirSync(scriptsDir) : [];
+    assert.deepEqual(leftovers, []);
+  } finally {
+    if (orig === undefined) delete process.env.DS_GIT_BASH;
+    else process.env.DS_GIT_BASH = orig;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F4 (win32): resolveGitBashPath rejects non-canonical System32 paths and junctions", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-f4-")));
+  const orig = process.env.DS_GIT_BASH;
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const sys32 = join(sysRoot, "System32");
+  try {
+    const junc = join(root, "sys32-junc");
+    symlinkSync(sys32, junc, "junction");
+    for (const bad of [
+      join(sys32, ".", "bash.exe"),
+      join(sys32, "..", "System32", "bash.exe"),
+      join(junc, "bash.exe"),
+    ]) {
+      process.env.DS_GIT_BASH = bad;
+      const got = resolveGitBashPath();
+      assert.notEqual(got ? foldPath(got) : null, foldPath(bad), `must reject ${bad}`);
+      if (got !== null) {
+        assert.equal(foldPath(got).includes("\\system32\\bash.exe"), false);
+      }
+    }
+  } finally {
+    if (orig === undefined) delete process.env.DS_GIT_BASH;
+    else process.env.DS_GIT_BASH = orig;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F5 (win32): foldPath, pathsOverlap, and canonicalPath normalize mixed drive-root slashes", { skip: process.platform !== "win32" }, () => {
+  assert.equal(foldPath("C:/"), "c:\\");
+  assert.equal(pathsOverlap("C:/", "c:\\MiXeD\\leaf\\"), true);
+  assert.equal(pathsOverlap("C:/", "D:\\other"), false);
+  assert.equal(canonicalPath("C:/nonexistent/a/../b"), "C:\\nonexistent\\b");
+});
+
+test("F6 (win32): install.mjs backs up foreign ds-worker.cmd to .bak.* and is idempotent", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-f6-")));
+  try {
+    const fakeHome = join(root, "home");
+    const binDir = join(fakeHome, ".local", "bin");
+    const cfg = join(fakeHome, ".config", "ds-worker", "config");
+    mkdirSync(binDir, { recursive: true });
+    const shimPath = join(binDir, "ds-worker.cmd");
+    writeFileSync(shimPath, "@echo CUSTOM USER WRAPPER\r\n");
+
+    const installScript = join(process.cwd(), "skills", "worker", "lib", "install.mjs");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      DS_CONFIG: cfg,
+      DS_INSTALL_ROOT: process.cwd(),
+    };
+    const r1 = spawnSync(process.execPath, [installScript], { env, encoding: "utf8", windowsHide: true });
+    assert.equal(r1.status, 0, r1.stderr || r1.stdout);
+    const baks1 = readdirSync(binDir).filter((f) => f.startsWith("ds-worker.cmd.bak."));
+    assert.equal(baks1.length, 1);
+    assert.equal(readFileSync(join(binDir, baks1[0]!), "utf8"), "@echo CUSTOM USER WRAPPER\r\n");
+    const installed1 = readFileSync(shimPath, "utf8");
+    assert.match(installed1, /ds-worker\.mjs/);
+
+    const r2 = spawnSync(process.execPath, [installScript], { env, encoding: "utf8", windowsHide: true });
+    assert.equal(r2.status, 0, r2.stderr || r2.stdout);
+    const baks2 = readdirSync(binDir).filter((f) => f.startsWith("ds-worker.cmd.bak."));
+    assert.equal(baks2.length, 1);
+    assert.equal(readFileSync(shimPath, "utf8"), installed1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F7 (POSIX): literal backslashes in Linux directory names are not split as separators", { skip: process.platform === "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-f7-")));
+  try {
+    const stateDir = join(root, "state\\..\\folder");
+    const runId = "20261230-120000-123-worker";
+    const runDir = join(stateDir, "runs", runId);
+    mkdirSync(runDir, { recursive: true });
+    const resolved = resolveDetachedRunDir(stateDir, runDir, root);
+    assert.equal(resolved.run, runId);
+    assert.equal(resolved.runDir, realpathSync.native(runDir));
+
+    const trickyDir = join(root, "foo\\.git\\bar");
+    mkdirSync(trickyDir, { recursive: true });
+    const script = join(process.cwd(), "skills", "worker", "lib", "ds-worker.mjs");
+    const res = spawnSync(process.execPath, [script, "explorer", "--dir", trickyDir, "--json", "hi"], {
+      cwd: root,
+      env: { ...process.env, DS_CONFIG: join(root, "no-such-config") },
+      encoding: "utf8",
+    });
+    assert.equal(res.stdout.includes("inside a repository's .git folder"), false, res.stdout);
+    assert.equal(res.stderr.includes("inside a repository's .git folder"), false, res.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F8: isAbsCleanPath rejects ASCII control characters", () => {
+  const prefix = process.platform === "win32" ? "C:\\a" : "/a";
+  for (const ch of ["\x00", "\x01", "\t", "\r", "\n", "\x1f", "\x7f"]) {
+    assert.equal(isAbsCleanPath(`${prefix}${ch}b`), false, `expected reject for 0x${ch.charCodeAt(0).toString(16)}`);
+  }
+});
+
+test("F9: splitWin32CommandLine preserves unquoted NBSP inside a single token", () => {
+  const tokens = splitWin32CommandLine("node.exe C:\\dir\\file\u00a0name.mjs\tworker --internal-detached-run run-1");
+  assert.deepEqual(tokens, ["node.exe", "C:\\dir\\file\u00a0name.mjs", "worker", "--internal-detached-run", "run-1"]);
+});

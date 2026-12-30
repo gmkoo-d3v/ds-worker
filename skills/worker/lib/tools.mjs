@@ -238,7 +238,7 @@ export function truncateUtf8(text, maxBytes = MAX_TOOL_OUTPUT_BYTES, notice = "\
     return useNotice ? `${sliced}${notice}` : sliced;
 }
 export function hasGitComponent(relPath) {
-    return relPath.split(/[\\/]/).some((seg) => seg !== "" && fold(seg) === ".git");
+    return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && fold(seg) === ".git");
 }
 const ALLOWED_DOTENV_TEMPLATES = new Set([
     ".env.example",
@@ -283,7 +283,7 @@ function isProjectSecretSegment(seg) {
     return false;
 }
 export function isProjectSecretPath(relPath) {
-    return relPath.split(/[\\/]/).some((seg) => seg !== "" && isProjectSecretSegment(seg));
+    return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && isProjectSecretSegment(seg));
 }
 export function projectSecretBlockedMessage(displayPath) {
     return `access to project secret file '${displayPath}' is blocked (pass --allow-dotenv or set DS_ALLOW_DOTENV=1 to opt in)`;

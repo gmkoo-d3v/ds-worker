@@ -49,6 +49,7 @@ const SEARCH_TOOL_HARD_TIMEOUT_MS = 15_000;
 export type HandsContext = {
   role: V3Role;
   leaders?: Set<number>;
+  leaderStarts?: Map<number, string>;
   rootDir: string;
   cwd: string;
   runDir: string;
@@ -185,11 +186,16 @@ async function conditionalSweep(
   forced: boolean,
   exited: () => boolean,
   exitPromise: Promise<void>,
+  leaderStarts?: Map<number, string>,
 ): Promise<{ ok: boolean; survivors: number[] }> {
   if (!forced && exited() && !isGroupAlive(pid)) {
     return { ok: true, survivors: [] };
   }
   const snap = !exited() ? snapshotOf(pid) : new Map<number, string>();
+  const exactStart = snap.get(pid);
+  if (exactStart !== undefined && exactStart !== "") {
+    leaderStarts?.set(pid, exactStart);
+  }
   if (!exited()) {
     if (IS_WIN32) {
       killProcessTreeWin32(pid);
@@ -271,6 +277,7 @@ async function waitAndSweep(
     cancel: AbortSignal;
     forceFullSweep: boolean;
     streams: BoundedReader[];
+    leaderStarts?: Map<number, string>;
   },
 ): Promise<WaitResult> {
   let exited = false;
@@ -324,7 +331,7 @@ async function waitAndSweep(
 
   const forced = opts.forceFullSweep || timedOut || interrupted || exitCode !== 0 || !exited;
   const sweepRes = child.pid !== undefined
-    ? await conditionalSweep(child.pid, forced, () => exited, exitPromise)
+    ? await conditionalSweep(child.pid, forced, () => exited, exitPromise, opts.leaderStarts)
     : { ok: true, survivors: [] };
 
   let sweepOk = sweepRes.ok;
@@ -475,15 +482,32 @@ export async function runFileToolInHands(
     };
   }
 
-  const child: ChildProcess = spawn(cmd[0] ?? "", cmd.slice(1), {
-    cwd: ctx.cwd,
-    detached: true,
-    windowsHide: true,
-    stdio: isBwrap ? ["pipe", "ignore", "pipe", "pipe", "pipe"] : ["pipe", "ignore", "pipe", "pipe"],
-    env: { ...env, PWD: ctx.cwd },
-  });
+  const spawnEpochMs = Date.now();
+  let child: ChildProcess;
+  try {
+    child = spawn(cmd[0] ?? "", cmd.slice(1), {
+      cwd: ctx.cwd,
+      detached: true,
+      windowsHide: true,
+      stdio: isBwrap ? ["pipe", "ignore", "pipe", "pipe", "pipe"] : ["pipe", "ignore", "pipe", "pipe"],
+      env: { ...env, PWD: ctx.cwd },
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      output: truncateUtf8(
+        ctx.redact(`error: failed to spawn hands runner: ${error instanceof Error ? error.message : String(error)}`),
+        MAX_TOOL_OUTPUT_BYTES,
+      ),
+      sweepOk: true,
+      survivors: [],
+    };
+  }
 
-  if (child.pid !== undefined) ctx.leaders?.add(child.pid);
+  if (child.pid !== undefined) {
+    ctx.leaders?.add(child.pid);
+    if (IS_WIN32) ctx.leaderStarts?.set(child.pid, String(spawnEpochMs));
+  }
   const fd3 = child.stdio[3] as NodeJS.ReadableStream | null;
   const fd4 = isBwrap ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
   const fd3Read = fd3 ? readStreamBounded(fd3, MAX_IPC_RES_BYTES) : null;
@@ -510,6 +534,7 @@ export async function runFileToolInHands(
     cancel: ctx.cancel,
     forceFullSweep: false,
     streams,
+    leaderStarts: ctx.leaderStarts,
   });
 
   const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
@@ -650,6 +675,7 @@ export async function runBashInHands(
   let child: ChildProcess;
   const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
   const isBwrap = useOsSandbox && sandboxBackendForPlatform(process.platform) === "bwrap";
+  const spawnEpochMs = Date.now();
   if (IS_WIN32) {
     const bashExe = resolveGitBashPath();
     if (bashExe === null) {
@@ -682,7 +708,16 @@ export async function runBashInHands(
       });
     } catch (error) {
       try { unlinkSync(scriptPath); } catch {}
-      throw error;
+      const msg = ctx.redact(`error: failed to spawn Git Bash: ${error instanceof Error ? error.message : String(error)}`);
+      return {
+        ok: false,
+        exitCode: 127,
+        output: formatBashToolOutput(msg, 127, false, false),
+        sweepOk: true,
+        survivors: [],
+        timedOut: false,
+        interrupted: false,
+      };
     }
   } else {
     try {
@@ -742,7 +777,10 @@ export async function runBashInHands(
     }
   }
 
-  if (child.pid !== undefined) ctx.leaders?.add(child.pid);
+  if (child.pid !== undefined) {
+    ctx.leaders?.add(child.pid);
+    if (IS_WIN32) ctx.leaderStarts?.set(child.pid, String(spawnEpochMs));
+  }
   let effectiveDeadline = ctx.deadlineMs;
   if (opts.timeoutSec !== undefined && opts.timeoutSec > 0) {
     const toolDeadline = performance.now() + opts.timeoutSec * 1000;
@@ -765,6 +803,7 @@ export async function runBashInHands(
       cancel: ctx.cancel,
       forceFullSweep: true,
       streams,
+      leaderStarts: ctx.leaderStarts,
     });
   } finally {
     try { unlinkSync(scriptPath); } catch {}

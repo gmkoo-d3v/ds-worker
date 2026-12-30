@@ -326,7 +326,7 @@ function hasPathHygieneError(label: string, value: string): string | null {
 }
 
 function hasGitSegment(pathStr: string): boolean {
-  return pathStr.split(/[\\/]/).some((part) => part !== "" && fold(part) === ".git");
+  return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
 }
 
 function validateConfinementRoot(

@@ -389,7 +389,7 @@ export function splitWin32CommandLine(cmdLine) {
             hasToken = true;
             continue;
         }
-        if (!inQuotes && /\s/.test(ch)) {
+        if (!inQuotes && (ch === " " || ch === "\t")) {
             if (hasToken) {
                 tokens.push(cur);
                 cur = "";

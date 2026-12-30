@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -199,15 +198,48 @@ function link(source: string, dest: string, asJunction = false): void {
   die(`could not link ${dest}: concurrent destination changes`);
 }
 
+function renameWithWinRetry(src: string, dst: string): void {
+  const maxAttempts = IS_WIN32 ? 3 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function installWinCmdShim(sourceCmd: string, destCmd: string): void {
   mkdirSync(dirname(destCmd), { recursive: true });
   const targetLib = join(SKILL, "lib", destCmd.endsWith("ds-doctor.cmd") ? "ds-doctor.mjs" : "ds-worker.mjs");
-  const content = `@node "${targetLib}" %*\n`;
-  if (existsSync(sourceCmd) && !existsSync(targetLib)) {
-    copyFileSync(sourceCmd, destCmd);
-    return;
+  const content = existsSync(sourceCmd) && !existsSync(targetLib)
+    ? readFileSync(sourceCmd, "utf8")
+    : `@node "${targetLib}" %*\n`;
+  const st = lstatSync(destCmd, { throwIfNoEntry: false });
+  if (st !== undefined) {
+    if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+      die(`cannot install shim at ${destCmd}: existing entry is not a regular file`);
+    }
+    const existing = readFileSync(destCmd, "utf8");
+    if (existing === content) return;
+    const backup = `${destCmd}.bak.${randomBytes(4).toString("hex")}`;
+    renameWithWinRetry(destCmd, backup);
+    console.log(`backed up ${destCmd} -> ${backup}`);
   }
-  writeFileSync(destCmd, content, { encoding: "utf8" });
+  const tmp = `${destCmd}.tmp.${randomBytes(6).toString("hex")}`;
+  try {
+    writeFileSync(tmp, content, { encoding: "utf8", flag: "wx" });
+    renameWithWinRetry(tmp, destCmd);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch {}
+    throw error;
+  }
 }
 
 function checkLegacyOpenCodeArtifacts(): void {

@@ -146,7 +146,7 @@ export function cleanGitEnv(): NodeJS.ProcessEnv {
 export function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): { status: number; stdout: Buffer; stderr: string; timedOut?: boolean } {
   const dir = resolve(gitDir);
   const timeout = opts.timeoutMs === undefined ? undefined : Math.max(1, Math.floor(opts.timeoutMs));
-  const r = spawnSync("git", [`--git-dir=${dir}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...args], {
+  const r = spawnSync("git", [`--git-dir=${dir}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...args], {
     cwd: opts.cwd ?? dirname(dir),
     env: { ...cleanGitEnv(), ...opts.env },
     input: opts.input,

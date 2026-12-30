@@ -372,7 +372,7 @@ export function removeRun(path: string, keepRoot = false): string[] {
 
 function sourceTop(dir: string, deadlineMs?: number): string | null {
   const timeout = remainingMs(deadlineMs);
-  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
+  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), "rev-parse", "--show-toplevel"], {
     cwd: dir,
     env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
     encoding: "utf8",
@@ -393,7 +393,7 @@ function sourceTop(dir: string, deadlineMs?: number): string | null {
 
 function userExclude(top: string, deadlineMs?: number): Buffer {
   const timeout = remainingMs(deadlineMs);
-  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
     cwd: top,
     env: cleanGitEnv(),
     encoding: "utf8",
@@ -425,7 +425,7 @@ function mustGit(gitDir: string, args: string[], deadlineMs?: number): void {
 
 function gitAt(cwd: string, args: string[], deadlineMs?: number) {
   const timeout = remainingMs(deadlineMs);
-  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
+  const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...args], {
     cwd,
     env: cleanGitEnv(),
     encoding: "utf8",

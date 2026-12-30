@@ -264,7 +264,7 @@ export function truncateUtf8(text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES, not
 }
 
 export function hasGitComponent(relPath: string): boolean {
-  return relPath.split(/[\\/]/).some((seg) => seg !== "" && fold(seg) === ".git");
+  return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && fold(seg) === ".git");
 }
 
 const ALLOWED_DOTENV_TEMPLATES = new Set([
@@ -310,7 +310,7 @@ function isProjectSecretSegment(seg: string): boolean {
 }
 
 export function isProjectSecretPath(relPath: string): boolean {
-  return relPath.split(/[\\/]/).some((seg) => seg !== "" && isProjectSecretSegment(seg));
+  return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && isProjectSecretSegment(seg));
 }
 
 export function projectSecretBlockedMessage(displayPath: string): string {
