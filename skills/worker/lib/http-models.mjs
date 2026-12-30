@@ -177,10 +177,10 @@ async function fetchModelsJson(url, headers, tc, redact, readBoundedText) {
 }
 export async function probeModelsImpl(opts, deps) {
     const apiKey = opts.apiKey ?? "";
-    const keyRedact = apiKey === "" ? null : buildRedactor([apiKey]);
+    const keyRedact = buildRedactor(apiKey === "" ? [] : [apiKey]);
     const redact = (text) => {
         const first = opts.redact ? opts.redact(text) : text;
-        return keyRedact !== null ? keyRedact(first) : first;
+        return keyRedact(first);
     };
     let parsedEndpoint;
     try {

@@ -242,10 +242,10 @@ async function fetchModelsJson(
 
 export async function probeModelsImpl(opts: ProbeModelsOptions, deps: ProbeModelsDeps): Promise<ProbeModelsResult> {
   const apiKey = opts.apiKey ?? "";
-  const keyRedact = apiKey === "" ? null : buildRedactor([apiKey]);
+  const keyRedact = buildRedactor(apiKey === "" ? [] : [apiKey]);
   const redact = (text: string): string => {
     const first = opts.redact ? opts.redact(text) : text;
-    return keyRedact !== null ? keyRedact(first) : first;
+    return keyRedact(first);
   };
   let parsedEndpoint: ProbeEndpointRef;
   try {

@@ -834,6 +834,14 @@ test("buildRedactor redacts high-confidence credential patterns", () => {
   for (const redactor of redactors) {
     assert.equal(redactor("Bearer abcdefghijklmnop1234"), "Bearer [REDACTED]");
     assert.equal(redactor("Bearer [REDACTED]"), "Bearer [REDACTED]");
+    for (const prose of [
+      "Bearer authentication failed",
+      "Bearer credentials invalid",
+      "Bearer authorization header missing",
+    ]) {
+      assert.equal(redactor(prose), prose);
+    }
+    assert.equal(redactor("Bearer abcdefghijklmnop1234"), "Bearer [REDACTED]");
     for (const { input, secret } of credentialCases) {
       const output = redactor(input);
       assert.ok(output.includes("[REDACTED]"), `expected redaction marker for ${input}`);
@@ -845,7 +853,28 @@ test("buildRedactor redacts high-confidence credential patterns", () => {
     for (const benign of benignStrings) {
       assert.equal(redactor(benign), benign);
     }
+    assert.equal(redactor("AKIAIOSFODNN7EXAMPLEa"), "AKIAIOSFODNN7EXAMPLEa");
+    const crossBlockInput = [
+      "-----BEGIN PRIVATE KEY-----",
+      "keep line one",
+      "keep line two",
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "SECRET_BODY",
+      "-----END RSA PRIVATE KEY-----",
+      "tail",
+    ].join("\n");
+    const crossBlockOutput = redactor(crossBlockInput);
+    assert.ok(crossBlockOutput.includes("keep line one"), "expected intervening line to be preserved");
+    assert.ok(crossBlockOutput.includes("keep line two"), "expected intervening line to be preserved");
+    assert.ok(crossBlockOutput.includes("tail"), "expected trailing line to be preserved");
+    assert.ok(!crossBlockOutput.includes("SECRET_BODY"), "expected PEM body to be redacted");
+    assert.ok(crossBlockOutput.includes("[REDACTED]"), "expected redaction marker for PEM block");
   }
+  const redosStart = performance.now();
+  const redosOutput = buildRedactor([])("-----BEGIN PRIVATE KEY-----\n".repeat(20000));
+  const redosElapsed = performance.now() - redosStart;
+  assert.equal(redosOutput, "-----BEGIN PRIVATE KEY-----\n".repeat(20000));
+  assert.ok(redosElapsed < 200, `expected ReDoS guard input to finish under 200 ms, took ${redosElapsed} ms`);
   const explicit = buildRedactor(["my-explicit-secret"])("value my-explicit-secret end");
   assert.ok(explicit.includes("[REDACTED]"), "expected explicit secret to be masked");
   assert.ok(!explicit.includes("my-explicit-secret"), "expected explicit secret to be removed");

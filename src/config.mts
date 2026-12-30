@@ -1149,18 +1149,19 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const BEARER_TOKEN_RE = /\b(Bearer[ \t]+)[A-Za-z0-9._\-+/=]{8,}/gi;
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:(?!-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----)[\s\S])*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g;
+const BEARER_PROSE_WORDS = new Set(["authentication", "authorization", "credentials", "verification", "validation", "middleware", "challenge"]);
+const BEARER_TOKEN_RE = /\b(Bearer[ \t]+)([A-Za-z0-9._\-+/=]{8,})/gi;
 const SK_TOKEN_RE = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}/g;
 const FW_TOKEN_RE = /(?<![A-Za-z0-9_-])fw_[A-Za-z0-9_-]{16,}/g;
 const GH_TOKEN_RE = /(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{20,}/g;
 const GH_PAT_RE = /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}/g;
-const AWS_KEY_RE = /(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![0-9A-Z])/g;
+const AWS_KEY_RE = /(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_-])/g;
 
 function redactCredentialPatterns(text: string): string {
   return text
     .replace(PEM_PRIVATE_KEY_RE, "[REDACTED]")
-    .replace(BEARER_TOKEN_RE, (_m, p: string) => `${p}[REDACTED]`)
+    .replace(BEARER_TOKEN_RE, (m, p: string, token: string) => (BEARER_PROSE_WORDS.has(token.toLowerCase()) ? m : `${p}[REDACTED]`))
     .replace(SK_TOKEN_RE, "[REDACTED]")
     .replace(FW_TOKEN_RE, "[REDACTED]")
     .replace(GH_TOKEN_RE, "[REDACTED]")
