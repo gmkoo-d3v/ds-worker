@@ -438,16 +438,52 @@ function gitAt(cwd: string, args: string[], deadlineMs?: number) {
 }
 
 function workGit(source: string, run: string, work: string, deadlineMs?: number): void {
-  const detached = gitAt(source, ["symbolic-ref", "-q", "HEAD"], deadlineMs).status !== 0;
+  const symRes = gitAt(source, ["symbolic-ref", "-q", "HEAD"], deadlineMs);
+  const detached = symRes.status !== 0;
+  const symRef = detached ? "" : (symRes.stdout ?? "").trim();
   const headSha = detached ? (gitAt(source, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
   const clone = join(run, "clone");
-  const r = gitAt(run, ["clone", "--quiet", "--no-local", "--no-checkout", "--", source, clone], deadlineMs);
-  if (r.status !== 0) {
-    const errMsg = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
-    if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
-      throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+  if (IS_WIN32) {
+    mkdirSync(clone, { recursive: true, mode: 0o700 });
+    const initRes = gitAt(clone, ["init", "-q"], deadlineMs);
+    if (initRes.status !== 0) {
+      throw new Error(`git init failed: ${`${initRes.stderr ?? ""}${initRes.error?.message ?? ""}`.trim()}`);
     }
-    throw new Error(`git clone failed: ${errMsg}`);
+    const remRes = gitAt(clone, ["remote", "add", "origin", source], deadlineMs);
+    if (remRes.status !== 0) {
+      throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
+    }
+    const fileUrl = `file:///${source.replace(/\\/g, "/")}`;
+    const hasBranches = (gitAt(source, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
+    if (hasBranches) {
+      const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
+      if (fetchRes.status !== 0) {
+        const errMsg = `${fetchRes.stderr ?? ""}${fetchRes.error?.message ?? ""}`.trim();
+        if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
+          throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+        }
+        throw new Error(`git fetch failed: ${errMsg}`);
+      }
+    }
+    if (symRef !== "") {
+      const branchName = symRef.replace(/^refs\/heads\//, "");
+      const remoteRef = `refs/remotes/origin/${branchName}`;
+      if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
+        const u1 = gitAt(clone, ["update-ref", symRef, remoteRef], deadlineMs);
+        if (u1.status !== 0) throw new Error(`git update-ref failed: ${(u1.stderr ?? "").trim()}`);
+      }
+      const u2 = gitAt(clone, ["symbolic-ref", "HEAD", symRef], deadlineMs);
+      if (u2.status !== 0) throw new Error(`git symbolic-ref failed: ${(u2.stderr ?? "").trim()}`);
+    }
+  } else {
+    const r = gitAt(run, ["clone", "--quiet", "--no-local", "--no-checkout", "--", source, clone], deadlineMs);
+    if (r.status !== 0) {
+      const errMsg = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
+      if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
+        throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+      }
+      throw new Error(`git clone failed: ${errMsg}`);
+    }
   }
   const mode = statSync(work).mode & 0o7777;
   chmodSync(work, mode | 0o700);
@@ -456,9 +492,24 @@ function workGit(source: string, run: string, work: string, deadlineMs?: number)
   rmdirSync(clone);
   const gitDir = join(work, ".git");
   const tree = `--work-tree=${work}`;
-  mustGit(gitDir, [tree, "config", "remote.origin.pushurl", NO_PUSH], deadlineMs);
+  const runWorkGit = (args: string[]): { status: number; stdout: string; stderr: string } => {
+    if (IS_WIN32) {
+      const r = gitAt(work, args, deadlineMs);
+      return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
+    }
+    return git(gitDir, [tree, ...args], { timeoutMs: remainingMs(deadlineMs) });
+  };
+  const mustWorkGit = (args: string[]): void => {
+    if (IS_WIN32) {
+      const r = gitAt(work, args, deadlineMs);
+      if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${`${r.stderr ?? ""}${r.error ? r.error.message : ""}`.trim()}`);
+      return;
+    }
+    mustGit(gitDir, [tree, ...args], deadlineMs);
+  };
+  mustWorkGit(["config", "remote.origin.pushurl", NO_PUSH]);
   for (const key of ["remote.origin.promisor", "remote.origin.partialclonefilter", "extensions.partialclone"]) {
-    git(gitDir, ["config", "--unset-all", key], { timeoutMs: remainingMs(deadlineMs) });
+    runWorkGit(["config", "--unset-all", key]);
   }
   const alternatesPath = join(gitDir, "objects", "info", "alternates");
   let alternates = "";
@@ -471,17 +522,22 @@ function workGit(source: string, run: string, work: string, deadlineMs?: number)
     throw new RepoRefusalError("cloned work/.git unexpectedly retains external alternates");
   }
   if (headSha !== "") {
-    if (git(gitDir, ["cat-file", "-e", `${headSha}^{commit}`], { timeoutMs: remainingMs(deadlineMs) }).status !== 0) {
-      mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
+    if (runWorkGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
+      if (IS_WIN32) {
+        const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", `file:///${source.replace(/\\/g, "/")}`, headSha], deadlineMs);
+        if (f.status !== 0) throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
+      } else {
+        mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
+      }
     }
-    mustGit(gitDir, [tree, "update-ref", "--no-deref", "HEAD", headSha], deadlineMs);
+    mustWorkGit(["update-ref", "--no-deref", "HEAD", headSha]);
   }
-  if (git(gitDir, [tree, "rev-parse", "--verify", "-q", "HEAD^{commit}"], { timeoutMs: remainingMs(deadlineMs) }).status === 0) {
-    const revCheck = git(gitDir, ["rev-list", "--objects", "--missing=print", "HEAD"], { timeoutMs: remainingMs(deadlineMs) });
+  if (runWorkGit(["rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0) {
+    const revCheck = runWorkGit(["rev-list", "--objects", "--missing=print", "HEAD"]);
     if (revCheck.status !== 0 || revCheck.stdout.split("\n").some((line) => line.startsWith("?"))) {
       throw new RepoRefusalError("repository has missing offline/promisor objects; cannot run self-contained copy");
     }
-    mustGit(gitDir, [tree, "read-tree", "HEAD"], deadlineMs);
+    mustWorkGit(["read-tree", "HEAD"]);
   }
 }
 

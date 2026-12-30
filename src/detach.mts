@@ -1437,43 +1437,57 @@ export async function runWait(
         return 1;
       }
 
+      const refreshCached = (insp: Extract<RunInspection, { state: "running" }>): Extract<RunInspection, { state: "running" }> => {
+        if (cachedResult === null) return insp;
+        const { stderrLog, lines, lastProgress } = readStderrLines(runDir, insp.meta, redact);
+        return {
+          ...insp,
+          elapsedSec: computeElapsedSec(insp.startedAt, Date.now()),
+          stderrLog,
+          stderrTail: lines,
+          lastProgress,
+        };
+      };
+
       if (waitAbort.signal.aborted) {
+        const cur = refreshCached(inspection);
         if (json) {
           out.write(formatJsonRedacted({
             schema_version: 2,
-            run: inspection.run,
+            run: cur.run,
             state: "running",
             wait_cancelled: true,
-            pid: inspection.pid,
-            elapsed_sec: inspection.elapsedSec,
-            last_progress: inspection.lastProgress,
+            pid: cur.pid,
+            elapsed_sec: cur.elapsedSec,
+            last_progress: cur.lastProgress,
             exit: 130,
           }, redact));
         } else {
-          err.write(`ds-worker: wait cancelled (detached run ${inspection.run} pid=${inspection.pid} is still running)\n`);
+          err.write(`ds-worker: wait cancelled (detached run ${cur.run} pid=${cur.pid} is still running)\n`);
         }
         return 130;
       }
 
       const remaining = deadlineMs - Date.now();
       if (remaining <= 0) {
+        const cur = refreshCached(inspection);
         if (json) {
           out.write(formatJsonRedacted({
             schema_version: 2,
-            run: inspection.run,
+            run: cur.run,
             state: "running",
-            role: inspection.role,
-            pid: inspection.pid,
-            elapsed_sec: inspection.elapsedSec,
-            last_progress: inspection.lastProgress,
-            stderr_tail: inspection.stderrTail,
-            stderr_log: inspection.stderrLog,
-            result_path: inspection.resultPath,
+            role: cur.role,
+            pid: cur.pid,
+            elapsed_sec: cur.elapsedSec,
+            last_progress: cur.lastProgress,
+            stderr_tail: cur.stderrTail,
+            stderr_log: cur.stderrLog,
+            result_path: cur.resultPath,
           }, redact));
         } else {
-          const elapsed = inspection.elapsedSec === null ? "?" : `${inspection.elapsedSec}s`;
-          const progressSuffix = inspection.lastProgress !== null ? ` | ${inspection.lastProgress}` : "";
-          out.write(redact(`run=${inspection.run} state=running pid=${inspection.pid} elapsed=${elapsed}${progressSuffix}\n`));
+          const elapsed = cur.elapsedSec === null ? "?" : `${cur.elapsedSec}s`;
+          const progressSuffix = cur.lastProgress !== null ? ` | ${cur.lastProgress}` : "";
+          out.write(redact(`run=${cur.run} state=running pid=${cur.pid} elapsed=${elapsed}${progressSuffix}\n`));
         }
         return STILL_RUNNING_EXIT;
       }

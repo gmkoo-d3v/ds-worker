@@ -7,11 +7,12 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   rmdirSync,
   openSync,
   readFileSync,
   realpathSync,
-  renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -664,6 +665,7 @@ const WIN32_JOB_RUNNER_CS = [
   "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);",
   "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);",
   "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);",
   "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength, out uint lpReturnLength);",
   "  [DllImport(\"kernel32.dll\", SetLastError = true)] private static extern IntPtr GetStdHandle(int nStdHandle);",
   "  [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, ref SECURITY_ATTRIBUTES lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);",
@@ -719,7 +721,7 @@ const WIN32_JOB_RUNNER_CS = [
   "      PROCESS_INFORMATION pi;",
   "      if (!CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, Environment.CurrentDirectory, ref si, out pi)) { spawnError = Marshal.GetLastWin32Error(); WriteStatus(statusPath, 127, true, survivors, spawnError); return 127; }",
   "      try {",
-  "        if (!AssignProcessToJobObject(hJob, pi.hProcess)) { spawnError = Marshal.GetLastWin32Error(); TerminateJobObject(hJob, 1); WriteStatus(statusPath, 127, true, survivors, spawnError); return 127; }",
+  "        if (!AssignProcessToJobObject(hJob, pi.hProcess)) { spawnError = Marshal.GetLastWin32Error(); TerminateProcess(pi.hProcess, 1); TerminateJobObject(hJob, 1); WriteStatus(statusPath, 127, true, survivors, spawnError); return 127; }",
   "        ResumeThread(pi.hThread);",
   "        uint wr = WaitForSingleObject(pi.hProcess, INFINITE);",
   "        uint exitCode = 1; if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, out exitCode);",
@@ -734,17 +736,28 @@ const WIN32_JOB_RUNNER_CS = [
   "}",
 ].join("\n");
 
-let cachedWin32JobRunnerExe: string | null = null;
+let sessionWin32JobRunner: { dir: string; exePath: string; sha256: string } | null = null;
+let sessionWin32JobRunnerExitRegistered = false;
+
+function verifyWin32JobRunnerCache(entry: { dir: string; exePath: string; sha256: string }): boolean {
+  try {
+    const st = lstatSync(entry.exePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return false;
+    const digest = createHash("sha256").update(readFileSync(entry.exePath)).digest("hex");
+    return digest === entry.sha256;
+  } catch {
+    return false;
+  }
+}
 
 function ensureWin32JobRunnerExe(): string {
-  if (cachedWin32JobRunnerExe !== null && existsSync(cachedWin32JobRunnerExe)) {
-    return cachedWin32JobRunnerExe;
-  }
-  const hash = createHash("sha256").update(WIN32_JOB_RUNNER_CS).digest("hex").slice(0, 12);
-  const targetExe = join(tmpdir(), `ds-win-job-runner-${hash}.exe`);
-  if (existsSync(targetExe)) {
-    cachedWin32JobRunnerExe = targetExe;
-    return targetExe;
+  if (sessionWin32JobRunner !== null) {
+    if (verifyWin32JobRunnerCache(sessionWin32JobRunner)) {
+      return sessionWin32JobRunner.exePath;
+    }
+    const staleDir = sessionWin32JobRunner.dir;
+    sessionWin32JobRunner = null;
+    try { rmSync(staleDir, { recursive: true, force: true }); } catch {}
   }
   const winDir = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
   const cscCandidates = [
@@ -755,29 +768,43 @@ function ensureWin32JobRunnerExe(): string {
   if (!cscExe) {
     throw new Error("csc.exe not found for Win32 Job Object runner");
   }
-  const uniq = `${process.pid}-${randomBytes(4).toString("hex")}`;
-  const csTmp = join(tmpdir(), `ds-win-job-runner-${hash}-${uniq}.cs`);
-  const exeTmp = join(tmpdir(), `ds-win-job-runner-${hash}-${uniq}.exe`);
+  const dir = mkdtempSync(join(tmpdir(), "ds-win-job-"));
+  const csPath = join(dir, `runner-${randomBytes(8).toString("hex")}.cs`);
+  const exePath = join(dir, `runner-${randomBytes(12).toString("hex")}.exe`);
+  let compiled = false;
   try {
-    writeFileSync(csTmp, WIN32_JOB_RUNNER_CS, "utf8");
-    const res = spawnSync(cscExe, ["/nologo", "/optimize+", `/out:${exeTmp}`, csTmp], {
+    writeFileSync(csPath, WIN32_JOB_RUNNER_CS, "utf8");
+    const res = spawnSync(cscExe, ["/nologo", "/optimize+", `/out:${exePath}`, csPath], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 20_000,
     });
-    if (res.status !== 0 || !existsSync(exeTmp)) {
+    if (res.status !== 0 || !existsSync(exePath)) {
       throw new Error(`csc.exe failed (${res.status}): ${(res.stderr || res.stdout || "").trim()}`);
     }
-    try {
-      renameSync(exeTmp, targetExe);
-    } catch {
-      if (!existsSync(targetExe)) throw new Error("failed to install compiled Win32 Job Object runner");
+    const st = lstatSync(exePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0) {
+      throw new Error("compiled Win32 Job Object runner failed integrity check");
     }
-    cachedWin32JobRunnerExe = targetExe;
-    return targetExe;
+    const sha256 = createHash("sha256").update(readFileSync(exePath)).digest("hex");
+    sessionWin32JobRunner = { dir, exePath, sha256 };
+    if (!sessionWin32JobRunnerExitRegistered) {
+      sessionWin32JobRunnerExitRegistered = true;
+      process.once("exit", () => {
+        const cur = sessionWin32JobRunner;
+        sessionWin32JobRunner = null;
+        if (cur !== null) {
+          try { rmSync(cur.dir, { recursive: true, force: true }); } catch {}
+        }
+      });
+    }
+    compiled = true;
+    return exePath;
   } finally {
-    try { unlinkSync(csTmp); } catch {}
-    if (existsSync(exeTmp)) try { unlinkSync(exeTmp); } catch {}
+    try { unlinkSync(csPath); } catch {}
+    if (!compiled) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
   }
 }
 

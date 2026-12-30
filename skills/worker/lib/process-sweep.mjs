@@ -243,7 +243,7 @@ export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
                             if (row.pid <= 1 || row.pid === process.pid || row.ppid !== leader)
                                 continue;
                             const childNum = Number(row.started);
-                            if (row.started !== "" && Number.isFinite(childNum) && childNum >= expNum && childNum < curNum) {
+                            if (row.started !== "" && Number.isFinite(childNum) && childNum >= (isFloor ? expNum - 32 : expNum) && childNum < curNum) {
                                 marked.add(row.pid);
                                 ancestors.add(row.pid);
                             }

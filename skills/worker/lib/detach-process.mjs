@@ -413,8 +413,9 @@ function readWin32ProcessInfo(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) {
         return { ok: false, missing: true, reason: "dead" };
     }
-    const psCmd = `$c=(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine; if($null -ne $c){[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))}`;
-    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psCmd], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    const psCmd = `try { $c=([wmi]"Win32_Process.Handle='${pid}'").CommandLine; if($null -ne $c){[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))} } catch {}`;
+    const encoded = Buffer.from(psCmd, "utf16le").toString("base64");
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { encoding: "utf8", timeout: 3000, windowsHide: true });
     if (res.error !== undefined || res.status !== 0 || typeof res.stdout !== "string") {
         if (!isPidAlive(pid))
             return { ok: false, missing: true, reason: "dead" };

@@ -195,8 +195,8 @@ export function linkRisk(path: string, target: Buffer): LinkRisk {
   const text = target.toString("utf8");
   const validUtf8 = Buffer.from(text, "utf8").equals(target);
   const rawParts = text.split(/[\\/]/);
-  const normSeg = (part: string): string => part.split(":")[0]!.replace(/[. ]+$/, "");
-  if (rawParts.some((part) => fold(normSeg(part)) === ".git")) return "refuse";
+  const normSeg = (part: string, idx: number): string => (idx === 0 ? part.replace(/^[A-Za-z]:/, "") : part).split(":")[0]!.replace(/[. ]+$/, "");
+  if (rawParts.some((part, idx) => fold(normSeg(part, idx)) === ".git")) return "refuse";
   if (
     !validUtf8
     || text.startsWith("/")
@@ -208,8 +208,8 @@ export function linkRisk(path: string, target: Buffer): LinkRisk {
   ) {
     return "flag";
   }
-  if (rawParts.some((part) => {
-    const f = fold(normSeg(part));
+  if (rawParts.some((part, idx) => {
+    const f = fold(normSeg(part, idx));
     return f.startsWith(".git") || FLAGGED_DIRS.has(f);
   })) return "flag";
   const stack = path.includes("/") ? path.split("/").slice(0, -1) : [];
@@ -222,8 +222,8 @@ export function linkRisk(path: string, target: Buffer): LinkRisk {
       stack.push(part);
     }
   }
-  return stack.some((part) => {
-    const f = fold(normSeg(part));
+  return stack.some((part, idx) => {
+    const f = fold(normSeg(part, idx));
     return f.startsWith(".git") || FLAGGED_DIRS.has(f);
   }) ? "flag" : "ok";
 }

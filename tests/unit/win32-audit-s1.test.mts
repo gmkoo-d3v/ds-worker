@@ -1,7 +1,7 @@
 import "./isolated-env.mts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -379,6 +379,145 @@ test("L3 (win32): ds-worker ui does not crash with unhandled error event when ru
   } finally {
     try { child.kill("SIGKILL"); } catch {}
     await new Promise<void>((res) => child.once("close", () => res()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R2-H1 (win32): per-process Job Object runner ignores pre-planted tmpdir decoy and recompiles on mid-session tampering", { skip: process.platform !== "win32" }, async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-r2-h1-")));
+  const work = join(root, "work");
+  const run = join(root, "run");
+  const tmp = join(root, "tmp");
+  const fakeHome = join(root, "home");
+  mkdirSync(work, { recursive: true });
+  mkdirSync(run, { recursive: true });
+  mkdirSync(tmp, { recursive: true });
+  mkdirSync(fakeHome, { recursive: true });
+  const decoyExe = join(tmpdir(), "ds-win-job-runner-decoy.exe");
+  writeFileSync(decoyExe, "");
+  const beforeDirs = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-win-job-") && !n.endsWith(".exe")));
+  try {
+    const ctx = { role: "worker" as const, rootDir: work, cwd: work, runDir: run, tmpDir: tmp, fakeHome, stateDir: root, sandbox: "off" as const, cancel: new AbortController().signal, redact: (s: string) => s };
+    const r1 = await runBashInHands(ctx, "echo r2h1-pass-1");
+    assert.equal(r1.ok, true);
+    assert.equal(r1.output.includes("r2h1-pass-1"), true);
+    const afterDirs1 = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-win-job-") && !n.endsWith(".exe"));
+    const candidateDirs = afterDirs1.filter((n) => !beforeDirs.has(n));
+    const targetDirs = candidateDirs.length > 0 ? candidateDirs : afterDirs1;
+    assert.ok(targetDirs.length > 0);
+    for (const d of targetDirs) {
+      const fullDir = join(tmpdir(), d);
+      for (const f of readdirSync(fullDir)) {
+        if (f.endsWith(".exe")) writeFileSync(join(fullDir, f), "POISONED_RUNNER_BYTES");
+      }
+    }
+    const r2 = await runBashInHands(ctx, "echo r2h1-pass-2");
+    assert.equal(r2.ok, true);
+    assert.equal(r2.output.includes("r2h1-pass-2"), true);
+    const afterDirs2 = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-win-job-") && !n.endsWith(".exe"));
+    assert.equal(afterDirs2.some((n) => !afterDirs1.includes(n)), true);
+  } finally {
+    rmSync(decoyExe, { force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R2-M1: linkRisk refuses Windows drive-relative .git targets", () => {
+  assert.equal(linkRisk("a/link", Buffer.from("C:.git")), "refuse");
+  assert.equal(linkRisk("a/link", Buffer.from("C:.git\\hooks")), "refuse");
+  assert.equal(linkRisk("a/link", Buffer.from("C:.git/hooks")), "refuse");
+  assert.equal(linkRisk("a/link", Buffer.from("C:.git::$INDEX_ALLOCATION")), "refuse");
+});
+
+test("R2-M2 (win32): prepareRun succeeds when DS_STATE_DIR length is >= 185 chars", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-r2-m2-")));
+  const repo = join(root, "repo");
+  mkdirSync(repo, { recursive: true });
+  try {
+    writeFileSync(join(repo, "a.txt"), "r2m2\n");
+    execFileSync("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["config", "user.email", "r2m2@test.invalid"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["config", "user.name", "r2m2"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["add", "a.txt"], { cwd: repo, windowsHide: true });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, windowsHide: true });
+    const need = Math.max(10, 190 - root.length - 2);
+    const s1 = "a".repeat(Math.floor(need / 2));
+    const s2 = "b".repeat(need - s1.length);
+    const deepState = join(root, s1, s2);
+    mkdirSync(deepState, { recursive: true });
+    assert.ok(deepState.length >= 185);
+    const prep = prepareRun(deepState, repo, []);
+    try {
+      assert.equal(readFileSync(join(prep.work, "a.txt"), "utf8"), "r2m2\n");
+      const pushUrl = execFileSync("git", ["config", "--get", "remote.origin.pushurl"], { cwd: prep.work, encoding: "utf8", windowsHide: true }).trim();
+      assert.equal(pushUrl, "file:////./NUL/ds-worker-copy");
+    } finally {
+      removeRun(prep.run);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R2-L1 (win32): ds-worker wait --timeout 3 refreshes stderr_tail appended at 800ms before exit 7", { skip: process.platform !== "win32" }, async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-r2-l1-")));
+  const stateDir = join(root, "state");
+  const cfgPath = join(root, "config");
+  mkdirSync(stateDir, { recursive: true });
+  const dsWorkerBin = join(findRepoRoot(), "skills", "worker", "lib", "ds-worker.mjs");
+  const openRes: Array<{ end: () => void }> = [];
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    openRes.push(res);
+  });
+  await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DS_STATE_DIR: stateDir,
+    DS_CONFIG: cfgPath,
+    DS_CONTEXT_WINDOW: "32000",
+    TEST_R2L1_KEY: "dummy-r2l1-key",
+  };
+  let runId = "";
+  try {
+    const startRes = spawnSync(
+      process.execPath,
+      [dsWorkerBin, "direct", "--detach", "--json", "--endpoint", `http://127.0.0.1:${port}/v1`, "--model", "r2l1-model", "--api-key-env", "TEST_R2L1_KEY", "hello"],
+      { env, encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(startRes.status, 0, startRes.stderr);
+    const parsedStart = JSON.parse(startRes.stdout) as { run: string };
+    runId = parsedStart.run;
+    const runDir = join(stateDir, "runs", runId);
+    const waitProc = spawn(
+      process.execPath,
+      [dsWorkerBin, "wait", runId, "--timeout", "3", "--poll-ms", "100", "--json"],
+      { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+    );
+    let waitOut = "";
+    waitProc.stdout?.on("data", (d) => { waitOut += d.toString("utf8"); });
+    const appendTimer = setTimeout(() => {
+      const targetErr = existsSync(join(runDir, "detached.stderr.log"))
+        ? join(runDir, "detached.stderr.log")
+        : join(runDir, "stderr.log");
+      try { appendFileSync(targetErr, "PROGRESS_MARKER_AT_800MS\n", "utf8"); } catch {}
+    }, 800);
+    const exitCode = await new Promise<number>((res) => waitProc.once("close", (c) => res(c ?? 1)));
+    clearTimeout(appendTimer);
+    assert.equal(exitCode, 7, waitOut);
+    const waitJson = JSON.parse(waitOut) as { stderr_tail?: string[]; last_progress?: string | null };
+    assert.equal(Array.isArray(waitJson.stderr_tail) && waitJson.stderr_tail.some((l) => l.includes("PROGRESS_MARKER_AT_800MS")), true);
+    assert.equal(typeof waitJson.last_progress === "string" && waitJson.last_progress.includes("PROGRESS_MARKER_AT_800MS"), true);
+  } finally {
+    if (runId !== "") {
+      spawnSync(process.execPath, [dsWorkerBin, "cancel", runId, "--json"], { env, encoding: "utf8", windowsHide: true });
+    }
+    for (const r of openRes) {
+      try { r.end(); } catch {}
+    }
+    await new Promise<void>((res) => server.close(() => res()));
     rmSync(root, { recursive: true, force: true });
   }
 });

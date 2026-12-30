@@ -450,7 +450,7 @@ test("end-to-end --detach, heartbeat, status, wait --timeout (exit 7), and compl
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done!" }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } })}\n\n`);
         res.end("data: [DONE]\n\n");
-      }, 2800);
+      }, process.platform === "win32" ? 6000 : 2800);
       res.once("close", () => clearTimeout(timer));
       return;
     }

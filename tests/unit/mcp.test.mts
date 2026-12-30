@@ -933,11 +933,12 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
   }
 
   // 2. Detached ds_run + ds_status + ds_wait(timeout=1 -> running, isError=false) + ds_wait(timeout=0 -> done)
+  const delayTag = process.platform === "win32" ? "DELAY:8000" : "DELAY:3500";
   client.send({
     jsonrpc: "2.0",
     id: "det-launch",
     method: "tools/call",
-    params: { name: "ds_run", arguments: { role: "direct", prompt: "DELAY:3500", detach: true } },
+    params: { name: "ds_run", arguments: { role: "direct", prompt: delayTag, detach: true } },
   });
   const detLaunch = JSON.parse(((await client.waitForId("det-launch")).result as { content: Array<{ text: string }> }).content[0]!.text) as {
     detached: boolean;
@@ -960,7 +961,7 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
   client.send({ jsonrpc: "2.0", id: "det-w2", method: "tools/call", params: { name: "ds_wait", arguments: { run: detLaunch.run } } });
   const detW2Res = (await client.waitForId("det-w2", 15_000)).result as { isError: boolean; content: Array<{ text: string }> };
   assert.equal(detW2Res.isError, false);
-  assert.equal(JSON.parse(detW2Res.content[0]!.text).text, "DONE_DELAY:3500");
+  assert.equal(JSON.parse(detW2Res.content[0]!.text).text, `DONE_${delayTag}`);
 
   // 3. Critic with fail_on_verdict returns isError=true + verdict JSON
   client.send({

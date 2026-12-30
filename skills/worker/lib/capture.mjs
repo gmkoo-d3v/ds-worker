@@ -174,8 +174,8 @@ export function linkRisk(path, target) {
     const text = target.toString("utf8");
     const validUtf8 = Buffer.from(text, "utf8").equals(target);
     const rawParts = text.split(/[\\/]/);
-    const normSeg = (part) => part.split(":")[0].replace(/[. ]+$/, "");
-    if (rawParts.some((part) => fold(normSeg(part)) === ".git"))
+    const normSeg = (part, idx) => (idx === 0 ? part.replace(/^[A-Za-z]:/, "") : part).split(":")[0].replace(/[. ]+$/, "");
+    if (rawParts.some((part, idx) => fold(normSeg(part, idx)) === ".git"))
         return "refuse";
     if (!validUtf8
         || text.startsWith("/")
@@ -186,8 +186,8 @@ export function linkRisk(path, target) {
         || text.includes("\\")) {
         return "flag";
     }
-    if (rawParts.some((part) => {
-        const f = fold(normSeg(part));
+    if (rawParts.some((part, idx) => {
+        const f = fold(normSeg(part, idx));
         return f.startsWith(".git") || FLAGGED_DIRS.has(f);
     }))
         return "flag";
@@ -204,8 +204,8 @@ export function linkRisk(path, target) {
             stack.push(part);
         }
     }
-    return stack.some((part) => {
-        const f = fold(normSeg(part));
+    return stack.some((part, idx) => {
+        const f = fold(normSeg(part, idx));
         return f.startsWith(".git") || FLAGGED_DIRS.has(f);
     }) ? "flag" : "ok";
 }
