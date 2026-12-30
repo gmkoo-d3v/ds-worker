@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -428,78 +428,9 @@ function win32GitCwdArgs(dir, args) {
     }
     return { cwd: dir, args };
 }
-const WIN32_UNC_GIT_META_ITEMS = ["HEAD", "config", "refs", "packed-refs", "objects", "shallow", "info"];
-function copyMetaTreeNoFollow(src, dst) {
-    const st = lstatSync(src, { throwIfNoEntry: false });
-    if (st === undefined || st.isSymbolicLink())
-        return;
-    if (st.isFile()) {
-        mkdirSync(dirname(dst), { recursive: true });
-        copyFileSync(src, dst);
-        return;
-    }
-    if (st.isDirectory()) {
-        mkdirSync(dst, { recursive: true });
-        for (const entry of readdirSync(src, { withFileTypes: true })) {
-            if (entry.isSymbolicLink())
-                continue;
-            copyMetaTreeNoFollow(join(src, entry.name), join(dst, entry.name));
-        }
-    }
-}
-function stageWin32UncGitMeta(source) {
-    const gitDir = resolveWin32GitDir(source);
-    if (gitDir === null)
-        return null;
-    let commonDir = gitDir;
-    try {
-        const rawCommon = readFileSync(join(gitDir, "commondir"), "utf8").trim();
-        if (rawCommon !== "")
-            commonDir = resolve(gitDir, rawCommon);
-    }
-    catch (error) {
-        if (!absent(error))
-            throw error;
-    }
-    const tmpDir = mkdtempSync(join(tmpdir(), "ds-src-"));
-    try {
-        const stagedGit = join(tmpDir, ".git");
-        mkdirSync(stagedGit, { recursive: true });
-        if (commonDir !== gitDir) {
-            for (const item of WIN32_UNC_GIT_META_ITEMS) {
-                copyMetaTreeNoFollow(join(commonDir, item), join(stagedGit, item));
-            }
-        }
-        for (const item of WIN32_UNC_GIT_META_ITEMS) {
-            copyMetaTreeNoFollow(join(gitDir, item), join(stagedGit, item));
-        }
-        return tmpDir;
-    }
-    catch (error) {
-        try {
-            rmSync(tmpDir, { recursive: true, force: true });
-        }
-        catch { }
-        throw error;
-    }
-}
 function withWin32ShortSource(source, fn) {
-    if (!IS_WIN32 || source.length < 248) {
+    if (!IS_WIN32 || source.length < 248 || /^\\\\/.test(source)) {
         return fn(source);
-    }
-    if (/^\\\\/.test(source)) {
-        const staged = stageWin32UncGitMeta(source);
-        if (staged === null)
-            return fn(source);
-        try {
-            return fn(staged);
-        }
-        finally {
-            try {
-                rmSync(staged, { recursive: true, force: true });
-            }
-            catch { }
-        }
     }
     let tmpDir = null;
     let juncPath = null;
@@ -531,40 +462,6 @@ function withWin32ShortSource(source, fn) {
         catch { }
     }
 }
-function toExtendedWin32Path(p) {
-    if (p.length < 248 || p.startsWith("\\\\?\\"))
-        return p;
-    if (p.startsWith("\\\\"))
-        return `\\\\?\\UNC\\${p.slice(2)}`;
-    if (/^[A-Za-z]:\\/.test(p))
-        return `\\\\?\\${p}`;
-    return p;
-}
-const WIN32_OWNER_CHECK_PS = Buffer.from([
-    "$ProgressPreference = 'SilentlyContinue'",
-    "$ErrorActionPreference = 'Stop'",
-    "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-    "$o1 = (Get-Acl -LiteralPath $env:DS_OWNER_P1).GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
-    "$o2 = (Get-Acl -LiteralPath $env:DS_OWNER_P2).GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
-    "if ($me -and $o1 -and $o2 -and $o1 -eq $me -and $o2 -eq $me) { Write-Output 'MATCH' } else { exit 1 }",
-].join("\n"), "utf16le").toString("base64");
-export function isWin32UncOwnedByCurrentUser(probe, gitDir, timeout) {
-    if (!IS_WIN32)
-        return false;
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", WIN32_OWNER_CHECK_PS], {
-        env: {
-            ...process.env,
-            DS_OWNER_P1: toExtendedWin32Path(probe),
-            DS_OWNER_P2: toExtendedWin32Path(gitDir),
-        },
-        encoding: "utf8",
-        windowsHide: true,
-        ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
-    });
-    if (r.error !== undefined || r.status !== 0)
-        return false;
-    return (r.stdout ?? "").trim() === "MATCH";
-}
 function sourceTop(dir, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
     let probe = dir;
@@ -580,16 +477,18 @@ function sourceTop(dir, deadlineMs) {
     }
     if (IS_WIN32 && probe.length >= 248) {
         if (/^\\\\/.test(probe)) {
+            checkDeadline(deadlineMs);
+            const dotGitStat = lstatSync(join(probe, ".git"), { throwIfNoEntry: false });
+            if (dotGitStat === undefined)
+                return null;
             const gitDir = resolveWin32GitDir(probe);
             if (gitDir === null) {
                 throw new Error(`git cannot tell whether ${dir} is in a repository: fatal: invalid gitfile format: ${join(probe, ".git")}`);
             }
-            if (lstatSync(join(gitDir, "HEAD"), { throwIfNoEntry: false }) === undefined) {
+            if (dotGitStat.isDirectory() && lstatSync(join(gitDir, "HEAD"), { throwIfNoEntry: false }) === undefined) {
                 return null;
             }
-            if (!isWin32UncOwnedByCurrentUser(probe, gitDir, timeout)) {
-                throw new Error(`git cannot tell whether ${dir} is in a repository: fatal: detected dubious ownership in repository at '${probe.replace(/\\/g, "/")}'`);
-            }
+            throw new Error(`git cannot tell whether ${dir} is in a repository: fatal: detected dubious ownership in repository at '${probe.replace(/\\/g, "/")}'`);
         }
         return withWin32ShortSource(probe, (shortProbe) => {
             const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "rev-parse", "--show-toplevel"], {

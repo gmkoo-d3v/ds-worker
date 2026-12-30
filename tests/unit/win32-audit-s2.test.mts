@@ -1,18 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { runBashInHands, runFileToolInHands } from "../../src/hands.mts";
 import type { HandsContext } from "../../src/hands.mts";
-import { isWin32UncOwnedByCurrentUser, prepareRun, removeRun } from "../../src/isolated-copy.mts";
+import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
 import { isAbsCleanPath } from "../../src/io.mts";
 import { validateWorkerResultV2 } from "../../src/outcome.mts";
 import { resolveContainedPath } from "../../src/tools.mts";
 import { isFlagged, linkRisk, capture } from "../../src/capture.mts";
 import { finalSweep } from "../../src/process-sweep.mts";
+import { DeadlineExceeded } from "../../src/process-watchdog.mts";
 import { applyRun, readLifecycle, writeLifecycle } from "../../src/apply.mts";
 import { runGc } from "../../src/gc.mts";
 
@@ -470,16 +471,6 @@ test("R4-F01 (win32): evil process.cwd() .git/config safe.directory=* cannot byp
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(join(evilCwd, ".git"), { recursive: true });
   writeFileSync(join(evilCwd, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n[safe]\n\tdirectory = *\n", "utf8");
-  let localDeepParent = join(localBase, "ld");
-  while (join(localDeepParent, "repo").length < 306) {
-    localDeepParent = join(localDeepParent, "l1234567890123456789012345");
-  }
-  const localDeep = join(localDeepParent, "repo");
-  const localDeepGit = join(localDeep, ".git");
-  mkdirSync(localDeepGit, { recursive: true });
-  assert.ok(localDeep.length >= 306);
-  assert.equal(isWin32UncOwnedByCurrentUser(localDeep, localDeepGit), true);
-
   const wslTmp = "\\\\wsl.localhost\\Ubuntu-26.04\\tmp";
   if (!existsSync(wslTmp)) {
     rmSync(localBase, { recursive: true, force: true });
@@ -509,13 +500,91 @@ test("R4-F01 (win32): evil process.cwd() .git/config safe.directory=* cannot byp
     assert.throws(() => prepareRun(stateDir, shortUnc, []), /dubious ownership/i);
     renameSync(shortUnc, deepUnc);
     assert.throws(() => prepareRun(stateDir, deepUnc, []), /dubious ownership/i);
-    assert.equal(isWin32UncOwnedByCurrentUser(deepUnc, join(deepUnc, ".git")), false);
 
     const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-") && !beforeTmp.has(n));
     assert.deepEqual(leaked, []);
   } finally {
     process.chdir(origCwd);
     rmSync(uncBase, { recursive: true, force: true });
+    rmSync(localBase, { recursive: true, force: true });
+  }
+});
+
+test("R5-F01 (win32): >= 248-char SMB and WSL UNC paths match < 248-char fail-closed dubious-ownership and DeadlineExceeded parity", { skip: !IS_WIN32 }, () => {
+  const localBase = mkdtempSync(join(tmpdir(), "ds-r5f01-"));
+  const stateDir = join(localBase, "st");
+  mkdirSync(stateDir, { recursive: true });
+  const beforeTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-")));
+  try {
+    const smbAccessible = existsSync(`\\\\127.0.0.1\\C$\\Windows`);
+    if (smbAccessible && /^[A-Za-z]:\\/.test(localBase) && localBase[0]!.toUpperCase() === "C") {
+      const smbRepo = join(localBase, "smb_repo");
+      mkdirSync(smbRepo, { recursive: true });
+      assert.equal(spawnSync("git", ["-C", smbRepo, "init", "-q"], { encoding: "utf8", windowsHide: true }).status, 0);
+      assert.equal(spawnSync("git", ["-C", smbRepo, "config", "user.email", "t@t"], { encoding: "utf8", windowsHide: true }).status, 0);
+      assert.equal(spawnSync("git", ["-C", smbRepo, "config", "user.name", "t"], { encoding: "utf8", windowsHide: true }).status, 0);
+      writeFileSync(join(smbRepo, "a.txt"), "hello\n", "utf8");
+      assert.equal(spawnSync("git", ["-C", smbRepo, "add", "a.txt"], { encoding: "utf8", windowsHide: true }).status, 0);
+      assert.equal(spawnSync("git", ["-C", smbRepo, "commit", "-qm", "init"], { encoding: "utf8", windowsHide: true }).status, 0);
+
+      for (const host of ["127.0.0.1", "localhost", hostname()]) {
+        const shortUnc = `\\\\${host}\\C$\\${smbRepo.slice(3)}`;
+        assert.throws(() => prepareRun(stateDir, shortUnc, []), /fatal: detected dubious ownership/);
+      }
+
+      let deepParent = join(localBase, "dp");
+      while (`\\\\127.0.0.1\\C$\\${join(deepParent, "smb_repo").slice(3)}`.length < 308) {
+        deepParent = join(deepParent, "s1234567890123456789012345");
+      }
+      mkdirSync(deepParent, { recursive: true });
+      const deepLocal = join(deepParent, "smb_repo");
+      renameSync(smbRepo, deepLocal);
+
+      for (const host of ["127.0.0.1", "localhost", hostname()]) {
+        const deepUnc = `\\\\${host}\\C$\\${deepLocal.slice(3)}`;
+        assert.ok(deepUnc.length >= 308);
+        assert.throws(() => prepareRun(stateDir, deepUnc, []), /fatal: detected dubious ownership/);
+      }
+
+      const deepSmbSample = `\\\\127.0.0.1\\C$\\${deepLocal.slice(3)}`;
+      assert.throws(
+        () => prepareRun(stateDir, deepSmbSample, [], performance.now() - 1),
+        (err: unknown) => err instanceof DeadlineExceeded,
+      );
+
+      const nonGitLocal = join(deepParent, "no_git");
+      mkdirSync(nonGitLocal, { recursive: true });
+      writeFileSync(join(nonGitLocal, "f.txt"), "ok\n", "utf8");
+      const pNoGit = prepareRun(stateDir, `\\\\127.0.0.1\\C$\\${nonGitLocal.slice(3)}`, []);
+      try {
+        assert.equal(pNoGit.ignoreRules, false);
+      } finally {
+        removeRun(pNoGit.run);
+      }
+
+      const emptyGitLocal = join(deepParent, "empty_git");
+      mkdirSync(join(emptyGitLocal, ".git"), { recursive: true });
+      writeFileSync(join(emptyGitLocal, "f.txt"), "ok\n", "utf8");
+      const pEmptyGit = prepareRun(stateDir, `\\\\127.0.0.1\\C$\\${emptyGitLocal.slice(3)}`, []);
+      try {
+        assert.equal(pEmptyGit.ignoreRules, false);
+      } finally {
+        removeRun(pEmptyGit.run);
+      }
+
+      const badGitFileLocal = join(deepParent, "bad_gitfile");
+      mkdirSync(badGitFileLocal, { recursive: true });
+      writeFileSync(join(badGitFileLocal, ".git"), "gitdir: ./does_not_exist\n", "utf8");
+      writeFileSync(join(badGitFileLocal, "f.txt"), "ok\n", "utf8");
+      assert.throws(
+        () => prepareRun(stateDir, `\\\\127.0.0.1\\C$\\${badGitFileLocal.slice(3)}`, []),
+        /fatal: detected dubious ownership/,
+      );
+    }
+
+    const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-") && !beforeTmp.has(n));
+    assert.deepEqual(leaked, []);
+  } finally {
     rmSync(localBase, { recursive: true, force: true });
   }
 });
