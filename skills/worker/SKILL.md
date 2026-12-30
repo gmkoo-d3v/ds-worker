@@ -173,7 +173,9 @@ runs a second scan (`verify_changes`, `verify.patch`).
    - `changed_files`: every file patch A carries (`apply` writes patch A only).
    - `verify_changes`: `{ state: "ok"|"failed", dirty, paths, diff_path }`. If
      `dirty: true`, outcome is `VERIFY_DIRTY` and `apply` refuses by default.
-   - `ignored`: changed files matched by `.gitignore` / `.git/info/exclude` (never applied).
+   - `ignored`: changed files matched by `.gitignore` / `.git/info/exclude` (never applied;
+     outside a Git repository, e.g. `--dir` on a non-Git folder, `.gitignore` rules are
+     not evaluated and all changed files are included in the patch).
    - `flagged`: tool-config paths (`package.json`, `.github/`, `.pi/`, `.opencode/`,
      `opencode.json*`, `.envrc`, `.vscode/`, `.claude/`, `.codex/`, `.gemini/`,
      `.agents/`, `.mcp.json`, `.husky/`, `.lefthook*`, `.npmrc`, `CLAUDE.md`,

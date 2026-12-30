@@ -38,8 +38,9 @@ The caller is the supervisor: what this prints is a claim to verify.
   ds-worker ui [--port <n>] [--no-open] [--config <path>]
                                                open local web control center (127.0.0.1 only)
   ds-worker mcp [--config <path>]              start zero-dependency stdio MCP bridge
-  ds-worker connect [list|all|<tool...>] [--unlink]
+  ds-worker connect [list|core|all|<tool...>] [--unlink]
                                                link ds-worker skill into coding tools (claude/codex/agy/gemini/opencode/omp/hermes)
+  ds-worker connect codex --mcp [--unlink]     link Codex skill and configure [mcp_servers.ds-worker] (--unlink removes it)
   ds-worker apply <run> [--allow-flagged] [--allow-verify-dirty]
                                                write a worker run's change into its folder
   ds-worker gc [--older-than <dur>] [--dry-run] [--yes] [--include-unapplied] [--json]
