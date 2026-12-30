@@ -300,6 +300,7 @@ export async function runFileToolInHands(ctx, toolName, args) {
         rootDir: ctx.rootDir,
         cwd: ctx.cwd,
         rejectHardlinks: ctx.role !== "worker",
+        blockProjectSecrets: ctx.blockProjectSecrets === true,
         args,
     });
     const reqBytes = Buffer.byteLength(reqJson, "utf8");

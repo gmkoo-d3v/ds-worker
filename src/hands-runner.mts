@@ -11,6 +11,7 @@ type HandsRequest = {
   rootDir: string;
   cwd: string;
   rejectHardlinks: boolean;
+  blockProjectSecrets?: boolean;
   args: Record<string, unknown>;
 };
 
@@ -51,6 +52,7 @@ try {
       rootDir: req.rootDir,
       cwd: req.cwd,
       rejectHardlinks: req.rejectHardlinks,
+      blockProjectSecrets: req.blockProjectSecrets === true,
     },
     toolName,
     req.args,

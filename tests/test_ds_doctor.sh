@@ -441,4 +441,14 @@ DS_API_KEY="sk-valid-long-key-9876543210" run --config
 check "Item 3.2: normal >=8 char API key emits no dummy/short warning" \
   eval '[ "$RC" -eq 0 ] && ! grep -q "over-redaction" "$TMP/out" && ! grep -q "sk-valid-long-key-9876543210" "$TMP/out"'
 
+DS_ALLOW_DOTENV=1 run --config
+check "Item 3.1: DS_ALLOW_DOTENV=1 passes --config" [ "$RC" -eq 0 ]
+
+DS_ALLOW_DOTENV=0 run --config
+check "Item 3.1: DS_ALLOW_DOTENV=0 passes --config" [ "$RC" -eq 0 ]
+
+DS_ALLOW_DOTENV=bogus run --config
+check "Item 3.1: invalid DS_ALLOW_DOTENV fails --config with exit 1" \
+  eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_ALLOW_DOTENV invalid" "$TMP/out"'
+
 finish

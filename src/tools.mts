@@ -268,6 +268,56 @@ export function hasGitComponent(relPath: string): boolean {
   return relPath.split(/[\\/]/).some((seg) => seg !== "" && fold(seg) === ".git");
 }
 
+const ALLOWED_DOTENV_TEMPLATES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  ".env.defaults",
+]);
+
+const SECRET_EXACT_NAMES = new Set([
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+]);
+
+const SECRET_EXTENSIONS = [
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".jks",
+  ".keystore",
+  ".kdbx",
+] as const;
+
+function isProjectSecretSegment(seg: string): boolean {
+  const lowered = fold(seg);
+  if (lowered === "") return false;
+  if (lowered === ".env") return true;
+  if (lowered.startsWith(".env.")) {
+    return !ALLOWED_DOTENV_TEMPLATES.has(lowered);
+  }
+  if (SECRET_EXACT_NAMES.has(lowered)) return true;
+  for (const ext of SECRET_EXTENSIONS) {
+    if (lowered.endsWith(ext)) return true;
+  }
+  return false;
+}
+
+export function isProjectSecretPath(relPath: string): boolean {
+  return relPath.split(/[\\/]/).some((seg) => seg !== "" && isProjectSecretSegment(seg));
+}
+
+export function projectSecretBlockedMessage(displayPath: string): string {
+  return `access to project secret file '${displayPath}' is blocked (pass --allow-dotenv or set DS_ALLOW_DOTENV=1 to opt in)`;
+}
+
 function safeRealpath(path: string): string {
   try {
     return realpathSync.native(path);
@@ -296,7 +346,7 @@ export function resolveContainedPath(
   rootDir: string,
   cwd: string,
   rawPath: string,
-  opts: { allowMissingLeaf?: boolean; createParents?: boolean } = {},
+  opts: { allowMissingLeaf?: boolean; createParents?: boolean; blockProjectSecrets?: boolean } = {},
 ): { abs: string; rel: string } {
   if (rawPath === "" || rawPath.includes("\0")) {
     throw new Error("path must be non-empty and must not contain NUL bytes");
@@ -330,6 +380,9 @@ export function resolveContainedPath(
   if (hasGitComponent(rel)) {
     throw new Error(`access to .git path is forbidden: ${rawPath}`);
   }
+  if (opts.blockProjectSecrets && isProjectSecretPath(rel)) {
+    throw new Error(projectSecretBlockedMessage(rawPath));
+  }
 
   const segs = rel === "" ? [] : rel.split("/").filter(Boolean);
   let cur = rootReal;
@@ -359,6 +412,13 @@ export function resolveContainedPath(
       throw new Error(`path not accessible: ${rawPath}`);
     }
     if (st.isSymbolicLink()) {
+      if (opts.blockProjectSecrets) {
+        const targetReal = safeRealpath(next);
+        const targetRel = relativeWithinRoot(targetReal, rootReal);
+        if (isProjectSecretPath(targetRel ?? targetReal)) {
+          throw new Error(projectSecretBlockedMessage(rawPath));
+        }
+      }
       throw new Error(`symlink traversal refused: ${rawPath}`);
     }
     if (!isLeaf && !st.isDirectory()) {
@@ -371,6 +431,13 @@ export function resolveContainedPath(
   const parentReal = safeRealpath(parentToCheck);
   if (relativeWithinRoot(parentReal, rootReal) === null) {
     throw new Error(`resolved parent escapes workspace root: ${rawPath}`);
+  }
+  if (opts.blockProjectSecrets) {
+    const finalReal = safeRealpath(cur);
+    const finalRel = relativeWithinRoot(finalReal, rootReal);
+    if (finalRel !== null && isProjectSecretPath(finalRel)) {
+      throw new Error(projectSecretBlockedMessage(rawPath));
+    }
   }
   return { abs: cur, rel };
 }
@@ -470,6 +537,7 @@ export type FileToolContext = {
   rootDir: string;
   cwd: string;
   rejectHardlinks: boolean;
+  blockProjectSecrets?: boolean;
   maxGrepFiles?: number;
   maxGlobFiles?: number;
   maxWalkEntries?: number;
@@ -487,7 +555,9 @@ export function splitFileLines(text: string): string[] {
 }
 
 function execRead(ctx: FileToolContext, args: Record<string, unknown>): ToolExecResult {
-  const { abs } = resolveContainedPath(ctx.rootDir, ctx.cwd, args.path as string);
+  const { abs } = resolveContainedPath(ctx.rootDir, ctx.cwd, args.path as string, {
+    blockProjectSecrets: ctx.blockProjectSecrets,
+  });
   const { buf } = readRegularNoFollowFd(abs, MAX_WRITE_BYTES, ctx.rejectHardlinks);
   if (isBinaryBuffer(buf)) return { ok: false, output: "error: binary file refused (contains NUL byte)" };
   const text = buf.toString("utf8");
@@ -579,6 +649,7 @@ export function walkFiles(
   maxFiles: number,
   maxWalk: number = Math.max(MAX_GLOB_WALK, maxFiles),
   deadline?: number,
+  blockProjectSecrets = false,
 ): WalkFilesResult {
   const files: string[] = [];
   let walked = 0;
@@ -627,10 +698,11 @@ export function walkFiles(
       }
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
+        if (blockProjectSecrets && isProjectSecretSegment(name)) continue;
         visit(full);
       } else if (st.isFile()) {
         const rel = relative(rootReal, full).split(sep).join("/");
-        if (!hasGitComponent(rel)) {
+        if (!hasGitComponent(rel) && !(blockProjectSecrets && isProjectSecretPath(rel))) {
           if (files.length >= maxFiles) {
             truncated = true;
             limit = maxFiles;
@@ -682,7 +754,9 @@ function execGrep(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
   const rootReal = safeRealpath(ctx.rootDir);
   const cwdReal = safeRealpath(ctx.cwd);
   const rawPath = (args.path as string | undefined) || ".";
-  const start = resolveContainedPath(ctx.rootDir, ctx.cwd, rawPath).abs;
+  const start = resolveContainedPath(ctx.rootDir, ctx.cwd, rawPath, {
+    blockProjectSecrets: ctx.blockProjectSecrets,
+  }).abs;
   let startSt;
   try {
     startSt = lstatSync(start);
@@ -703,7 +777,7 @@ function execGrep(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
   const maxWalk = ctx.maxWalkEntries ?? Math.max(MAX_GLOB_WALK, maxFiles);
   const walk: WalkFilesResult = isSingleFile
     ? { files: [start], truncated: false, timedOut: false, limit: maxFiles, unit: "files" }
-    : walkFiles(start, rootReal, maxFiles, maxWalk, deadline);
+    : walkFiles(start, rootReal, maxFiles, maxWalk, deadline, ctx.blockProjectSecrets === true);
   const matches: string[] = [];
   let matchBytes = 0;
   let capTruncated = walk.timedOut === true;
@@ -817,13 +891,15 @@ function execGlob(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
   const pattern = args.pattern as string;
   const rootReal = safeRealpath(ctx.rootDir);
   const cwdReal = safeRealpath(ctx.cwd);
-  const baseAbs = resolveContainedPath(ctx.rootDir, ctx.cwd, (args.path as string | undefined) || ".").abs;
+  const baseAbs = resolveContainedPath(ctx.rootDir, ctx.cwd, (args.path as string | undefined) || ".", {
+    blockProjectSecrets: ctx.blockProjectSecrets,
+  }).abs;
   const regex = globToRegex(pattern);
   const maxGlobMs = ctx.maxGlobMs ?? MAX_GLOB_MS;
   const deadline = performance.now() + maxGlobMs;
   const maxFiles = ctx.maxGlobFiles ?? MAX_GLOB_WALK;
   const maxWalk = ctx.maxWalkEntries ?? Math.max(MAX_GLOB_WALK, maxFiles);
-  const walk = walkFiles(baseAbs, rootReal, maxFiles, maxWalk, deadline);
+  const walk = walkFiles(baseAbs, rootReal, maxFiles, maxWalk, deadline, ctx.blockProjectSecrets === true);
   const baseWithinCwd = relativeWithinRoot(baseAbs, cwdReal) !== null;
   const baseEqualsCwd = foldPath(baseAbs) === foldPath(cwdReal);
   const matched: string[] = [];
@@ -884,9 +960,12 @@ function execGlob(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
 
 function execList(ctx: FileToolContext, args: Record<string, unknown>): ToolExecResult {
   const maxDepth = Math.min(MAX_LIST_DEPTH, typeof args.depth === "number" ? args.depth : 2);
+  const rootReal = safeRealpath(ctx.rootDir);
   const cwdReal = safeRealpath(ctx.cwd);
   const rawPath = (args.path as string | undefined) || ".";
-  const startAbs = resolveContainedPath(ctx.rootDir, ctx.cwd, rawPath).abs;
+  const startAbs = resolveContainedPath(ctx.rootDir, ctx.cwd, rawPath, {
+    blockProjectSecrets: ctx.blockProjectSecrets,
+  }).abs;
   let rootSt;
   try {
     rootSt = lstatSync(startAbs);
@@ -936,6 +1015,10 @@ function execList(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
         continue;
       }
       const full = join(absDir, name);
+      if (ctx.blockProjectSecrets) {
+        const rootRel = relative(rootReal, full).split(sep).join("/");
+        if (isProjectSecretPath(rootRel)) continue;
+      }
       let st;
       try {
         st = lstatSync(full);
@@ -944,6 +1027,11 @@ function execList(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
       }
       const rel = displayRelativePath(cwdReal, full);
       if (st.isSymbolicLink()) {
+        if (ctx.blockProjectSecrets) {
+          const targetReal = safeRealpath(full);
+          const targetRel = relativeWithinRoot(targetReal, rootReal);
+          if (isProjectSecretPath(targetRel ?? targetReal)) continue;
+        }
         entries.push(`${rel} [symlink]`);
       } else if (st.isDirectory()) {
         entries.push(`${rel}/`);
@@ -1000,7 +1088,9 @@ function execEdit(ctx: FileToolContext, args: Record<string, unknown>): ToolExec
   if (oldText === newText) return { ok: false, output: "error: oldText and newText are identical" };
 
   const cwdReal = safeRealpath(ctx.cwd);
-  const { abs } = resolveContainedPath(ctx.rootDir, ctx.cwd, args.path as string);
+  const { abs } = resolveContainedPath(ctx.rootDir, ctx.cwd, args.path as string, {
+    blockProjectSecrets: ctx.blockProjectSecrets,
+  });
   const displayPath = displayRelativePath(cwdReal, abs);
   const { buf, mode } = readRegularNoFollowFd(abs, MAX_WRITE_BYTES, false);
   if (isBinaryBuffer(buf)) return { ok: false, output: "error: binary file refused for edit" };
@@ -1072,6 +1162,7 @@ function execWrite(ctx: FileToolContext, args: Record<string, unknown>): ToolExe
   const { abs } = resolveContainedPath(ctx.rootDir, ctx.cwd, rawPath, {
     allowMissingLeaf: true,
     createParents: true,
+    blockProjectSecrets: ctx.blockProjectSecrets,
   });
   const displayPath = displayRelativePath(cwdReal, abs);
   let mode = 0o644;

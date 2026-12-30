@@ -18,11 +18,14 @@ import {
   maskApiKeyEnvName,
   normalizeEffort,
   normalizeEndpointForBinding,
+  parseAllowDotenv,
   parseConfigValue,
   readConfigSnapshot,
   redactJsonValue,
+  resolveAllowDotenv,
   resolveRoleConfig,
   serializeConfigValue,
+  shouldBlockProjectSecrets,
   verifyNetworkPolicy,
 } from "../../src/config.mts";
 import { validateWorkerResultV2 } from "../../src/outcome.mts";
@@ -941,5 +944,36 @@ test("findDummyOrShortApiKeyReason flags short and placeholder keys without echo
     assert.ok(reason !== null, dummyKey);
     assert.match(reason, /placeholder/);
     assert.ok(!reason.toLowerCase().includes(dummyKey.toLowerCase()) || dummyKey.toLowerCase() === "placeholder", dummyKey);
+  }
+});
+
+test("parseAllowDotenv, resolveAllowDotenv, and shouldBlockProjectSecrets enforce tri-state policy", () => {
+  assert.equal(parseAllowDotenv(""), "default");
+  for (const v of ["1", "true", "TRUE", "yes", "on", " 1 "]) {
+    assert.equal(parseAllowDotenv(v), "allow", v);
+  }
+  for (const v of ["0", "false", "FALSE", "no", "off", " 0 "]) {
+    assert.equal(parseAllowDotenv(v), "block", v);
+  }
+  for (const bad of ["maybe", "2", "   ", "1\r"]) {
+    assert.throws(() => parseAllowDotenv(bad), ConfigError, bad);
+  }
+
+  assert.equal(shouldBlockProjectSecrets("default", false), true);
+  assert.equal(shouldBlockProjectSecrets("default", true), false);
+  assert.equal(shouldBlockProjectSecrets("allow", false), false);
+  assert.equal(shouldBlockProjectSecrets("allow", true), false);
+  assert.equal(shouldBlockProjectSecrets("block", false), true);
+  assert.equal(shouldBlockProjectSecrets("block", true), true);
+
+  const cfg = makeTempCfg("DS_ALLOW_DOTENV=0\n");
+  try {
+    const snap = readConfigSnapshot(cfg.file);
+    assert.equal(resolveAllowDotenv(snap, false, {}), "block");
+    assert.equal(resolveAllowDotenv(snap, true, {}), "allow");
+    assert.equal(resolveAllowDotenv(snap, false, { DS_ALLOW_DOTENV: "1" }), "allow");
+    assert.throws(() => resolveAllowDotenv(snap, false, { DS_ALLOW_DOTENV: "bogus" }), ConfigError);
+  } finally {
+    rmSync(cfg.dir, { recursive: true, force: true });
   }
 });

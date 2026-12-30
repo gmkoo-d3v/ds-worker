@@ -91,6 +91,17 @@ const server = createServer(async (req, res) => {
       }
     } else if (promptText.includes("REVIEW_NOW")) {
       text = "### VERDICT\nPASS\n### LITERAL EVIDENCE\nhello.txt:1\n### ROOT CAUSE CANDIDATES\nNone.\n### INSUFFICIENT\nNone.";
+    } else if (promptText.includes("SECRET_GUARD_VERIFY")) {
+      const toolMsgs = (body.messages || []).filter((m) => m.role === "tool");
+      if (toolMsgs.length === 0) {
+        toolCalls = [
+          { index: 0, id: "tc_sg1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: ".env" }) } },
+          { index: 1, id: "tc_sg2", type: "function", function: { name: "write", arguments: JSON.stringify({ path: "verify-ok.txt", content: "ok\n" }) } },
+        ];
+      } else {
+        const readOut = String(toolMsgs[0]?.content || "");
+        text = `### STATUS\nDONE\n### CHANGES\nWrote verify-ok.txt (env=${readOut.includes("is blocked") ? "blocked" : "leaked"}).\n### VERIFICATION\nVerified.\n### NOT DONE\nNone.\n### RISKS\nNone.`;
+      }
     } else if (promptText.includes("WORK_NOW")) {
       if ((body.messages || []).filter((m) => m.role === "tool").length === 0) {
         toolCalls = [{ index: 0, id: "tc_w1", type: "function", function: { name: "write", arguments: JSON.stringify({ path: "out.txt", content: "v3-worked\n" }) } }];
@@ -588,5 +599,54 @@ ENV_WS_RC=$?
 set -e
 [ "$ENV_WS_RC" -eq 2 ] || fail "DS_DIRECT_EFFORT='   ' exited $ENV_WS_RC (expected 2): $ENV_WS_OUT"
 pass "CLI --effort accepts none, rejects invalid/whitespace-only values, and redacts credential patterns"
+
+printf 'DB_PASS=SENTINEL_DOTENV_777\n' > "$TMP/repo/.env"
+printf 'API_URL=https://example.invalid\n' > "$TMP/repo/.env.example"
+ln -sf "$TMP/repo/.env" "$TMP/repo/env-alias.txt"
+
+set +e
+REM_FILE_OUT="$(node "$WORKER" direct --endpoint "https://api.example.invalid/v1" --file "$TMP/repo/.env" --json --quiet "hi" 2>&1)"
+REM_FILE_RC=$?
+set -e
+[ "$REM_FILE_RC" -eq 2 ] || fail "remote --file .env exited $REM_FILE_RC (expected 2): $REM_FILE_OUT"
+grep -q "access to project secret file .* is blocked" <<<"$REM_FILE_OUT" || fail "remote --file .env missing block msg: $REM_FILE_OUT"
+! grep -q "SENTINEL_DOTENV_777" <<<"$REM_FILE_OUT" || fail "remote --file .env leaked secret"
+
+set +e
+REM_SYM_OUT="$(node "$WORKER" direct --endpoint "https://api.example.invalid/v1" --file "$TMP/repo/env-alias.txt" --json --quiet "hi" 2>&1)"
+REM_SYM_RC=$?
+set -e
+[ "$REM_SYM_RC" -eq 2 ] || fail "remote --file symlink-to-.env exited $REM_SYM_RC (expected 2): $REM_SYM_OUT"
+grep -q "access to project secret file .* is blocked" <<<"$REM_SYM_OUT" || fail "remote --file symlink missing block msg: $REM_SYM_OUT"
+
+set +e
+BAD_ALLOW_OUT="$(DS_ALLOW_DOTENV=bogus node "$WORKER" direct --json --quiet "hi" 2>&1)"
+BAD_ALLOW_RC=$?
+set -e
+[ "$BAD_ALLOW_RC" -eq 2 ] || fail "DS_ALLOW_DOTENV=bogus exited $BAD_ALLOW_RC (expected 2): $BAD_ALLOW_OUT"
+
+set +e
+LB_BLOCK_OUT="$(DS_ALLOW_DOTENV=0 node "$WORKER" direct --file "$TMP/repo/.env" --json --quiet "hi" 2>&1)"
+LB_BLOCK_RC=$?
+set -e
+[ "$LB_BLOCK_RC" -eq 2 ] || fail "loopback DS_ALLOW_DOTENV=0 --file .env exited $LB_BLOCK_RC (expected 2): $LB_BLOCK_OUT"
+grep -q "access to project secret file .* is blocked" <<<"$LB_BLOCK_OUT" || fail "loopback DS_ALLOW_DOTENV=0 missing block msg: $LB_BLOCK_OUT"
+
+LB_ALLOW_OUT="$(DS_ALLOW_DOTENV=0 node "$WORKER" direct --allow-dotenv --file "$TMP/repo/.env" --json --quiet "hi")" || fail "CLI --allow-dotenv failed"
+grep -q '"outcome": "CLEAN_RESULT"' <<<"$LB_ALLOW_OUT" || fail "CLI --allow-dotenv unexpected result: $LB_ALLOW_OUT"
+
+LB_ENV_ALLOW_OUT="$(DS_ALLOW_DOTENV=1 node "$WORKER" direct --file "$TMP/repo/.env" --json --quiet "hi")" || fail "DS_ALLOW_DOTENV=1 failed"
+grep -q '"outcome": "CLEAN_RESULT"' <<<"$LB_ENV_ALLOW_OUT" || fail "DS_ALLOW_DOTENV=1 unexpected result: $LB_ENV_ALLOW_OUT"
+
+VERIFY_ENV_OUT="$(DS_ALLOW_DOTENV=0 node "$WORKER" worker --dir "$TMP/repo" --verify "grep -q SENTINEL_DOTENV_777 .env" --json --quiet "SECRET_GUARD_VERIFY")" || fail "worker --verify with DS_ALLOW_DOTENV=0 failed"
+node -e '
+  const r = JSON.parse(process.argv[1]);
+  if (r.outcome !== "CLEAN_RESULT" || r.exit !== 0) process.exit(1);
+  if (!r.verify || r.verify.exit !== 0) process.exit(1);
+  if (!r.text.includes("env=blocked")) process.exit(1);
+  if (r.text.includes("SENTINEL_DOTENV_777") || JSON.stringify(r.tools || []).includes("SENTINEL_DOTENV_777")) process.exit(1);
+' "$VERIFY_ENV_OUT" || fail "worker --verify secret-guard check failed: $VERIFY_ENV_OUT"
+rm -f "$TMP/repo/.env" "$TMP/repo/.env.example" "$TMP/repo/env-alias.txt"
+pass "Item 3.1: project secret-file guard blocks remote/DS_ALLOW_DOTENV=0 while preserving --allow-dotenv and worker --verify"
 
 printf 'ALL v3 CLI checks passed\n'

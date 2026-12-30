@@ -11,6 +11,7 @@ import {
   executeFileTool,
   getToolDefinitions,
   globToRegex,
+  isProjectSecretPath,
   resolveContainedPath,
   splitFileLines,
   truncateUtf8,
@@ -717,6 +718,131 @@ test("L10 (Astra #18): edit returns clean no-op error without writing when CRLF 
     assert.equal(res.ok, false, `byte-identical CRLF no-op must return ok:false, got: ${res.output}`);
     assert.match(res.output, /no changes/i);
     assert.equal(readFileSync(filePath).equals(beforeStat), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isProjectSecretPath and file tools block secret files and symlinks when blockProjectSecrets is enabled", () => {
+  for (const blocked of [
+    ".env",
+    ".ENV",
+    ".env.local",
+    ".env.production",
+    "config/.ENV.staging",
+    "priv.pem",
+    "certs/server.key",
+    "cert.p12",
+    "bundle.pfx",
+    "trust.jks",
+    "app.keystore",
+    "vault.kdbx",
+    "id_rsa",
+    "keys/id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+  ]) {
+    assert.equal(isProjectSecretPath(blocked), true, `expected blocked: ${blocked}`);
+  }
+  for (const allowed of [
+    ".env.example",
+    ".ENV.EXAMPLE",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".env.defaults",
+    "keys/id_rsa.pub",
+    "keys/id_ed25519.pub",
+    "src/app.ts",
+    "src/key.ts",
+    "README.md",
+  ]) {
+    assert.equal(isProjectSecretPath(allowed), false, `expected allowed: ${allowed}`);
+  }
+
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-tools-secrets-")));
+  try {
+    writeFileSync(join(root, ".env"), "DB_PASS=SENTINEL_SECRET_111\n");
+    writeFileSync(join(root, ".env.local"), "LOCAL_TOK=SENTINEL_SECRET_222\n");
+    writeFileSync(join(root, ".env.example"), "API_URL=https://example.invalid\n");
+    writeFileSync(join(root, "priv.pem"), "SENTINEL_PEM_333\n");
+    writeFileSync(join(root, "server.key"), "SENTINEL_KEY_444\n");
+    writeFileSync(join(root, "cert.p12"), "SENTINEL_P12_555\n");
+    writeFileSync(join(root, "id_rsa"), "SENTINEL_RSA_666\n");
+    writeFileSync(join(root, "id_rsa.pub"), "ssh-rsa PUBLIC_KEY_OK\n");
+    writeFileSync(join(root, ".npmrc"), "//registry/:_authToken=SENTINEL_NPM_777\n");
+    writeFileSync(join(root, "app.txt"), "hello world\n");
+    symlinkSync(join(root, ".env"), join(root, "env-link.txt"));
+
+    const blockedCtx = {
+      role: "worker" as const,
+      rootDir: root,
+      cwd: root,
+      rejectHardlinks: false,
+      blockProjectSecrets: true,
+    };
+    const allowedCtx = {
+      role: "worker" as const,
+      rootDir: root,
+      cwd: root,
+      rejectHardlinks: false,
+      blockProjectSecrets: false,
+    };
+
+    for (const secretPath of [".env", ".env.local", "priv.pem", "server.key", "cert.p12", "id_rsa", ".npmrc", "env-link.txt"]) {
+      const r = executeFileTool(blockedCtx, "read", { path: secretPath });
+      assert.equal(r.ok, false, `read must block ${secretPath}`);
+      assert.match(r.output, /access to project secret file .* is blocked.*--allow-dotenv/);
+      assert.ok(!r.output.includes("SENTINEL_"), `must not leak content for ${secretPath}`);
+
+      const e = executeFileTool(blockedCtx, "edit", { path: secretPath, oldText: "x", newText: "y" });
+      assert.equal(e.ok, false, `edit must block ${secretPath}`);
+      assert.match(e.output, /access to project secret file .* is blocked/);
+
+      const w = executeFileTool(blockedCtx, "write", { path: secretPath, content: "overwrite\n" });
+      assert.equal(w.ok, false, `write must block ${secretPath}`);
+      assert.match(w.output, /access to project secret file .* is blocked/);
+    }
+
+    const rEx = executeFileTool(blockedCtx, "read", { path: ".env.example" });
+    assert.equal(rEx.ok, true, rEx.output);
+    assert.ok(rEx.output.includes("https://example.invalid"));
+    const rPub = executeFileTool(blockedCtx, "read", { path: "id_rsa.pub" });
+    assert.equal(rPub.ok, true, rPub.output);
+    assert.ok(rPub.output.includes("PUBLIC_KEY_OK"));
+
+    const grepRes = executeFileTool(blockedCtx, "grep", { pattern: "SENTINEL_" });
+    assert.equal(grepRes.ok, true, grepRes.output);
+    assert.equal(grepRes.output, "(no matches)");
+
+    const globRes = executeFileTool(blockedCtx, "glob", { pattern: "**/*" });
+    assert.equal(globRes.ok, true, globRes.output);
+    assert.ok(globRes.output.includes("app.txt"));
+    assert.ok(globRes.output.includes(".env.example"));
+    assert.ok(globRes.output.includes("id_rsa.pub"));
+    for (const hidden of ["priv.pem", "server.key", "cert.p12", "id_rsa\n", ".npmrc", ".env.local"]) {
+      assert.ok(!globRes.output.includes(hidden), `glob must skip ${hidden}: ${globRes.output}`);
+    }
+    assert.ok(!globRes.output.split("\n").includes(".env"), `glob must skip .env: ${globRes.output}`);
+
+    const listRes = executeFileTool(blockedCtx, "list", { depth: 2 });
+    assert.equal(listRes.ok, true, listRes.output);
+    assert.ok(listRes.output.includes("app.txt"));
+    assert.ok(listRes.output.includes(".env.example"));
+    assert.ok(listRes.output.includes("id_rsa.pub"));
+    for (const hidden of [".env", ".env.local", "priv.pem", "server.key", "cert.p12", "id_rsa", ".npmrc", "env-link.txt [symlink]"]) {
+      assert.ok(!listRes.output.split("\n").includes(hidden), `list must skip ${hidden}: ${listRes.output}`);
+    }
+
+    const rUnlocked = executeFileTool(allowedCtx, "read", { path: ".env" });
+    assert.equal(rUnlocked.ok, true, rUnlocked.output);
+    assert.ok(rUnlocked.output.includes("SENTINEL_SECRET_111"));
+    const gUnlocked = executeFileTool(allowedCtx, "grep", { pattern: "SENTINEL_SECRET_111" });
+    assert.equal(gUnlocked.ok, true, gUnlocked.output);
+    assert.ok(gUnlocked.output.includes(".env:1:"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

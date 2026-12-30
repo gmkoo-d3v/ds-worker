@@ -54,6 +54,7 @@ export type HandsContext = {
   activeConfigPath?: string;
   sandbox: "on" | "off";
   verifyNetwork?: "none" | "loopback";
+  blockProjectSecrets?: boolean;
   deadlineMs?: number;
   cancel: AbortSignal;
   redact: (s: string) => string;
@@ -408,6 +409,7 @@ export async function runFileToolInHands(
     rootDir: ctx.rootDir,
     cwd: ctx.cwd,
     rejectHardlinks: ctx.role !== "worker",
+    blockProjectSecrets: ctx.blockProjectSecrets === true,
     args,
   });
   const reqBytes = Buffer.byteLength(reqJson, "utf8");

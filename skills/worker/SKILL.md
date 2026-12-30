@@ -71,6 +71,7 @@ Options: `--file` attach (repeatable; 4 MiB each, 8 MiB total; required for `cri
 `--endpoint` · `--api-key-env` (never `--api-key` on argv) · `--effort` / `--variant` (`none|low|medium|high|max|off`)
 · `--wire chat|responses` (`responses` supported **only** for 0-tool roles `critic`/`direct`; tool roles use `chat` and reject `responses`) · `--max-runtime <sec>`
 · `--json` (JSON v2 result object) · `--fail-on-verdict` (exit 6 on non-passing verdict)
+· `--allow-dotenv` (opt in to project secret files `.env`, private keys, and credential files on remote endpoints; default blocks them on non-loopback endpoints and allows on loopback; `DS_ALLOW_DOTENV=0` blocks on loopback too; template files like `.env.example` and `*.pub` stay allowed; `worker` `work/` still copies `.env` for `--verify` and `bash`)
 · `--detach` (run in background; inspect via `status`/`wait`/`cancel`)
 · `--quiet` · `--progress-interval <sec>` (default `60`).
 Not for `direct`: `--dir`, `--idle-timeout`. `worker` only: `--verify <command>`.

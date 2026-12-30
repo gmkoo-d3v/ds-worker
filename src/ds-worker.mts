@@ -20,9 +20,11 @@ import {
   readConfigSnapshot,
   realHome,
   redactJsonValue,
+  resolveAllowDotenv,
   resolveRoleConfig,
   resolveStateDirFromSnapshot,
   sandboxPolicy,
+  shouldBlockProjectSecrets,
   verifyNetworkPolicy,
 } from "./config.mts";
 import type { ConfigSnapshot, ResolvedRoleConfig, SandboxPolicy, VerifyNetworkPolicy } from "./config.mts";
@@ -58,6 +60,7 @@ import { finalSweep } from "./process-sweep.mts";
 import { buildUserMessage, getRolePrompt } from "./prompts.mts";
 import type { AttachedFile } from "./prompts.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, ensureMktempShim, v3SandboxProblem } from "./sandbox.mts";
+import { isProjectSecretPath, projectSecretBlockedMessage } from "./tools.mts";
 import { runConnect } from "./connect.mts";
 import { runMcp } from "./mcp.mts";
 import { runSetup } from "./setup.mts";
@@ -106,6 +109,7 @@ options:
   --detach                   start in background and return immediately with run ID & PID
   --json                     print the result as one JSON v2 object
   --fail-on-verdict          exit 6 when worker is not DONE or critic is FIX_NEEDED
+  --allow-dotenv             allow project secret files (.env, private keys) on remote endpoints
   --quiet                    suppress summary and progress heartbeats on stderr (keep errors)
   --progress-interval <sec>  periodic progress heartbeat on stderr (default 60, 0 = never)
 not for direct:
@@ -152,6 +156,7 @@ type Options = {
   verify: string;
   json: boolean;
   failOnVerdict: boolean;
+  allowDotenv: boolean;
   quiet: boolean;
   detach: boolean;
   internalDetachedRun: string | null;
@@ -168,6 +173,7 @@ type ValidatedRun = {
   redact: (s: string) => string;
   netPolicy: VerifyNetworkPolicy;
   attachments: AttachedFile[];
+  blockProjectSecrets: boolean;
 };
 
 type Logs = { raw: string; err: string; verify: string };
@@ -448,6 +454,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
   let verify = "";
   let json = false;
   let failOnVerdict = false;
+  let allowDotenv = false;
   let quiet = false;
   let detach = false;
   let internalDetachedRun: string | null = null;
@@ -566,6 +573,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
       case "--detach": detach = true; break;
       case "--json": json = true; outputJson = true; break;
       case "--fail-on-verdict": failOnVerdict = true; break;
+      case "--allow-dotenv": allowDotenv = true; break;
       case "--quiet": quiet = true; break;
       case "-h":
       case "--help": usage();
@@ -670,7 +678,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
 
   return {
     role, model, modelExplicit, endpoint, apiKeyEnv, effort, wire, dir, realDir: real, variant, verify,
-    json, failOnVerdict, quiet, detach, internalDetachedRun, progress: Number(progress), files, prompt,
+    json, failOnVerdict, allowDotenv, quiet, detach, internalDetachedRun, progress: Number(progress), files, prompt,
     idleTimeout: Number(idleTimeout), maxRuntime: Number(maxRuntime), deadlineMs,
   };
 }
@@ -697,6 +705,7 @@ function buildDetachedChildArgs(options: Options, run: string): string[] {
   }
   if (options.json) args.push("--json");
   if (options.failOnVerdict) args.push("--fail-on-verdict");
+  if (options.allowDotenv) args.push("--allow-dotenv");
   if (options.quiet) args.push("--quiet");
   args.push("-");
   return args;
@@ -777,10 +786,27 @@ function validateRunInputs(
   if (resolved.endpoint === "") {
     throw new Refusal(`no endpoint configured for role '${options.role}' (set DS_ENDPOINT or DS_${options.role.toUpperCase()}_ENDPOINT, or pass --endpoint)`, 2);
   }
+  let validatedEp;
   try {
-    validateV3Endpoint(resolved.endpoint, resolved.apiKey !== "");
+    validatedEp = validateV3Endpoint(resolved.endpoint, resolved.apiKey !== "");
   } catch (error) {
     throw new Refusal(redact(error instanceof Error ? error.message : String(error)), 2);
+  }
+  let allowDotenvPolicy;
+  try {
+    allowDotenvPolicy = resolveAllowDotenv(snapshot, options.allowDotenv, process.env);
+  } catch (error) {
+    throw new Refusal(redact(error instanceof Error ? error.message : String(error)), 2);
+  }
+  const blockProjectSecrets = shouldBlockProjectSecrets(allowDotenvPolicy, validatedEp.loopback);
+  if (blockProjectSecrets) {
+    for (const file of options.files) {
+      let realFile = file;
+      try { realFile = realpathSync.native(file); } catch {}
+      if (isProjectSecretPath(file) || isProjectSecretPath(realFile)) {
+        throw new Refusal(projectSecretBlockedMessage(file), 2);
+      }
+    }
   }
   const netPolicy = verifyNetworkPolicy(stateDir, snapshot);
   for (const w of netPolicy.warnings) process.stderr.write(`ds-worker: warning: ${redact(w)}\n`);
@@ -823,7 +849,7 @@ function validateRunInputs(
     throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec)", 2);
   }
 
-  return { resolved, redact, netPolicy, attachments };
+  return { resolved, redact, netPolicy, attachments, blockProjectSecrets };
 }
 
 async function runV3(
@@ -914,6 +940,7 @@ async function runV3(
         activeConfigPath: snapshot.path,
         sandbox: sandboxMode,
         verifyNetwork: netPolicy.value,
+        blockProjectSecrets: validated.blockProjectSecrets,
         deadlineMs: options.deadlineMs,
         cancel: cancel.signal,
         redact,
@@ -1311,6 +1338,7 @@ async function runV3(
         activeConfigPath: snapshot.path,
         sandbox: readerSandboxMode,
         verifyNetwork: "none",
+        blockProjectSecrets: validated.blockProjectSecrets,
         deadlineMs: options.deadlineMs,
         cancel: cancel.signal,
         redact,

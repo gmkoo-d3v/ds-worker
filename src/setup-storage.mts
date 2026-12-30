@@ -25,6 +25,7 @@ import {
   isSecretLikeEnvName,
   normalizeEndpointForBinding,
   overlapsPi,
+  parseAllowDotenv,
   parseConfigValue,
   pathsOverlap,
   realHome,
@@ -250,6 +251,14 @@ export function validateSetupEntry(
   if (key === "DS_VERIFY_NETWORK") {
     if (value !== "none" && value !== "loopback") {
       throw new SetupError(`${key} must be 'none' or 'loopback'`, 2);
+    }
+    return;
+  }
+  if (key === "DS_ALLOW_DOTENV") {
+    try {
+      parseAllowDotenv(value, key);
+    } catch (error) {
+      throw new SetupError(error instanceof Error ? error.message : String(error), 2);
     }
   }
 }

@@ -45,8 +45,14 @@ worker's tools see the project as it is, and `apply` can name every path from on
 
 Files are copied with copy-on-write where the file system supports it
 (`COPYFILE_FICLONE`). On APFS that costs next to nothing; on Linux ext4 it is a full
-copy. Ignored files such as `node_modules` and `.env` are copied, so `--verify` works.
-The worker can read them, as it could in the user's folder.
+copy. Ignored files such as `node_modules` and `.env` are copied into `work/`, so
+`--verify` commands (such as `pytest` or `npm test` reading `.env`) keep working.
+Model file tools (`read`, `edit`, `write`, `grep`, `glob`, `list`) and CLI `--file`
+block project secret files (`.env`, `.env.*` except `.env.example`/`.sample`/`.template`/`.dist`/`.defaults`,
+private keys, keystores, `.netrc`/`.npmrc`/`.pypirc`) on non-loopback endpoints by
+default unless `--allow-dotenv` or `DS_ALLOW_DOTENV=1` is set (`DS_ALLOW_DOTENV=0`
+blocks them on loopback endpoints too). Because `work/` keeps the copied files for
+`--verify`, `worker` `bash` commands still see copied `work/` files when they run.
 
 Not copied, and listed in `excluded` with a reason:
 

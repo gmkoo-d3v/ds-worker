@@ -20,7 +20,7 @@ const DS_WORKER_VALUE_FLAGS = new Set([
     "--file", "--model", "--endpoint", "--api-key-env", "--effort", "--wire",
     "--max-runtime", "--dir", "--variant", "--idle-timeout", "--verify", "--progress-interval",
 ]);
-const DS_WORKER_BOOL_FLAGS = new Set(["--json", "--fail-on-verdict", "--quiet"]);
+const DS_WORKER_BOOL_FLAGS = new Set(["--json", "--fail-on-verdict", "--quiet", "--allow-dotenv"]);
 const PS_SCRIPT_SUFFIX_RE = /[\\/](?:ds-worker(?:\.mjs|\.mts)?)(?=\s|$)/g;
 const PS_PATH_BOUNDARY_RE = /\s(?:[\\/]|--?[A-Za-z]|[A-Za-z]:\\|\.\.?[\\/])/;
 const PS_SECOND_PATH_RE = /\s(?:[\\/]|\.\.?[\\/]|[A-Za-z]:\\)/;

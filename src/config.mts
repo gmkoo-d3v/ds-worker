@@ -220,6 +220,7 @@ export const V3_BASE_KEYS = [
   "DS_STATE_DIR",
   "DS_WORKER_SANDBOX",
   "DS_VERIFY_NETWORK",
+  "DS_ALLOW_DOTENV",
 ] as const;
 
 export const V3_ALL_KEYS: readonly string[] = [
@@ -1211,6 +1212,44 @@ const DUMMY_API_KEY_VALUES = new Set([
   "no-key",
   "anything",
 ]);
+
+export type AllowDotenvPolicy = "default" | "allow" | "block";
+
+export function parseAllowDotenv(raw: string, sourceLabel = "DS_ALLOW_DOTENV"): AllowDotenvPolicy {
+  if (raw === "") return "default";
+  if (CTRL_RE.test(raw)) {
+    throw new ConfigError(`${sourceLabel} must be 1|true|yes|on|0|false|no|off`);
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on") {
+    return "allow";
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no" || normalized === "off") {
+    return "block";
+  }
+  throw new ConfigError(`${sourceLabel} must be 1|true|yes|on|0|false|no|off`);
+}
+
+export function resolveAllowDotenv(
+  snapshot: ConfigSnapshot,
+  cliAllowDotenv: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): AllowDotenvPolicy {
+  const envRaw = Object.hasOwn(env, "DS_ALLOW_DOTENV") && env.DS_ALLOW_DOTENV !== undefined
+    ? env.DS_ALLOW_DOTENV
+    : "";
+  const cfgRaw = snapshot.entries.get("DS_ALLOW_DOTENV") ?? "";
+  const effectiveRaw = envRaw !== "" ? envRaw : cfgRaw;
+  const parsed = parseAllowDotenv(effectiveRaw, "DS_ALLOW_DOTENV");
+  if (cliAllowDotenv) return "allow";
+  return parsed;
+}
+
+export function shouldBlockProjectSecrets(policy: AllowDotenvPolicy, isLoopbackEndpoint: boolean): boolean {
+  if (policy === "allow") return false;
+  if (policy === "block") return true;
+  return !isLoopbackEndpoint;
+}
 
 export function findDummyOrShortApiKeyReason(key: string): string | null {
   if (key === "") return null;

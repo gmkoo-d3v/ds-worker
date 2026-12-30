@@ -72,6 +72,7 @@ DS_CONTEXT_WINDOW=131072
 #DS_IDLE_TIMEOUT=1200           # seconds (idle time without output)
 #DS_MAX_RUNTIME=3600            # seconds (total wall-clock cap)
 #DS_STATE_DIR=~/.local/state/ds-worker
+#DS_ALLOW_DOTENV=               # unset: block project secret files on remote endpoints, allow on loopback; 1/true: allow everywhere; 0/false: block everywhere (including loopback)
 
 # Default user config (~/.config/ds-worker/config) only; refused in env, CLI,
 # or redirected DS_CONFIG / XDG_CONFIG_HOME files.

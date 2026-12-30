@@ -39,6 +39,7 @@ try {
         rootDir: req.rootDir,
         cwd: req.cwd,
         rejectHardlinks: req.rejectHardlinks,
+        blockProjectSecrets: req.blockProjectSecrets === true,
     }, toolName, req.args);
     writeReply(result);
 }

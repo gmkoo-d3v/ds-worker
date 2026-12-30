@@ -16,6 +16,7 @@ import {
   maskApiKeyEnvName,
   normalizeEffort,
   overlapsPi,
+  parseAllowDotenv,
   readConfigSnapshot,
   realHome,
   resolveRoleConfig,
@@ -162,14 +163,25 @@ async function doctorV3(args: string[], snapshot: ConfigSnapshot): Promise<numbe
 
   const idleVal = process.env.DS_IDLE_TIMEOUT || snapshot.entries.get("DS_IDLE_TIMEOUT") || "1200";
   const maxVal = process.env.DS_MAX_RUNTIME || snapshot.entries.get("DS_MAX_RUNTIME") || "3600";
+  const allowDotenvRaw = (Object.hasOwn(process.env, "DS_ALLOW_DOTENV") && process.env.DS_ALLOW_DOTENV !== undefined && process.env.DS_ALLOW_DOTENV !== "")
+    ? process.env.DS_ALLOW_DOTENV
+    : (snapshot.entries.get("DS_ALLOW_DOTENV") ?? "");
   out(`  DS_STATE_DIR         ${stateDir}`);
   out(`  DS_IDLE_TIMEOUT      ${idleVal}`);
   out(`  DS_MAX_RUNTIME       ${maxVal}`);
+  out(`  DS_ALLOW_DOTENV      ${allowDotenvRaw || "(default: block remote, allow loopback)"}`);
   if (!isValidNonNegSafeInt(idleVal)) {
     report(`DS_IDLE_TIMEOUT invalid: must be an integer between 0 and ${Number.MAX_SAFE_INTEGER}`, false);
   }
   if (!isValidPosSafeInt(maxVal)) {
     report(`DS_MAX_RUNTIME invalid: must be an integer between 1 and ${Number.MAX_SAFE_INTEGER}`, false);
+  }
+  if (allowDotenvRaw !== "") {
+    try {
+      parseAllowDotenv(allowDotenvRaw, "DS_ALLOW_DOTENV");
+    } catch {
+      report("DS_ALLOW_DOTENV invalid: expected 1|true|yes|on|0|false|no|off", false);
+    }
   }
   const effortKeys = ["DS_EFFORT", ...V3_ROLES.map((r) => `DS_${r.toUpperCase()}_EFFORT`)];
   for (const key of effortKeys) {
