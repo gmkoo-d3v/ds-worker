@@ -35,7 +35,7 @@ import {
   STAGED_RESULT_FILENAME,
   allocateDetachedRunDir,
   isSafeRunId,
-  readDetachedMeta,
+  readDetachedMetaDetailed,
   resolveDetachedRunDir,
   runCancel,
   runStatus,
@@ -1770,9 +1770,13 @@ async function main(): Promise<void> {
       failOnVerdict: options.failOnVerdict,
       jsonMode: options.json,
     };
-    const existingMeta = readDetachedMeta(detachedRunDir, resolvedDetached.run);
-    if (typeof existingMeta?.block_project_secrets === "boolean") {
-      expectedBlockProjectSecrets = existingMeta.block_project_secrets;
+    const metaRes = readDetachedMetaDetailed(detachedRunDir, resolvedDetached.run);
+    if (metaRes.status !== "ok") {
+      const detail = metaRes.status === "absent" ? "detached.json is missing" : metaRes.error;
+      throw new Refusal(`detached run metadata validation failed (${metaRes.status}): ${detail}`, 2);
+    }
+    if (typeof metaRes.meta.block_project_secrets === "boolean") {
+      expectedBlockProjectSecrets = metaRes.meta.block_project_secrets;
     }
     writeLifecycle(detachedRunDir, "active");
   }

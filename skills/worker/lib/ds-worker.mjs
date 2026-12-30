@@ -7,7 +7,7 @@ import { RefusalError, estimateTokens, loadAttachmentsNoFollow, runAgentLoop } f
 import { LockHeldError, applyNamed, lock, promoteStagedResultFile, readJsonResultFile, readLifecycleDetailed, readValidStagedResult, writeLifecycle } from "./apply.mjs";
 import { fold } from "./capture.mjs";
 import { buildRedactor, canonicalPath, collectSecretValues, configPath, detectLegacyV2Config, normalizeEffort, overlapsPi, pathsOverlap, protectedPaths, readConfigSnapshot, realHome, redactJsonValue, resolveAllowDotenv, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, shouldBlockProjectSecrets, verifyNetworkPolicy, } from "./config.mjs";
-import { DEFAULT_PROGRESS_INTERVAL_SEC, DetachRefusalError, RESULT_MAX_BYTES, STAGED_RESULT_FILENAME, allocateDetachedRunDir, isSafeRunId, readDetachedMeta, resolveDetachedRunDir, runCancel, runStatus, runWait, serializeBoundedResultJson, spawnDetachedRun, startProgressHeartbeat, updateDetachedCompleted, } from "./detach.mjs";
+import { DEFAULT_PROGRESS_INTERVAL_SEC, DetachRefusalError, RESULT_MAX_BYTES, STAGED_RESULT_FILENAME, allocateDetachedRunDir, isSafeRunId, readDetachedMetaDetailed, resolveDetachedRunDir, runCancel, runStatus, runWait, serializeBoundedResultJson, spawnDetachedRun, startProgressHeartbeat, updateDetachedCompleted, } from "./detach.mjs";
 import { DEFAULT_GC_TTL_MS, parseDurationMs, runGc } from "./gc.mjs";
 import { HelperLaunchRefusal, HelperSweepError, removeRunInHelperSandboxSync, runBashInHands, runHelperInSandbox } from "./hands.mjs";
 import { deserializeCapture, serializeCapture } from "./helper-runner.mjs";
@@ -1788,9 +1788,13 @@ async function main() {
             failOnVerdict: options.failOnVerdict,
             jsonMode: options.json,
         };
-        const existingMeta = readDetachedMeta(detachedRunDir, resolvedDetached.run);
-        if (typeof existingMeta?.block_project_secrets === "boolean") {
-            expectedBlockProjectSecrets = existingMeta.block_project_secrets;
+        const metaRes = readDetachedMetaDetailed(detachedRunDir, resolvedDetached.run);
+        if (metaRes.status !== "ok") {
+            const detail = metaRes.status === "absent" ? "detached.json is missing" : metaRes.error;
+            throw new Refusal(`detached run metadata validation failed (${metaRes.status}): ${detail}`, 2);
+        }
+        if (typeof metaRes.meta.block_project_secrets === "boolean") {
+            expectedBlockProjectSecrets = metaRes.meta.block_project_secrets;
         }
         writeLifecycle(detachedRunDir, "active");
     }

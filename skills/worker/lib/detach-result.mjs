@@ -414,7 +414,10 @@ export function readDetachedMetaDetailed(runDir, expectedRun = basename(runDir))
         if (typeof obj.api_key_env === "string" && SAFE_ENV_NAME_RE.test(obj.api_key_env)) {
             meta.api_key_env = obj.api_key_env;
         }
-        if (typeof obj.block_project_secrets === "boolean") {
+        if (Object.hasOwn(obj, "block_project_secrets") && obj.block_project_secrets !== undefined) {
+            if (typeof obj.block_project_secrets !== "boolean") {
+                return { status: "invalid", error: "detached.json block_project_secrets must be a boolean" };
+            }
             meta.block_project_secrets = obj.block_project_secrets;
         }
         if (typeof obj.exit === "number" && Number.isInteger(obj.exit))

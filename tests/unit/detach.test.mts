@@ -4072,3 +4072,144 @@ require("node:module").syncBuiltinESMExports();
   }
   assert.equal(mock.requests.length, 0, "no model request may be sent when detached secret policy drifts");
 });
+
+test("detached child fails closed on EIO or malformed block_project_secrets while allowing valid legacy metadata", async (t) => {
+  const mock = await startMockServer(t, (_req, res) => sendSse(res, "### SUMMARY\nLegacy ok.\n### FINDINGS\nNone.\n### SEARCH COVERAGE\n1 file.\n### GAPS\nNone."));
+  const h = createHarness(t, mock.endpoint);
+  writeFileSync(join(h.repoDir, ".env"), "SECRET_KEY=SENTINEL_META_FAILCLOSED_888\n");
+  const baseCfg = readFileSync(h.configFile, "utf8").replace(/^DS_ALLOW_DOTENV=.*$/gm, "").trimEnd();
+  writeFileSync(h.configFile, `${baseCfg}\nDS_ALLOW_DOTENV=0\n`, { mode: 0o600 });
+
+  const eioMarker = join(h.root, "child-eio-fired");
+  const eioHook = join(h.root, "child-meta-eio.cjs");
+  writeFileSync(
+    eioHook,
+    `const fs = require("node:fs");
+const origOpenSync = fs.openSync;
+const isChild = process.argv.includes("--internal-detached-run");
+let fired = false;
+if (isChild) {
+  fs.openSync = function (p, ...rest) {
+    if (!fired && String(p).endsWith("detached.json")) {
+      fired = true;
+      fs.writeFileSync(${JSON.stringify(eioMarker)}, "1");
+      const err = new Error("injected detached.json EIO");
+      err.code = "EIO";
+      throw err;
+    }
+    return origOpenSync.call(this, p, ...rest);
+  };
+  require("node:module").syncBuiltinESMExports();
+}
+`,
+    { mode: 0o600 },
+  );
+
+  const eioEnv: NodeJS.ProcessEnv = {
+    ...h.env,
+    NODE_OPTIONS: `${h.env.NODE_OPTIONS} --require=${eioHook}`,
+  };
+  const launchEio = await runCli(
+    ["explorer", "--detach", "--dir", h.repoDir, "--json", "List files"],
+    eioEnv,
+    h.repoDir,
+  );
+  assert.equal(launchEio.code, 0, `${launchEio.stderr} ${launchEio.stdout}`);
+  const eioLaunched = JSON.parse(launchEio.stdout) as { run: string; run_dir: string };
+  const waitEio = await runCli(
+    ["wait", eioLaunched.run, "--timeout", "10", "--poll-ms", "50", "--json"],
+    h.env,
+    h.repoDir,
+  );
+  assert.equal(existsSync(eioMarker), true, "expected child EIO hook to fire");
+  assert.equal(waitEio.code, 2, `${waitEio.stdout} ${waitEio.stderr}`);
+  const waitEioJson = JSON.parse(waitEio.stdout) as { outcome: string; exit: number; errors: string[] };
+  assert.equal(waitEioJson.outcome, "REFUSED");
+  assert.equal(waitEioJson.exit, 2);
+  assert.ok(
+    waitEioJson.errors.some((e) => /detached run metadata validation failed \(read_error\)/.test(e)),
+    JSON.stringify(waitEioJson.errors),
+  );
+  assert.equal(readLifecycle(eioLaunched.run_dir)?.state, "finalized");
+  assert.equal(readDetachedMetaDetailed(eioLaunched.run_dir, eioLaunched.run).status, "ok");
+  assert.equal(mock.requests.length, 0);
+
+  const badRunId = "20261230-120000-malformed-explorer";
+  const badRunDir = join(h.stateDir, "runs", badRunId);
+  mkdirSync(badRunDir, { recursive: true, mode: 0o700 });
+  writeLifecycle(badRunDir, "active");
+  writeFileSync(
+    join(badRunDir, "detached.json"),
+    `${JSON.stringify({
+      schema_version: 1,
+      run: badRunId,
+      role: "explorer",
+      pid: process.pid,
+      started_at: new Date().toISOString(),
+      state: "running",
+      dir: h.repoDir,
+      fail_on_verdict: false,
+      json_mode: true,
+      result_path: join(badRunDir, "result.json"),
+      stdout_log: join(badRunDir, "detached.stdout.log"),
+      stderr_log: join(badRunDir, "detached.stderr.log"),
+      block_project_secrets: "true",
+    })}\n`,
+    { mode: 0o600 },
+  );
+  const badMetaRes = readDetachedMetaDetailed(badRunDir, badRunId);
+  assert.equal(badMetaRes.status, "invalid");
+  assert.match(badMetaRes.error, /block_project_secrets must be a boolean/);
+
+  const badChild = await runCli(
+    ["explorer", "--internal-detached-run", badRunId, "--dir", h.repoDir, "--json", "List files"],
+    h.env,
+    h.repoDir,
+  );
+  assert.equal(badChild.code, 2, `${badChild.stdout} ${badChild.stderr}`);
+  const badResult = readResultFile(badRunDir);
+  assert.ok(badResult !== null);
+  assert.equal(badResult.data.outcome, "REFUSED");
+  assert.equal(badResult.data.exit, 2);
+  assert.ok(
+    Array.isArray(badResult.data.errors)
+      && (badResult.data.errors as string[]).some((e) => /detached run metadata validation failed \(invalid\)/.test(e)),
+    JSON.stringify(badResult.data.errors),
+  );
+  assert.equal(readLifecycle(badRunDir)?.state, "finalized");
+  assert.equal(mock.requests.length, 0);
+
+  const legacyRunId = "20261230-120001-legacy-explorer";
+  const legacyRunDir = join(h.stateDir, "runs", legacyRunId);
+  mkdirSync(legacyRunDir, { recursive: true, mode: 0o700 });
+  writeLifecycle(legacyRunDir, "active");
+  writeDetachedMetaAtomic(legacyRunDir, {
+    schema_version: 1,
+    run: legacyRunId,
+    role: "explorer",
+    pid: process.pid,
+    started_at: new Date().toISOString(),
+    state: "running",
+    dir: h.repoDir,
+    fail_on_verdict: false,
+    json_mode: true,
+    result_path: join(legacyRunDir, "result.json"),
+    stdout_log: join(legacyRunDir, "detached.stdout.log"),
+    stderr_log: join(legacyRunDir, "detached.stderr.log"),
+  });
+  const legacyMetaRes = readDetachedMetaDetailed(legacyRunDir, legacyRunId);
+  assert.equal(legacyMetaRes.status, "ok");
+  assert.equal(legacyMetaRes.meta.block_project_secrets, undefined);
+
+  const legacyChild = await runCli(
+    ["explorer", "--internal-detached-run", legacyRunId, "--dir", h.repoDir, "--json", "List files"],
+    h.env,
+    h.repoDir,
+  );
+  assert.equal(legacyChild.code, 0, `${legacyChild.stdout} ${legacyChild.stderr}`);
+  const legacyResult = readResultFile(legacyRunDir);
+  assert.ok(legacyResult !== null);
+  assert.equal(legacyResult.data.outcome, "CLEAN_RESULT");
+  assert.equal(legacyResult.data.exit, 0);
+  assert.equal(readLifecycle(legacyRunDir)?.state, "finalized");
+});
