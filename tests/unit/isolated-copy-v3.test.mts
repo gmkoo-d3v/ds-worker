@@ -305,3 +305,30 @@ test("P5.9 L1: runStamp appends 4-hex random suffix to avoid same-second same-PI
   }
   assert.ok(seen.size > 1, "same-second same-PID runStamp calls must include random suffix");
 });
+
+test("single-pass walk excludes nested .git repositories while copying and scanning sibling subtrees", () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-iso-nested-git-")));
+  const src = join(root, "src");
+  const dst = join(root, "dst");
+  mkdirSync(join(src, "keep", "deep"), { recursive: true });
+  mkdirSync(join(src, "nested-repo", ".git"), { recursive: true });
+  try {
+    writeFileSync(join(src, "keep", "deep", "ok.txt"), "ok\n");
+    writeFileSync(join(src, "nested-repo", ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(src, "nested-repo", "secret.txt"), "hidden\n");
+
+    const excluded = copyTree(src, dst, []);
+    assert.equal(excluded.some((e) => e.path === "nested-repo" && e.reason === "a repository of its own"), true);
+    assert.equal(existsSync(join(dst, "keep", "deep", "ok.txt")), true);
+    assert.equal(existsSync(join(dst, "nested-repo")), false);
+
+    const scanned = scanTree(src, []);
+    assert.equal(scanned.scan.has("keep/deep/ok.txt"), true);
+    assert.equal(scanned.scan.has("nested-repo"), false);
+    assert.equal(scanned.scan.has("nested-repo/secret.txt"), false);
+    assert.equal(scanned.excluded.some((e) => e.path === "nested-repo" && e.reason === "a repository of its own"), true);
+    assert.ok(scanned.excludedMeta.get("nested-repo")?.startsWith("a repository of its own\0dir:.git:dir:"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

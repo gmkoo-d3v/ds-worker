@@ -101,9 +101,40 @@ function walk(root: string, skip: string[], visit: Visit, excluded: Excluded[], 
     excluded.push({ path, reason });
     excludedMeta?.set(path, `${reason}\0${kind}\0${ino}\0${ctimeNs}`);
   };
-  const descend = (rel: string, abs: string): void => {
+  const descend = (rel: string, abs: string, dirStat?: BigIntStats): void => {
     checkDeadline(deadlineMs);
-    for (const raw of readdirSync(abs, { encoding: "buffer" })) {
+    const rawEntries = readdirSync(abs, { encoding: "buffer" });
+    if (rel !== "") {
+      const gitNames: string[] = [];
+      for (const raw of rawEntries) {
+        const name = raw.toString("utf8");
+        if (Buffer.from(name, "utf8").equals(raw) && fold(name) === ".git") {
+          gitNames.push(name);
+        }
+      }
+      if (gitNames.length > 0) {
+        gitNames.sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+        const innerGits: GitEntry[] = [];
+        for (const name of gitNames) {
+          try {
+            const entry = join(abs, name);
+            lstatSync(entry);
+            const stat = lstatSync(entry, { bigint: true });
+            innerGits.push({ name, kind: excludedKind(stat), ino: String(stat.ino), ctimeNs: stat.isDirectory() ? "" : String(stat.ctimeNs) });
+          } catch (error) {
+            if (absent(error)) continue;
+            throw error;
+          }
+        }
+        if (innerGits.length > 0) {
+          const sig = innerGits.map((g) => `${g.name}:${g.kind}:${g.ino}:${g.ctimeNs}`).join("\x1f");
+          recordExcl(rel, "a repository of its own", `dir:${sig}`, String(dirStat!.ino), "");
+          return;
+        }
+      }
+      visit(rel, abs, dirStat!);
+    }
+    for (const raw of rawEntries) {
       checkDeadline(deadlineMs);
       const name = raw.toString("utf8");
       if (!Buffer.from(name, "utf8").equals(raw)) {
@@ -124,14 +155,7 @@ function walk(root: string, skip: string[], visit: Visit, excluded: Excluded[], 
       }
       const stat = lstatSync(childAbs, { bigint: true });
       if (stat.isDirectory()) {
-        const innerGits = findGitEntries(childAbs);
-        if (innerGits.length > 0) {
-          const sig = innerGits.map((g) => `${g.name}:${g.kind}:${g.ino}:${g.ctimeNs}`).join("\x1f");
-          recordExcl(childRel, "a repository of its own", `dir:${sig}`, String(stat.ino), "");
-          continue;
-        }
-        visit(childRel, childAbs, stat);
-        descend(childRel, childAbs);
+        descend(childRel, childAbs, stat);
       } else if (stat.isFile() || stat.isSymbolicLink()) {
         visit(childRel, childAbs, stat);
       } else {

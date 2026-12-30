@@ -300,3 +300,43 @@ require("node:module").syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("capture in-process unchanged comparison catches exec-bit, multi-chunk (>64 KiB), and symlink target mismatches", () => {
+  const root = mkdtempSync(join(tmpdir(), "ds-cap-side-"));
+  try {
+    const base = join(root, "base");
+    const work = join(root, "work");
+    mkdirSync(base, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    const bigA = Buffer.alloc(150 * 1024, 0x41);
+    const bigB = Buffer.from(bigA);
+    bigB[140 * 1024] = 0x42;
+
+    writeFileSync(join(base, "script.sh"), "#!/bin/sh\necho ok\n", { mode: 0o644 });
+    writeFileSync(join(work, "script.sh"), "#!/bin/sh\necho ok\n", { mode: 0o644 });
+    writeFileSync(join(base, "big.bin"), bigA);
+    writeFileSync(join(work, "big.bin"), bigA);
+    symlinkSync("target-a", join(base, "link"));
+    symlinkSync("target-a", join(work, "link"));
+    const before = scanTree(work, []).scan;
+
+    chmodSync(join(base, "script.sh"), 0o755);
+    assert.throws(() => capture(root, before, [], false), /unchanged path differs from base: script\.sh/);
+    chmodSync(join(base, "script.sh"), 0o644);
+
+    writeFileSync(join(base, "big.bin"), bigB);
+    assert.throws(() => capture(root, before, [], false), /unchanged path differs from base: big\.bin/);
+    writeFileSync(join(base, "big.bin"), bigA);
+
+    unlinkSync(join(base, "link"));
+    symlinkSync("target-b", join(base, "link"));
+    assert.throws(() => capture(root, before, [], false), /unchanged path differs from base: link/);
+    unlinkSync(join(base, "link"));
+    symlinkSync("target-a", join(base, "link"));
+
+    const ok = capture(root, before, [], false);
+    assert.deepEqual(ok.changed, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { absent, fold } from "./io.mts";
 import { candidates, scanTree } from "./isolated-copy.mts";
@@ -48,6 +48,85 @@ const FLAGGED_CONFD_SEQS = [
   [".mise", "conf.d"], ["mise", "conf.d"], [".config", "mise", "conf.d"],
 ];
 const ARGS_PER_CALL = 64 * 1024;
+const COMPARE_CHUNK_BYTES = 64 * 1024;
+
+function readFullChunk(fd: number, buf: Buffer, expected: number): number {
+  let total = 0;
+  while (total < expected) {
+    const n = readSync(fd, buf, total, expected - total, null);
+    if (n === 0) break;
+    total += n;
+  }
+  return total;
+}
+
+function compareUnchangedSideBySide(
+  workRoot: string,
+  baseRoot: string,
+  unchangedPaths: string[],
+  postScan: Scan,
+  baseScan: Scan,
+  deadlineMs?: number,
+): void {
+  const workBuf = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
+  const baseBuf = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
+  for (let i = 0; i < unchangedPaths.length; i += 1) {
+    if ((i & 255) === 0) remainingMs(deadlineMs);
+    const rel = unchangedPaths[i]!;
+    const workMeta = postScan.get(rel);
+    const baseMeta = baseScan.get(rel);
+    if (workMeta === undefined || baseMeta === undefined) {
+      throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
+    }
+    const workKind = workMeta[0];
+    const baseKind = baseMeta[0];
+    if (workKind !== baseKind || (workKind !== "f" && workKind !== "l")) {
+      throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
+    }
+    const workAbs = join(workRoot, rel);
+    const baseAbs = join(baseRoot, rel);
+    if (workKind === "l") {
+      const workTarget = readlinkSync(workAbs, { encoding: "buffer" });
+      const baseTarget = readlinkSync(baseAbs, { encoding: "buffer" });
+      if (!workTarget.equals(baseTarget)) {
+        throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
+      }
+      continue;
+    }
+    let workFd: number | undefined;
+    let baseFd: number | undefined;
+    try {
+      workFd = openSync(workAbs, constants.O_RDONLY | constants.O_NOFOLLOW);
+      baseFd = openSync(baseAbs, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const workStat = fstatSync(workFd);
+      const baseStat = fstatSync(baseFd);
+      if (
+        !workStat.isFile() ||
+        !baseStat.isFile() ||
+        workStat.size !== baseStat.size ||
+        ((workStat.mode & 0o100) !== 0) !== ((baseStat.mode & 0o100) !== 0)
+      ) {
+        throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
+      }
+      let left = workStat.size;
+      while (left > 0) {
+        const want = Math.min(COMPARE_CHUNK_BYTES, left);
+        const workRead = readFullChunk(workFd, workBuf, want);
+        const baseRead = readFullChunk(baseFd, baseBuf, want);
+        if (workRead !== want || baseRead !== want || workBuf.compare(baseBuf, 0, want, 0, want) !== 0) {
+          throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
+        }
+        left -= want;
+      }
+      if (readSync(workFd, workBuf, 0, 1, null) !== 0 || readSync(baseFd, baseBuf, 0, 1, null) !== 0) {
+        throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${rel}`);
+      }
+    } finally {
+      if (workFd !== undefined) closeSync(workFd);
+      if (baseFd !== undefined) closeSync(baseFd);
+    }
+  }
+}
 
 export function cleanGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -396,13 +475,7 @@ export function capture(run: string, before: Scan, excludedAtCopy: Excluded[], i
   }
   const unchangedPaths = [...unchangedSet];
   if (unchangedPaths.length > 0) {
-    const workUnchanged = hashSide(gitDir, work, unchangedPaths, () => remainingMs(deadlineMs), false);
-    const baseUnchanged = hashSide(gitDir, base, unchangedPaths, () => remainingMs(deadlineMs), false);
-    for (const p of unchangedPaths) {
-      if (workUnchanged.get(p) !== baseUnchanged.get(p)) {
-        throw new Error(`post-A manifest consistency check failed: unchanged path differs from base: ${p}`);
-      }
-    }
+    compareUnchangedSideBySide(work, base, unchangedPaths, postScan2.scan, baseScan.scan, deadlineMs);
   }
 
   const refusedMeta = new Map<string, string>();
