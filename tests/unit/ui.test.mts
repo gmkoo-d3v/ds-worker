@@ -242,7 +242,9 @@ test("ui server enforces 127.0.0.1, session cookie, CSRF, Host/Origin, body cap,
     assert.equal(saved.status, 200);
     assert.equal(saved.body.includes("super-direct-secret-999"), false);
     assert.equal(saved.body.includes("fw-env-secret-must-never-leak"), false);
-    assert.equal(statSync(cfg).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(cfg).mode & 0o777, 0o600);
+    }
     assert.match(readFileSync(cfg, "utf8"), /DS_API_KEY=super-direct-secret-999/);
 
     const st = await rawHttp({ port: running.port, path: "/api/state", headers: { Cookie: cookie, "X-DS-Token": csrf } });
@@ -687,20 +689,22 @@ test("ui #4/#22/#26: masks secret-like apiKeyEnv, rejects malformed/absolute URL
     assert.equal(badVerifyNet.status, 400);
 
     // #22: Read-only config dir returns clean HTTP 403 without leaking .config.tmp-*.
-    chmodSync(cfgDir, 0o500);
-    try {
-      const roSave = await rawHttp({
-        port: running.port,
-        method: "POST",
-        path: "/api/save",
-        headers: authHeaders,
-        body: JSON.stringify({ role: "default", model: "blocked-by-ro" }),
-      });
-      assert.equal(roSave.status, 403, roSave.body);
-      assert.match(JSON.parse(roSave.body).error, /permission denied/i);
-      assert.equal(roSave.body.includes(".config.tmp-"), false);
-    } finally {
-      chmodSync(cfgDir, 0o700);
+    if (process.platform !== "win32") {
+      chmodSync(cfgDir, 0o500);
+      try {
+        const roSave = await rawHttp({
+          port: running.port,
+          method: "POST",
+          path: "/api/save",
+          headers: authHeaders,
+          body: JSON.stringify({ role: "default", model: "blocked-by-ro" }),
+        });
+        assert.equal(roSave.status, 403, roSave.body);
+        assert.match(JSON.parse(roSave.body).error, /permission denied/i);
+        assert.equal(roSave.body.includes(".config.tmp-"), false);
+      } finally {
+        chmodSync(cfgDir, 0o700);
+      }
     }
 
     // #26: Concurrent /api/probe cap (max 2 -> 3rd gets HTTP 429; slots freed after completion).
@@ -1444,23 +1448,25 @@ test("ui P5.7: explicit inherit state (Astra #13 / Sol #3), LAN rebind clearStal
     assert.match(domErr.getEl("cfg-error-banner").textContent, /Config error:/);
 
     // 8. Carbon #7: /api/connect returns clean HTTP 400 (never HTTP 500) on read-only target dir.
-    const roHermes = join(home, ".hermes", "skills");
-    mkdirSync(roHermes, { recursive: true, mode: 0o700 });
-    chmodSync(roHermes, 0o500);
-    try {
-      const connFail = await rawHttp({
-        port: running.port,
-        method: "POST",
-        path: "/api/connect",
-        headers: authHeaders,
-        body: JSON.stringify({ tools: ["hermes"], unlink: false }),
-      });
-      assert.equal(connFail.status, 400, connFail.body);
-      const connFailJson = JSON.parse(connFail.body);
-      assert.equal(connFailJson.ok, false);
-      assert.match(String(connFailJson.error ?? ""), /permission denied/i);
-    } finally {
-      chmodSync(roHermes, 0o700);
+    if (process.platform !== "win32") {
+      const roHermes = join(home, ".hermes", "skills");
+      mkdirSync(roHermes, { recursive: true, mode: 0o700 });
+      chmodSync(roHermes, 0o500);
+      try {
+        const connFail = await rawHttp({
+          port: running.port,
+          method: "POST",
+          path: "/api/connect",
+          headers: authHeaders,
+          body: JSON.stringify({ tools: ["hermes"], unlink: false }),
+        });
+        assert.equal(connFail.status, 400, connFail.body);
+        const connFailJson = JSON.parse(connFail.body);
+        assert.equal(connFailJson.ok, false);
+        assert.match(String(connFailJson.error ?? ""), /permission denied/i);
+      } finally {
+        chmodSync(roHermes, 0o700);
+      }
     }
   } finally {
     await running.close();
@@ -1749,5 +1755,29 @@ test("ui html selector offers none..max and off effort options", () => {
   const html = renderHtml("test-csrf");
   for (const lvl of ["none", "low", "medium", "high", "max", "off"]) {
     assert.match(html, new RegExp(`<option value="${lvl}">${lvl}</option>`));
+  }
+});
+
+test("win32 native: ui uses rundll32.exe for openBrowser and starts with USERPROFILE fallback", { skip: process.platform !== "win32" }, async () => {
+  const srcText = readFileSync(new URL("../../src/ui.mjs", import.meta.url), "utf8");
+  assert.match(srcText, /rundll32\.exe/);
+  assert.match(srcText, /url\.dll,FileProtocolHandler/);
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-win32-"));
+  const home = join(root, "home");
+  const cfg = join(root, "cfg", "config");
+  mkdirSync(home, { recursive: true });
+  const ui = await import(UI_URL) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: cfg,
+    env: { USERPROFILE: home },
+    noOpen: true,
+  });
+  try {
+    assert.ok(running.port > 0);
+    assert.ok(running.baseUrl.startsWith("http://127.0.0.1:"));
+  } finally {
+    await running.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

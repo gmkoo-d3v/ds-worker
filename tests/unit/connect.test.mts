@@ -114,7 +114,7 @@ test("connect list, link individual/all, and unlink only ds-worker symlinks", ()
     assert.equal(readlinkSync(join(home, ".claude", "skills", "worker")), skill);
   }));
 
-test("connect backs up regular file, keeps real directory, and never unlinks foreign targets", () =>
+test("connect backs up regular file, keeps real directory, and never unlinks foreign targets", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const claudeDest = join(home, ".claude", "skills", "worker");
     mkdirSync(join(home, ".claude", "skills"), { recursive: true });
@@ -265,7 +265,7 @@ test("connect tool tiers (core vs extra), core group linking, and agy/gemini pat
     assert.match(ioHelp.stdout.text(), /ds-worker connect codex --mcp/);
   }));
 
-test("connect codex --mcp creates 0600 config.toml, links skill, resolves command path, and is idempotent", () =>
+test("connect codex --mcp creates 0600 config.toml, links skill, resolves command path, and is idempotent", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const codexHome = join(root, "codex-home");
     const codexConfig = join(codexHome, "config.toml");
@@ -346,7 +346,7 @@ test("connect codex --mcp creates 0600 config.toml, links skill, resolves comman
     assert.ok(readFileSync(codexConfig, "utf8").includes(`command = ${JSON.stringify(customCmd)}`));
   }));
 
-test("connect codex --mcp updates existing config.toml preserving comments, multi-line strings/arrays, 0600 mode, and backup", () =>
+test("connect codex --mcp updates existing config.toml preserving comments, multi-line strings/arrays, 0600 mode, and backup", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const codexHome = join(root, "codex-home");
     const codexConfig = join(codexHome, "config.toml");
@@ -584,7 +584,7 @@ test("connect codex --mcp refuses duplicate/ambiguous/sub-table definitions with
     }
   }));
 
-test("connect codex --mcp refuses symlinked config.toml, symlinked parent dir, non-regular file, and ~/.pi overlap", () =>
+test("connect codex --mcp refuses symlinked config.toml, symlinked parent dir, non-regular file, and ~/.pi overlap", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     // 1. Symlinked config.toml (target must remain untouched on both install and unlink).
     const symHome = join(root, "sym-config-home");
@@ -736,7 +736,7 @@ test("connect codex --mcp extracts env_vars from DS_CONFIG snapshot + env withou
     }
   }));
 
-test("connect codex --mcp --unlink removes only MCP entry, keeps Codex skill symlink, and is idempotent", () =>
+test("connect codex --mcp --unlink removes only MCP entry, keeps Codex skill symlink, and is idempotent", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const codexHome = join(root, "codex-unlink");
     const codexConfig = join(codexHome, "config.toml");
@@ -923,6 +923,9 @@ test("connect codex --mcp edge cases: both-quoted header, CRLF unlink, >2 MiB re
     const leakedSecret = "fw_live_MUST_NOT_LEAK_FROM_BAD_CFG";
     writeFileSync(badCfgFile, `DS_API_KEY=${leakedSecret}\nDS_API_KEY_ENV=IGNORED_FROM_ERR_SNAP\n`, { mode: 0o644 });
     chmodSync(badCfgFile, 0o644);
+    if (process.platform === "win32") {
+      spawnSync("icacls.exe", [badCfgFile, "/grant", "*S-1-1-0:(R)"], { encoding: "utf8", windowsHide: true });
+    }
 
     const c3 = join(root, "edge-3");
     const ioKept = captureStreams();
@@ -1221,7 +1224,7 @@ test("connect #28: refuses inline env = { ... } inside [mcp_servers.ds-worker] c
     }
   }));
 
-test("connect Sol #1: aborts on concurrent TOML edits in both connect and unlink, enforces lock file, and recovers stale locks", () =>
+test("connect Sol #1: aborts on concurrent TOML edits in both connect and unlink, enforces lock file, and recovers stale locks", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const cmd = join(root, "bin", "ds-worker");
 
@@ -1592,7 +1595,7 @@ test("connect Sol #2: preserves user-configured keys in [mcp_servers.ds-worker] 
     assert.equal(readFileSync(envCfg, "utf8"), envContent);
   }));
 
-test("connect Carbon #7: linkTool uses atomic rename without stray temp links and handles read-only FS errors cleanly without throwing", () =>
+test("connect Carbon #7: linkTool uses atomic rename without stray temp links and handles read-only FS errors cleanly without throwing", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     // 1. Replacing an existing other symlink leaves zero .link.tmp-* files behind.
     const otherTarget = join(root, "other-skill");
@@ -1630,7 +1633,7 @@ test("connect Carbon #7: linkTool uses atomic rename without stray temp links an
     }
   }));
 
-test("connect P5.8 M11: exclusive symlinkSync on absent destination backs up concurrently created regular file and keeps concurrently created directory", () =>
+test("connect P5.8 M11: exclusive symlinkSync on absent destination backs up concurrently created regular file and keeps concurrently created directory", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const require = createRequire(import.meta.url);
     const fsCjs = require("node:fs") as typeof import("node:fs");
@@ -1713,7 +1716,7 @@ test("connect P5.8 M11: exclusive symlinkSync on absent destination backs up con
     }
   }));
 
-test("connect P5.9 H4: atomic move-to-backup preserves concurrent regular file edits and foreign-symlink replacement never clobbers concurrent regular file", () =>
+test("connect P5.9 H4: atomic move-to-backup preserves concurrent regular file edits and foreign-symlink replacement never clobbers concurrent regular file", { skip: process.platform === "win32" }, () =>
   withEnv(async ({ root, home, xdg, skill, connect }) => {
     const require = createRequire(import.meta.url);
     const fsCjs = require("node:fs") as typeof import("node:fs");
@@ -1812,7 +1815,7 @@ test("connect P5.9 H4: atomic move-to-backup preserves concurrent regular file e
     }
   }));
 
-test("FINAL-r15 B3 (R15-M2): unlinkTool leaves foreign symlinks untouched without moving aside", async () => {
+test("FINAL-r15 B3 (R15-M2): unlinkTool leaves foreign symlinks untouched without moving aside", { skip: process.platform === "win32" }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-connect-r15-"));
   const connect = await import(CONNECT_URL) as typeof Connect;
   try {
@@ -1849,7 +1852,7 @@ test("FINAL-r15 B3 (R15-M2): unlinkTool leaves foreign symlinks untouched withou
   }
 });
 
-test("FINAL-r16 B7 (Astra M6): unlinkTool returns false on realpath EIO (pre/post-move) and aside unlinkSync EIO", async () => {
+test("FINAL-r16 B7 (Astra M6): unlinkTool returns false on realpath EIO (pre/post-move) and aside unlinkSync EIO", { skip: process.platform === "win32" }, async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "ds-connect-r16-")));
   const connect = await import(CONNECT_URL) as typeof Connect;
   const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
@@ -1908,3 +1911,17 @@ test("FINAL-r16 B7 (Astra M6): unlinkTool returns false on realpath EIO (pre/pos
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("win32 native: connect links and unlinks directory junctions unprivileged", { skip: process.platform !== "win32" }, () =>
+  withEnv(async ({ home, xdg, skill, connect }) => {
+    const dest = join(home, ".claude", "skills", "worker");
+    const linked = connect.applyConnectAction(["claude"], false, { home, xdgConfigHome: xdg, skillDir: skill });
+    assert.equal(linked.ok, true, linked.messages.join("; "));
+    assert.equal(lstatSync(dest).isSymbolicLink(), true);
+    assert.equal(linked.statuses.find((s) => s.id === "claude")?.status, "linked");
+
+    const unlinked = connect.applyConnectAction(["claude"], true, { home, xdgConfigHome: xdg, skillDir: skill });
+    assert.equal(unlinked.ok, true, unlinked.messages.join("; "));
+    assert.equal(lstatSync(dest, { throwIfNoEntry: false }), undefined);
+    assert.equal(unlinked.statuses.find((s) => s.id === "claude")?.status, "not linked");
+  }));

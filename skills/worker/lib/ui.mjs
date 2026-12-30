@@ -8,7 +8,7 @@ import { V3_ROLES, buildRedactor, canonicalPath, collectSecretValues, configPath
 import { CONNECT_TOOLS, applyConnectAction, getConnectStatuses } from "./connect.mjs";
 import { FIREWORKS_MODEL_CONTEXTS } from "./fireworks-catalog.mjs";
 import { HttpClientError, probeModels } from "./http-client.mjs";
-import { callerDir } from "./io.mjs";
+import { IS_WIN32, callerDir, foldPath, resolveHome } from "./io.mjs";
 import { SETUP_PRESETS, SetupError, updateConfigFileAtomic } from "./setup.mjs";
 import { renderHtml } from "./ui-html.mjs";
 const MAX_BODY_BYTES = 64 * 1024;
@@ -93,7 +93,7 @@ function isTrustedTarget(targetConfig) {
     }
     if (validateConfigDirAncestors(dirname(trusted), { allowMissing: true }) !== null)
         return false;
-    return canonicalPath(targetConfig, callerDir()) === canonicalPath(trusted);
+    return foldPath(canonicalPath(targetConfig, callerDir())) === foldPath(canonicalPath(trusted));
 }
 function rolePrefix(role) {
     return role === "default" ? "DS_" : `DS_${role.toUpperCase()}_`;
@@ -187,6 +187,7 @@ function runDoctorSubprocess(doctorScript, mode, targetConfig, env, redact) {
             env: { ...env, DS_CONFIG: targetConfig },
             stdio: ["ignore", "pipe", "pipe"],
             timeout: 20_000,
+            windowsHide: true,
         });
         let out = "";
         const push = (chunk) => {
@@ -200,6 +201,18 @@ function runDoctorSubprocess(doctorScript, mode, targetConfig, env, redact) {
     });
 }
 function openBrowser(url) {
+    if (IS_WIN32) {
+        try {
+            const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
+                stdio: "ignore",
+                detached: true,
+                windowsHide: true,
+            });
+            child.unref();
+        }
+        catch { }
+        return;
+    }
     const cmd = process.platform === "darwin" ? "open" : process.platform === "linux" ? "xdg-open" : null;
     if (!cmd)
         return;
@@ -212,7 +225,7 @@ function openBrowser(url) {
 export async function startUiServer(opts = {}) {
     const portRequested = opts.port ?? 0;
     const env = opts.env ?? process.env;
-    const home = opts.home ?? env.HOME ?? "";
+    const home = opts.home ?? resolveHome(env);
     const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
     const targetConfig = resolve(callerDir(), opts.configPath ?? resolveConfigPath(env, { home, xdgConfigHome }));
     if (overlapsPi(targetConfig, callerDir(), home)) {

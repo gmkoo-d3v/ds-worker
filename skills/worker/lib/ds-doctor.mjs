@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { join } from "node:path";
 import { V3_ALL_KEYS, V3_LEGACY_KEY_MAP, V3_ROLES, buildRedactor, collectSecretValues, configPath, detectLegacyV2Config, findDummyOrShortApiKeyReason, isSecretLikeEnvName, maskApiKeyEnvName, normalizeEffort, overlapsPi, parseAllowDotenv, readConfigSnapshot, realHome, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
 import { HttpClientError, ProtocolError, callChatCompletions, callResponses, describeV3Endpoint, probeModels, validateV3Endpoint, } from "./http-client.mjs";
-import { callerDir, onPath, settle } from "./io.mjs";
+import { IS_WIN32, callerDir, onPath, resolveGitBashPath, resolveHome, settle } from "./io.mjs";
 import { ensureMktempShim, isOsSandboxSupportedPlatform, resolveBwrapPath, sandboxBackendForPlatform, v3SandboxProblem } from "./sandbox.mjs";
 const OFF = "run ds-doctor outside any outer sandbox; disabling the sandbox is trusted-home-config only and removes every boundary";
 const INITIAL_LIVE_PROBE_MAX_TOKENS = 512;
@@ -39,7 +39,7 @@ async function stopped() {
     return cancel.signal.aborted;
 }
 function checkRealDirCopies(out) {
-    const home = realHome() || process.env.HOME || "";
+    const home = realHome() || resolveHome(process.env);
     if (home === "")
         return;
     for (const rel of [
@@ -235,6 +235,10 @@ async function doctorV3(args, snapshot) {
     if (configOnly)
         return failed ? 1 : 0;
     report("git is on PATH", onPath("git"));
+    if (IS_WIN32) {
+        const gitBash = resolveGitBashPath();
+        report(gitBash !== null ? `git bash: ${gitBash}` : "git bash not found (install Git for Windows or set DS_GIT_BASH)", gitBash !== null);
+    }
     const sbBackend = sandboxBackendForPlatform(process.platform);
     if (sbPolicy.value === "on" && !isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
         report("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", false);
@@ -302,9 +306,14 @@ async function doctorV3(args, snapshot) {
         }
     }
     else if (sbPolicy.value === "off") {
-        out("--    v3 sandbox: off");
-        if (sbBackend === "bwrap" && resolveBwrapPath() !== null) {
-            out("      bwrap available; set DS_WORKER_SANDBOX=on in trusted home config to enable");
+        if (IS_WIN32) {
+            out("--    v3 sandbox: off (native Windows; OS sandbox requires macOS or Linux)");
+        }
+        else {
+            out("--    v3 sandbox: off");
+            if (sbBackend === "bwrap" && resolveBwrapPath() !== null) {
+                out("      bwrap available; set DS_WORKER_SANDBOX=on in trusted home config to enable");
+            }
         }
     }
     if (offline)

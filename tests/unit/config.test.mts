@@ -2,10 +2,13 @@ import "./isolated-env.mts";
 import { test } from "node:test";
 import fc from "fast-check";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Config from "../../src/config.mts";
+import { findOnPath, isAbsCleanPath, onPath, resolveGitBashPath, resolveHome } from "../../src/io.mts";
+import { updateConfigFileAtomic } from "../../src/setup-storage.mts";
 
 const CONFIG_URL = new URL("../../src/config.mjs", import.meta.url).href;
 const EXAMPLE = new URL("../../../../../skills/worker/config.example", import.meta.url);
@@ -54,7 +57,7 @@ test("defaults apply when neither is set", () =>
   withConfig(null, {}, (c) => {
     const snap = c.readConfigSnapshot();
     const state = c.resolveStateDirFromSnapshot(snap);
-    assert.equal(state, `${process.env.HOME}/.local/state/ds-worker`);
+    assert.equal(state, join(process.env.HOME!, ".local", "state", "ds-worker"));
     assert.equal(c.sandboxPolicy().value, process.platform === "darwin" ? "on" : "off");
     assert.equal(c.sandboxPolicy().source, "default");
   }));
@@ -79,8 +82,8 @@ test("a quoted value keeps its # and spaces, and a note after the quote is dropp
   withConfig('DS_STATE_DIR="/x/project #2/state" # note\n', {}, (c) => assert.equal(c.readConfigSnapshot().entries.get("DS_STATE_DIR"), "/x/project #2/state")));
 
 test("~ in DS_STATE_DIR becomes $HOME, from the file and from the environment", async () => {
-  await withConfig("DS_STATE_DIR=~/state\n", {}, (c) => assert.equal(c.resolveStateDirFromSnapshot(c.readConfigSnapshot()), `${process.env.HOME}/state`));
-  await withConfig(null, { DS_STATE_DIR: "~/env" }, (c) => assert.equal(c.resolveStateDirFromSnapshot(c.readConfigSnapshot()), `${process.env.HOME}/env`));
+  await withConfig("DS_STATE_DIR=~/state\n", {}, (c) => assert.equal(c.resolveStateDirFromSnapshot(c.readConfigSnapshot()), join(process.env.HOME!, "state")));
+  await withConfig(null, { DS_STATE_DIR: "~/env" }, (c) => assert.equal(c.resolveStateDirFromSnapshot(c.readConfigSnapshot()), join(process.env.HOME!, "env")));
   await withConfig("DS_STATE_DIR=~\n", {}, (c) => assert.equal(c.resolveStateDirFromSnapshot(c.readConfigSnapshot()), process.env.HOME));
   await withConfig("DS_STATE_DIR=~alice/state\n", {}, (c) => assert.equal(c.resolveStateDirFromSnapshot(c.readConfigSnapshot()), "~alice/state"));
 });
@@ -200,21 +203,23 @@ test("sandboxPolicy accepts 0600 trusted home off, rejects symlink/group-writabl
     });
     writeFileSync(cfgFile, 'DS_WORKER_SANDBOX="off"junk\n');
     await withConfig(null, { HOME: rh }, (c) => assert.ok(c.sandboxPolicy().error));
-    writeFileSync(cfgFile, "DS_WORKER_SANDBOX=off\n");
-    chmodSync(cfgFile, 0o620);
-    await withConfig(null, { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
-      const p = c.sandboxPolicy();
-      assert.ok(p.error !== null && p.error.includes("ownership/permission/symlink"));
-    });
-    const target = join(dir, "target-cfg");
-    writeFileSync(target, "DS_WORKER_SANDBOX=on\n", { mode: 0o600 });
-    rmSync(cfgFile);
-    symlinkSync(target, cfgFile);
-    await withConfig(null, { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
-      const p = c.sandboxPolicy();
-      assert.ok(p.error !== null && p.error.includes("symlink"));
-    });
-    rmSync(cfgFile);
+    if (process.platform !== "win32") {
+      writeFileSync(cfgFile, "DS_WORKER_SANDBOX=off\n");
+      chmodSync(cfgFile, 0o620);
+      await withConfig(null, { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
+        const p = c.sandboxPolicy();
+        assert.ok(p.error !== null && p.error.includes("ownership/permission/symlink"));
+      });
+      const target = join(dir, "target-cfg");
+      writeFileSync(target, "DS_WORKER_SANDBOX=on\n", { mode: 0o600 });
+      rmSync(cfgFile);
+      symlinkSync(target, cfgFile);
+      await withConfig(null, { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
+        const p = c.sandboxPolicy();
+        assert.ok(p.error !== null && p.error.includes("symlink"));
+      });
+    }
+    rmSync(cfgFile, { force: true });
     writeFileSync(cfgFile, "DS_WORKER_SANDBOX=off\n" + "#".repeat(1024 * 1024) + "\nDS_WORKER_SANDBOX=on\n", { mode: 0o600 });
     chmodSync(cfgFile, 0o600);
     await withConfig(null, { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
@@ -227,18 +232,19 @@ test("sandboxPolicy accepts 0600 trusted home off, rejects symlink/group-writabl
       const p = c.sandboxPolicy(rh);
       assert.ok(p.error !== null && p.error.includes("DS_STATE_DIR"));
     });
+    const dirLinkType = process.platform === "win32" ? "junction" : undefined;
     const linkTarget = join(rh, ".pi", "agent");
     mkdirSync(linkTarget, { recursive: true });
     const linkDir = join(dir, "work");
     mkdirSync(linkDir, { recursive: true });
-    symlinkSync(linkTarget, join(linkDir, "lnk"));
+    symlinkSync(linkTarget, join(linkDir, "lnk"), dirLinkType);
     await withConfig(null, { HOME: rh }, (c) => {
       const via = `${linkDir}/lnk/../secret`;
       assert.equal(c.overlapsPi(via), true);
     });
     const deepSub = join(dir, "deep", "sub");
     mkdirSync(deepSub, { recursive: true });
-    symlinkSync(deepSub, join(dir, "sym"));
+    symlinkSync(deepSub, join(dir, "sym"), dirLinkType);
     await withConfig(null, { DS_CONFIG: `${dir}/sym/../cfg` }, (c) => {
       assert.equal(c.protectedPaths(join(dir, "state"))[0], c.canonicalPath(`${dir}/sym/../cfg`));
     });
@@ -299,11 +305,11 @@ test("both trusted policies re-read the file when the active snapshot's parent w
     const alt = join(dir, "other");
     mkdirSync(home, { mode: 0o700 });
     mkdirSync(join(alt, "ds-worker"), { recursive: true, mode: 0o700 });
-    symlinkSync(alt, parent);
+    symlinkSync(alt, parent, process.platform === "win32" ? "junction" : undefined);
     writeFileSync(c.configPath, "DS_WORKER_SANDBOX=off\nDS_VERIFY_NETWORK=loopback\n", { mode: 0o600 });
     const old = c.readConfigSnapshot();
     assert.equal(old.error, null);
-    rmSync(parent);
+    rmSync(parent, { recursive: true, force: true });
     mkdirSync(join(parent, "ds-worker"), { recursive: true, mode: 0o700 });
     writeFileSync(c.configPath, "DS_WORKER_SANDBOX=on\nDS_VERIFY_NETWORK=none\n", { mode: 0o600 });
     const sandbox = c.sandboxPolicy(undefined, old);
@@ -315,7 +321,7 @@ test("redirected config cannot authorize either trusted policy through ~/.pi", (
   withConfig("DS_MODEL=m\n", {}, (c, dir) => {
     const home = join(dir, "home");
     mkdirSync(join(home, ".pi", "ds-worker"), { recursive: true, mode: 0o700 });
-    symlinkSync(join(home, ".pi"), join(home, ".config"));
+    symlinkSync(join(home, ".pi"), join(home, ".config"), process.platform === "win32" ? "junction" : undefined);
     const snap = c.readConfigSnapshot();
     for (const policy of [c.sandboxPolicy(undefined, snap), c.verifyNetworkPolicy(undefined, snap)]) {
       assert.equal(policy.error, "trusted home config overlaps ~/.pi");
@@ -527,6 +533,65 @@ test("case-insensitive path guards catch non-existent case variants on macOS/Win
   } finally {
     osCjs.userInfo = origUserInfo;
     syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("win32 native: resolveHome, findOnPath, resolveGitBashPath, isAbsCleanPath, and NTFS ACL hardening/rejection", { skip: process.platform !== "win32" }, async () => {
+  assert.equal(resolveHome({ USERPROFILE: "C:\\Users\\demo" }), "C:\\Users\\demo");
+  assert.equal(resolveHome({ HOME: "C:\\Users\\h", USERPROFILE: "C:\\Users\\u" }), "C:\\Users\\h");
+
+  assert.equal(isAbsCleanPath("C:\\Users\\demo\\repo"), true);
+  assert.equal(isAbsCleanPath("C:\\"), true);
+  assert.equal(isAbsCleanPath("C:\\Users\\..\\demo"), false);
+  assert.equal(isAbsCleanPath("C:/Users/demo"), false);
+  assert.equal(isAbsCleanPath("C:relative"), false);
+  assert.equal(isAbsCleanPath("/unix/path"), false);
+
+  const dir = mkdtempSync(join(tmpdir(), "ds-unit-win32-"));
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, "sampletool.CMD"), "@echo ok\n");
+    mkdirSync(join(binDir, "dirtool.exe"), { recursive: true });
+    assert.equal(findOnPath("sampletool", `"${binDir}";C:\\Nonexistent`), join(binDir, "sampletool.CMD"));
+    assert.equal(findOnPath("dirtool", binDir), null);
+    assert.equal(onPath("git"), true);
+
+    const savedGitBash = process.env.DS_GIT_BASH;
+    process.env.DS_GIT_BASH = "C:\\Windows\\System32\\bash.exe";
+    try {
+      const resolvedBash = resolveGitBashPath();
+      assert.ok(resolvedBash !== null);
+      assert.equal(resolvedBash.toLowerCase().includes("\\windows\\system32\\bash.exe"), false);
+    } finally {
+      if (savedGitBash === undefined) delete process.env.DS_GIT_BASH;
+      else process.env.DS_GIT_BASH = savedGitBash;
+    }
+
+    const cfgDir = join(dir, "cfg");
+    const cfgFile = join(cfgDir, "config");
+    updateConfigFileAtomic(cfgFile, new Map([
+      ["DS_ENDPOINT", "https://api.example.com/v1"],
+      ["DS_MODEL", "demo-model"],
+      ["DS_API_KEY", "sk-win32-acl-test-value"],
+    ]));
+    await withConfig(null, { DS_CONFIG: cfgFile }, (c) => {
+      const snap = c.readConfigSnapshot(cfgFile);
+      assert.equal(snap.error, null);
+      assert.equal(snap.hasDirectApiKey, true);
+    });
+
+    const grantRes = spawnSync("icacls.exe", [cfgFile, "/grant", "*S-1-1-0:(R)"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(grantRes.status, 0);
+    await withConfig(null, { DS_CONFIG: cfgFile }, (c) => {
+      const snap = c.readConfigSnapshot(cfgFile);
+      assert.ok(snap.error !== null && snap.error.includes("NTFS permissions"));
+    });
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

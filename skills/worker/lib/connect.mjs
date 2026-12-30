@@ -3,6 +3,7 @@ import { linkSync, lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync,
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { overlapsPi, } from "./config.mjs";
+import { IS_WIN32, foldPath, resolveHome } from "./io.mjs";
 import { applyCodexMcpUnlink, commitCodexMcpInstall, ensureCodexDirSafe, getCodexMcpStatus, prepareCodexMcpInstall, updateCodexMcpToml, } from "./connect-toml.mjs";
 export { getCodexMcpStatus, updateCodexMcpToml };
 export const CONNECT_TOOLS = [
@@ -109,7 +110,7 @@ function inspectStatus(dest, skillReal) {
         return "not linked";
     if (st.isSymbolicLink()) {
         const destReal = safeRealpath(dest);
-        return destReal !== null && destReal === skillReal ? "linked" : "other symlink";
+        return destReal !== null && foldPath(destReal) === foldPath(skillReal) ? "linked" : "other symlink";
     }
     if (st.isDirectory())
         return "real directory";
@@ -174,10 +175,18 @@ function reserveSiblingPlaceholder(prefix) {
     }
     throw new Error(`could not reserve temporary path for ${prefix}`);
 }
+function createSkillLink(target, dest) {
+    if (IS_WIN32) {
+        symlinkSync(target, dest, "junction");
+    }
+    else {
+        symlinkSync(target, dest);
+    }
+}
 function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink) {
     try {
         if (wasSymlink) {
-            symlinkSync(readlinkSync(savedPath, { encoding: "buffer" }), dest);
+            createSkillLink(readlinkSync(savedPath, { encoding: "buffer" }), dest);
             unlinkSync(savedPath);
         }
         else {
@@ -187,7 +196,6 @@ function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink) {
         return true;
     }
     catch {
-        // Preserve savedPath if dest already reappeared or restore failed.
         return false;
     }
 }
@@ -205,14 +213,13 @@ function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr) {
             if (existing === undefined) {
                 mkdirSync(parent, { recursive: true });
                 try {
-                    symlinkSync(skillDir, dest);
+                    createSkillLink(skillDir, dest);
                     stdout.write(`linked ${tool.id.padEnd(9)} ${dest} -> ${skillDir}\n`);
                     return true;
                 }
                 catch (error) {
                     if (error?.code !== "EEXIST")
                         throw error;
-                    // Destination appeared concurrently — re-lstat and handle without data loss.
                     existing = lstatSync(dest, { throwIfNoEntry: false });
                     if (existing === undefined)
                         continue;
@@ -220,7 +227,7 @@ function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr) {
             }
             if (existing.isSymbolicLink()) {
                 const destReal = safeRealpath(dest);
-                if (destReal !== null && destReal === skillReal) {
+                if (destReal !== null && foldPath(destReal) === foldPath(skillReal)) {
                     stdout.write(`ok     ${tool.id.padEnd(9)} already linked -> ${dest}\n`);
                     return true;
                 }
@@ -299,7 +306,7 @@ function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr) {
                 throw postMoveError;
             }
             try {
-                symlinkSync(skillDir, dest);
+                createSkillLink(skillDir, dest);
             }
             catch (error) {
                 const code = error?.code;
@@ -316,7 +323,7 @@ function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr) {
                         stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
                         return true;
                     }
-                    if (after?.isSymbolicLink() && safeRealpath(dest) === skillReal) {
+                    if (after?.isSymbolicLink() && safeRealpath(dest) !== null && foldPath(safeRealpath(dest)) === foldPath(skillReal)) {
                         stdout.write(`ok     ${tool.id.padEnd(9)} already linked -> ${dest}\n`);
                         return true;
                     }
@@ -375,12 +382,18 @@ function unlinkTool(tool, dest, skillReal, home, stdout, stderr) {
                 stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(preReal.error)}\n`);
                 return false;
             }
-            if (preReal.status !== 'ok' || preReal.path !== skillReal) {
+            if (preReal.status !== 'ok' || foldPath(preReal.path) !== foldPath(skillReal)) {
                 stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a other symlink, not a ds-worker symlink)\n`);
                 return true;
             }
             const parent = dirname(dest);
             const aside = reserveSiblingPlaceholder(join(parent, `.link.aside-${process.pid.toString(36)}`));
+            if (IS_WIN32) {
+                try {
+                    unlinkSync(aside);
+                }
+                catch { }
+            }
             try {
                 renameSync(dest, aside);
             }
@@ -402,7 +415,7 @@ function unlinkTool(tool, dest, skillReal, home, stdout, stderr) {
                     const asideReal = inspectRealpath(aside);
                     if (asideReal.status === 'error')
                         throw asideReal.error;
-                    asideIsSkill = asideReal.status === 'ok' && asideReal.path === skillReal;
+                    asideIsSkill = asideReal.status === 'ok' && foldPath(asideReal.path) === foldPath(skillReal);
                 }
             }
             catch (err) {
@@ -495,7 +508,7 @@ function printList(home, xdgConfigHome, skillReal, stdout, codexHomeOpt, env = p
     }
 }
 export function getConnectStatuses(opts = {}) {
-    const home = opts.home ?? process.env.HOME ?? "";
+    const home = opts.home ?? resolveHome(process.env);
     const xdgConfigHome = opts.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? "";
     const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
     const skillReal = safeRealpath(skillDir) ?? skillDir;
@@ -507,7 +520,7 @@ export function getConnectStatuses(opts = {}) {
     });
 }
 export function applyConnectAction(toolIds, unlink, opts = {}) {
-    const home = opts.home ?? process.env.HOME ?? "";
+    const home = opts.home ?? resolveHome(process.env);
     const xdgConfigHome = opts.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? "";
     const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
     const skillReal = safeRealpath(skillDir) ?? skillDir;
@@ -538,7 +551,7 @@ export async function runConnect(argv, opts = {}) {
     const stderr = opts.stderr ?? process.stderr;
     const stdin = opts.stdin ?? process.stdin;
     const env = opts.env ?? process.env;
-    const home = opts.home ?? env.HOME ?? "";
+    const home = opts.home ?? resolveHome(env);
     const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
     const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
     const isTTY = opts.isTTY ?? Boolean(stdin.isTTY);

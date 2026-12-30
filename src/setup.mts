@@ -55,7 +55,7 @@ export {
   validateMergedWireConfig,
   validateSetupEntry,
 };
-import { callerDir } from "./io.mts";
+import { callerDir, foldPath } from "./io.mts";
 
 const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -175,6 +175,7 @@ function defaultRunDoctor(targetConfig: string, env: NodeJS.ProcessEnv = process
   const res = spawnSync(process.execPath, [doctorScript, "--offline"], {
     env: { ...env, DS_CONFIG: targetConfig },
     stdio: "inherit",
+    windowsHide: true,
   });
   return res.status ?? 1;
 }
@@ -456,7 +457,7 @@ export async function runSetup(argv: string[], opts: SetupOptions = {}): Promise
     trustedAncestorsBad = validateConfigDirAncestors(dirname(trusted), { allowMissing: true }) !== null;
   }
   const isRedirected = trusted === "" || trustedIsSymlink || trustedAncestorsBad
-    || canonicalPath(targetConfig, callerDir()) !== canonicalPath(trusted);
+    || foldPath(canonicalPath(targetConfig, callerDir())) !== foldPath(canonicalPath(trusted));
   if (isRedirected) {
     if (updates.get("DS_WORKER_SANDBOX") === "off") {
       stderr.write("ds-worker setup: DS_WORKER_SANDBOX=off is only allowed in the trusted home config\n");

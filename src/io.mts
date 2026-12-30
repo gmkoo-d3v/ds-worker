@@ -1,9 +1,61 @@
-import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import { accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { userInfo } from "node:os";
+import { delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 
 const CHUNK = 64 * 1024;
 const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+export const IS_WIN32 = process.platform === "win32";
+export const DEV_NULL = IS_WIN32 ? "NUL" : "/dev/null";
 export const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+
+export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
+  if (typeof env.HOME === "string" && env.HOME !== "") return env.HOME;
+  if (IS_WIN32 && typeof env.USERPROFILE === "string" && env.USERPROFILE !== "") return env.USERPROFILE;
+  try {
+    return userInfo().homedir || "";
+  } catch {
+    return "";
+  }
+}
+
+export function isAbsCleanPath(p: unknown, maxLen?: number): p is string {
+  if (typeof p !== "string" || p === "" || /[\0\r\n]/.test(p)) return false;
+  if (maxLen !== undefined && p.length > maxLen) return false;
+  if (!IS_WIN32) {
+    if (!p.startsWith("/")) return false;
+    if (p === "/") return true;
+    const parts = p.slice(1).split("/");
+    return parts.length > 0 && parts.every((s) => s !== "" && s !== "." && s !== "..");
+  }
+  if (!/^[A-Za-z]:\\/.test(p) || p.includes("/")) return false;
+  if (p.length === 3) return true;
+  const parts = p.slice(3).split("\\");
+  return parts.length > 0 && parts.every((s) => s !== "" && s !== "." && s !== "..");
+}
+
+export function openNoFollowSync(path: string, flags: number, mode?: number): number {
+  if (!IS_WIN32) {
+    const f = flags | (constants.O_NOFOLLOW ?? 0);
+    return mode === undefined ? openSync(path, f) : openSync(path, f, mode);
+  }
+  let ls: ReturnType<typeof lstatSync> | undefined;
+  try {
+    ls = lstatSync(path, { throwIfNoEntry: false });
+  } catch {
+    ls = undefined;
+  }
+  if (ls?.isSymbolicLink()) {
+    const err = new Error(`ELOOP: too many symbolic links encountered, open '${path}'`) as NodeJS.ErrnoException;
+    err.code = "ELOOP";
+    throw err;
+  }
+  return mode === undefined ? openSync(path, flags) : openSync(path, flags, mode);
+}
+
+export function fchmodDirSafeSync(fd: number, mode: number): void {
+  if (IS_WIN32) return;
+  fchmodSync(fd, mode);
+}
 
 export function fold(name: string): string {
   let current = name;
@@ -17,15 +69,19 @@ export function fold(name: string): string {
 
 function stripTrailingSep(path: string): string {
   if (path === "") return "";
+  const rootLen = parse(path).root.length;
+  const minLen = rootLen > 0 ? rootLen : 1;
   let end = path.length;
-  while (end > 1 && path[end - 1] === sep) end -= 1;
+  while (end > minLen && (path[end - 1] === sep || (IS_WIN32 && path[end - 1] === "/"))) end -= 1;
   return path.slice(0, end);
 }
 
 export function foldPath(path: string): string {
   const trimmed = stripTrailingSep(path);
+  const root = parse(trimmed).root;
   if (!CASE_INSENSITIVE_FS || trimmed === "" || trimmed === sep) return trimmed;
-  return trimmed.split(sep).map((seg) => {
+  if (IS_WIN32 && trimmed === root) return trimmed.toLowerCase();
+  return trimmed.split(IS_WIN32 ? /[\\/]/ : sep).map((seg) => {
     if (seg === "") return "";
     try {
       return fold(seg);
@@ -41,15 +97,16 @@ export function absent(error: unknown): boolean {
 }
 
 export function canonicalPath(p: string, baseDir?: string): string {
-  const raw = isAbsolute(p) ? p : `${baseDir ?? process.cwd()}/${p}`;
+  const raw = isAbsolute(p) ? p : `${baseDir ?? process.cwd()}${sep}${p}`;
   try {
     return realpathSync.native(raw);
   } catch {
-    // Fall through to segment-by-segment resolution so symlink segments before `..`
-    // are still expanded even on ENOENT, ENOTDIR, EACCES, or ELOOP.
   }
-  let cur: string = sep;
-  for (const seg of raw.split(sep)) {
+  const parsed = parse(raw);
+  const root = parsed.root || sep;
+  const rest = parsed.root ? raw.slice(parsed.root.length) : raw;
+  let cur: string = root;
+  for (const seg of rest.split(IS_WIN32 ? /[\\/]/ : sep)) {
     if (seg === "" || seg === ".") continue;
     if (seg === "..") {
       try {
@@ -60,7 +117,7 @@ export function canonicalPath(p: string, baseDir?: string): string {
       cur = dirname(cur);
       continue;
     }
-    const next = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    const next = cur === root ? `${root}${seg}` : `${cur}${sep}${seg}`;
     try {
       cur = realpathSync.native(next);
     } catch (error) {
@@ -155,7 +212,7 @@ export function tailLines(file: string, count: number): string {
 
 function readOpen(path: string, limit: number): Buffer | null {
   let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); } catch { return null; }
+  try { fd = openNoFollowSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); } catch { return null; }
   try {
     if (!fstatSync(fd).isFile()) return null;
     const parts: Buffer[] = [];
@@ -194,7 +251,7 @@ export function readWhole(path: string, max: number): { text: string; oversized:
 export function fileContains(path: string, needle: string): boolean {
   if (needle === "") return true;
   let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); } catch { return false; }
+  try { fd = openNoFollowSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); } catch { return false; }
   try {
     if (!fstatSync(fd).isFile()) return false;
     const step = Math.max(CHUNK, needle.length);
@@ -247,18 +304,73 @@ export function jqString(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+export function findOnPath(tool: string, pathEnv?: string): string | null {
+  const rawPath = pathEnv !== undefined
+    ? pathEnv
+    : (process.env.PATH === undefined ? (IS_WIN32 ? "" : "/usr/bin:/bin") : process.env.PATH);
+  if (rawPath === "") return null;
+  if (!IS_WIN32) {
+    for (const folder of rawPath.split(delimiter)) {
+      if (folder === "") continue;
+      const file = join(folder, tool);
+      if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+      try { accessSync(file, constants.X_OK); return file; } catch {}
+    }
+    return null;
+  }
+  const rawExt = process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD";
+  const exts = rawExt.split(";").map((e) => e.trim()).filter((e) => e !== "");
+  const hasExt = /\.[A-Za-z0-9]+$/.test(tool);
+  for (const rawFolder of rawPath.split(";")) {
+    const folder = rawFolder.trim().replace(/^"+|"+$/g, "");
+    if (folder === "") continue;
+    const candidates = hasExt ? [tool] : [tool, ...exts.map((e) => `${tool}${e}`)];
+    for (const name of candidates) {
+      const file = join(folder, name);
+      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+    }
+  }
+  return null;
+}
+
 export function onPath(tool: string): boolean {
-  const pathEnv = process.env.PATH === undefined ? "/usr/bin:/bin" : process.env.PATH;
-  if (pathEnv === "") return false;
-  return pathEnv.split(delimiter).some((folder) => {
-    if (folder === "") return false;
-    const file = join(folder, tool);
-    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-    try { accessSync(file, constants.X_OK); return true; } catch { return false; }
-  });
+  return findOnPath(tool) !== null;
+}
+
+function isWslBashPath(p: string): boolean {
+  const norm = p.replace(/\//g, "\\").toLowerCase();
+  return norm.endsWith("\\windows\\system32\\bash.exe")
+    || norm.endsWith("\\windows\\syswow64\\bash.exe")
+    || norm.includes("\\microsoft\\windowsapps\\bash.exe");
+}
+
+export function resolveGitBashPath(envPath?: string): string | null {
+  const candidates: string[] = [];
+  if (typeof process.env.DS_GIT_BASH === "string" && process.env.DS_GIT_BASH.trim() !== "") {
+    candidates.push(process.env.DS_GIT_BASH.trim());
+  }
+  const gitBin = findOnPath("git", envPath);
+  if (gitBin !== null) {
+    const gitRoot = resolve(dirname(gitBin), "..");
+    candidates.push(join(gitRoot, "bin", "bash.exe"), join(gitRoot, "usr", "bin", "bash.exe"));
+  }
+  const programFiles = [
+    process.env.ProgramFiles || "C:\\Program Files",
+    process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
+    process.env.LocalAppData ? join(process.env.LocalAppData, "Programs") : "",
+  ].filter(Boolean);
+  for (const base of programFiles) {
+    candidates.push(join(base, "Git", "bin", "bash.exe"), join(base, "Git", "usr", "bin", "bash.exe"));
+  }
+  for (const cand of candidates) {
+    if (isWslBashPath(cand)) continue;
+    if (statSync(cand, { throwIfNoEntry: false })?.isFile()) return cand;
+  }
+  return null;
 }
 
 export function callerDir(): string {
+  if (IS_WIN32) return process.cwd();
   const pwd = process.env.PWD;
   if (pwd !== undefined && pwd.startsWith("/")) {
     try {

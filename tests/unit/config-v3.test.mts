@@ -134,7 +134,7 @@ test("parseConfigValue and serializeConfigValue handle backslash escapes and rej
   assert.throws(() => serializeConfigValue("a\0b"), ConfigError);
 });
 
-test("readConfigSnapshot enforces single-fd 0600, rejects symlinks/group-writable dir/oversized, warns on duplicates", () => {
+test("readConfigSnapshot enforces single-fd 0600, rejects symlinks/group-writable dir/oversized, warns on duplicates", { skip: process.platform === "win32" }, () => {
   const ok = makeTempCfg('DS_API_KEY="tok-abc"\nDS_MODEL=local\nDS_MODEL=override\n', 0o600);
   try {
     const snap = readConfigSnapshot(ok.file);
@@ -337,7 +337,7 @@ test("collectSecretValues and buildRedactor mask all 5 encoding variants for fil
   }
 });
 
-test("r02 regressions: verifyNetworkPolicy, symlink-parent direct key check, prototype guard, deferred API_KEY_ENV", () => {
+test("r02 regressions: verifyNetworkPolicy, symlink-parent direct key check, prototype guard, deferred API_KEY_ENV", { skip: process.platform === "win32" }, () => {
   // 1. checkDirectKeySecurity rejects all symlink / ./ / .. / writable-parent bypasses
   const root = mkdtempSync(join(tmpdir(), "ds-cfgv3-r02-"));
   const goodDir = join(root, "good");

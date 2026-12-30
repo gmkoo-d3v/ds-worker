@@ -25,7 +25,7 @@ import { CONNECT_TOOLS, applyConnectAction, getConnectStatuses } from "./connect
 import type { ConnectToolId } from "./connect.mts";
 import { FIREWORKS_MODEL_CONTEXTS } from "./fireworks-catalog.mts";
 import { HttpClientError, probeModels } from "./http-client.mts";
-import { callerDir } from "./io.mts";
+import { IS_WIN32, callerDir, foldPath, resolveHome } from "./io.mts";
 import { SETUP_PRESETS, SetupError, updateConfigFileAtomic } from "./setup.mts";
 import { renderHtml } from "./ui-html.mts";
 
@@ -136,7 +136,7 @@ function isTrustedTarget(targetConfig: string): boolean {
     return false;
   }
   if (validateConfigDirAncestors(dirname(trusted), { allowMissing: true }) !== null) return false;
-  return canonicalPath(targetConfig, callerDir()) === canonicalPath(trusted);
+  return foldPath(canonicalPath(targetConfig, callerDir())) === foldPath(canonicalPath(trusted));
 }
 
 function rolePrefix(role: string): string {
@@ -238,6 +238,7 @@ function runDoctorSubprocess(doctorScript: string, mode: string, targetConfig: s
       env: { ...env, DS_CONFIG: targetConfig },
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 20_000,
+      windowsHide: true,
     });
     let out = "";
     const push = (chunk: Buffer | string): void => {
@@ -251,6 +252,17 @@ function runDoctorSubprocess(doctorScript: string, mode: string, targetConfig: s
 }
 
 function openBrowser(url: string): void {
+  if (IS_WIN32) {
+    try {
+      const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
+        stdio: "ignore",
+        detached: true,
+        windowsHide: true,
+      });
+      child.unref();
+    } catch {}
+    return;
+  }
   const cmd = process.platform === "darwin" ? "open" : process.platform === "linux" ? "xdg-open" : null;
   if (!cmd) return;
   try {
@@ -262,7 +274,7 @@ function openBrowser(url: string): void {
 export async function startUiServer(opts: UiServerOptions = {}): Promise<RunningUiServer> {
   const portRequested = opts.port ?? 0;
   const env = opts.env ?? process.env;
-  const home = opts.home ?? env.HOME ?? "";
+  const home = opts.home ?? resolveHome(env);
   const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
   const targetConfig = resolve(
     callerDir(),

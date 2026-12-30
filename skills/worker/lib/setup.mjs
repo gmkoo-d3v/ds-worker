@@ -9,7 +9,7 @@ export { SETUP_PRESETS };
 import { describeV3Endpoint, probeModels, validateV3Endpoint } from "./http-client.mjs";
 import { SetupError, checkParentDirSafe, clearStaleAuth, isDirectKeyName, parseExistingEntries, readExistingForUpdate, updateConfigFileAtomic, validateConfigUpdate, validateMergedAuthAndTransport, validateMergedWireConfig, validateSetupEntry, } from "./setup-storage.mjs";
 export { SetupError, clearStaleAuth, updateConfigFileAtomic, validateConfigUpdate, validateMergedAuthAndTransport, validateMergedWireConfig, validateSetupEntry, };
-import { callerDir } from "./io.mjs";
+import { callerDir, foldPath } from "./io.mjs";
 const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -109,6 +109,7 @@ function defaultRunDoctor(targetConfig, env = process.env) {
     const res = spawnSync(process.execPath, [doctorScript, "--offline"], {
         env: { ...env, DS_CONFIG: targetConfig },
         stdio: "inherit",
+        windowsHide: true,
     });
     return res.status ?? 1;
 }
@@ -439,7 +440,7 @@ export async function runSetup(argv, opts = {}) {
         trustedAncestorsBad = validateConfigDirAncestors(dirname(trusted), { allowMissing: true }) !== null;
     }
     const isRedirected = trusted === "" || trustedIsSymlink || trustedAncestorsBad
-        || canonicalPath(targetConfig, callerDir()) !== canonicalPath(trusted);
+        || foldPath(canonicalPath(targetConfig, callerDir())) !== foldPath(canonicalPath(trusted));
     if (isRedirected) {
         if (updates.get("DS_WORKER_SANDBOX") === "off") {
             stderr.write("ds-worker setup: DS_WORKER_SANDBOX=off is only allowed in the trusted home config\n");

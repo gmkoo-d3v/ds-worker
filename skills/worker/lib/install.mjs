@@ -1,14 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
+import { delimiter, dirname, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, overlapsPi, readConfigSnapshot, validateConfigDirAncestors } from "./config.mjs";
-import { onPath } from "./io.mjs";
+import { IS_WIN32, foldPath, onPath, resolveHome } from "./io.mjs";
 import { SetupError, updateConfigFileAtomic, validateConfigUpdate } from "./setup.mjs";
 const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
-const SKILL = join(ROOT, "skills/worker");
-const HOME = process.env.HOME ?? "";
-const LEGACY_OPENCODE_DIR = `${process.env.XDG_CONFIG_HOME || `${HOME}/.config`}/opencode`;
+const SKILL = join(ROOT, "skills", "worker");
+const HOME = resolveHome(process.env);
+const LEGACY_OPENCODE_DIR = join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "opencode");
 const HELP = [
     "install.sh — install or update standalone ds-worker v3 for the Big-3 coding tools",
     "             (Claude Code, Codex, and Antigravity agy / Gemini CLI).",
@@ -47,10 +47,18 @@ function mktemp(base) {
         }
     }
 }
-function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink) {
+function createLink(source, dest, asJunction) {
+    if (IS_WIN32 && asJunction) {
+        symlinkSync(source, dest, "junction");
+    }
+    else {
+        symlinkSync(source, dest);
+    }
+}
+function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink, asJunction = false) {
     try {
         if (wasSymlink) {
-            symlinkSync(readlinkSync(savedPath, { encoding: "buffer" }), dest);
+            createLink(readlinkSync(savedPath, { encoding: "buffer" }), dest, asJunction);
             unlinkSync(savedPath);
         }
         else {
@@ -59,17 +67,16 @@ function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink) {
         }
     }
     catch {
-        // Preserve savedPath if dest already reappeared or restore failed.
     }
 }
-function link(source, dest) {
+function link(source, dest, asJunction = false) {
     const parent = dirname(dest);
     for (let pass = 0; pass < 4; pass += 1) {
         let existing = lstatSync(dest, { throwIfNoEntry: false });
         if (existing === undefined) {
             mkdirSync(parent, { recursive: true });
             try {
-                symlinkSync(source, dest);
+                createLink(source, dest, asJunction);
                 return;
             }
             catch (error) {
@@ -80,19 +87,25 @@ function link(source, dest) {
                     continue;
             }
         }
-        if (existing.isDirectory()) {
+        if (existing.isDirectory() && !existing.isSymbolicLink()) {
             console.log(`KEPT ${dest}: it is a real directory; remove it to use this checkout`);
             return;
         }
         if (existing.isSymbolicLink()) {
             try {
-                if (readlinkSync(dest) === source)
+                if (foldPath(readlinkSync(dest)) === foldPath(source))
                     return;
             }
             catch { }
         }
         mkdirSync(parent, { recursive: true });
         let asidePath = mktemp(join(parent, `.link.aside-${process.pid.toString(36)}`));
+        if (IS_WIN32 && existing.isSymbolicLink()) {
+            try {
+                unlinkSync(asidePath);
+            }
+            catch { }
+        }
         try {
             renameSync(dest, asidePath);
         }
@@ -142,12 +155,12 @@ function link(source, dest) {
         }
         catch (error) {
             if (asidePath !== "") {
-                restoreMovedEntryBestEffort(asidePath, dest, movedIsSymlink);
+                restoreMovedEntryBestEffort(asidePath, dest, movedIsSymlink, asJunction);
             }
             throw error;
         }
         try {
-            symlinkSync(source, dest);
+            createLink(source, dest, asJunction);
             if (asidePath !== "") {
                 try {
                     unlinkSync(asidePath);
@@ -174,7 +187,7 @@ function link(source, dest) {
                 }
                 if (after?.isSymbolicLink()) {
                     try {
-                        if (readlinkSync(dest) === source)
+                        if (foldPath(readlinkSync(dest)) === foldPath(source))
                             return;
                     }
                     catch { }
@@ -185,7 +198,7 @@ function link(source, dest) {
                 restoreMovedEntryBestEffort(backupPath, dest, false);
             }
             else if (asidePath !== "") {
-                restoreMovedEntryBestEffort(asidePath, dest, movedIsSymlink);
+                restoreMovedEntryBestEffort(asidePath, dest, movedIsSymlink, asJunction);
                 asidePath = "";
             }
             throw error;
@@ -200,6 +213,16 @@ function link(source, dest) {
         }
     }
     die(`could not link ${dest}: concurrent destination changes`);
+}
+function installWinCmdShim(sourceCmd, destCmd) {
+    mkdirSync(dirname(destCmd), { recursive: true });
+    const targetLib = join(SKILL, "lib", destCmd.endsWith("ds-doctor.cmd") ? "ds-doctor.mjs" : "ds-worker.mjs");
+    const content = `@node "${targetLib}" %*\n`;
+    if (existsSync(sourceCmd) && !existsSync(targetLib)) {
+        copyFileSync(sourceCmd, destCmd);
+        return;
+    }
+    writeFileSync(destCmd, content, { encoding: "utf8" });
 }
 function checkLegacyOpenCodeArtifacts() {
     if (HOME === "")
@@ -266,9 +289,9 @@ try {
     if (overlapsPi(configPath))
         die(`DS_CONFIG (${configPath}) overlaps ~/.pi`);
     const binLinks = readdirSync(join(SKILL, "bin"))
-        .filter((name) => !name.startsWith("."))
+        .filter((name) => !name.startsWith(".") && (IS_WIN32 ? name.endsWith(".cmd") : !name.endsWith(".cmd")))
         .sort()
-        .map((name) => ({ source: join(SKILL, "bin", name), dest: join(HOME, ".local/bin", name) }));
+        .map((name) => ({ source: join(SKILL, "bin", name), dest: join(HOME, ".local", "bin", name) }));
     const defaultSkillDests = [
         join(HOME, ".claude", "skills", "worker"),
         join(HOME, ".codex", "skills", "worker"),
@@ -311,17 +334,22 @@ try {
         }
     }
     for (const { source, dest } of binLinks) {
-        link(source, dest);
+        if (IS_WIN32)
+            installWinCmdShim(source, dest);
+        else
+            link(source, dest, false);
     }
     for (const dest of defaultSkillDests) {
-        link(SKILL, dest);
+        link(SKILL, dest, true);
     }
     if (configLstat === undefined) {
         const dir = dirname(resolve(configPath));
-        const segs = dir.split("/").filter(Boolean);
-        let cur = "/";
+        const root = parse(dir).root || sep;
+        const rest = dir.slice(root.length);
+        const segs = rest.split(IS_WIN32 ? /[\\/]/ : "/").filter(Boolean);
+        let cur = root;
         for (const seg of segs) {
-            const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+            const next = cur === root ? `${root}${seg}` : `${cur}${sep}${seg}`;
             const st = lstatSync(next, { throwIfNoEntry: false });
             if (!st) {
                 try {
@@ -331,12 +359,14 @@ try {
                     if (error?.code !== "EEXIST")
                         throw error;
                 }
-                try {
-                    const cst = lstatSync(next);
-                    if (!cst.isSymbolicLink() && cst.isDirectory())
-                        chmodSync(next, 0o700);
+                if (!IS_WIN32) {
+                    try {
+                        const cst = lstatSync(next);
+                        if (!cst.isSymbolicLink() && cst.isDirectory())
+                            chmodSync(next, 0o700);
+                    }
+                    catch { }
                 }
-                catch { }
             }
             cur = next;
         }
@@ -376,8 +406,10 @@ try {
     if (!modelSet || !epSet) {
         console.log("next: run 'ds-worker setup' to configure your model and endpoint");
     }
-    if (!`:${process.env.PATH ?? ""}:`.includes(`:${HOME}/.local/bin:`)) {
-        console.log(`next: add ${HOME}/.local/bin to your PATH`);
+    const localBinDir = join(HOME, ".local", "bin");
+    const pathEntries = (process.env.PATH ?? "").split(delimiter).map((p) => foldPath(p.trim().replace(/^"+|"+$/g, "")));
+    if (!pathEntries.includes(foldPath(localBinDir))) {
+        console.log(`next: add ${localBinDir} to your PATH`);
     }
     console.log("done; check it with: ds-doctor");
 }

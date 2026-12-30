@@ -12,6 +12,7 @@ for (const key of Object.keys(process.env)) {
 const home = mkdtempSync(join(tmpdir(), "ds-test-home-"));
 after(() => rmSync(home, { recursive: true, force: true }));
 process.env.HOME = home;
+if (process.platform === "win32") process.env.USERPROFILE = home;
 delete process.env.XDG_CONFIG_HOME;
 delete process.env.XDG_STATE_HOME;
 const os = createRequire(import.meta.url)("node:os") as typeof import("node:os");

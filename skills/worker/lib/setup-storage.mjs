@@ -1,9 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmdirSync, unlinkSync, writeSync, } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { ConfigError, V3_ALL_KEYS, V3_ROLES, VALID_EFFORT_VALUES, canonicalPath, isSecretLikeEnvName, normalizeEndpointForBinding, overlapsPi, parseAllowDotenv, parseConfigValue, pathsOverlap, realHome, serializeConfigValue, validateConfigDirAncestors, } from "./config.mjs";
+import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeSync, } from "node:fs";
+import { dirname, join, parse, resolve, sep } from "node:path";
+import { ConfigError, V3_ALL_KEYS, V3_ROLES, VALID_EFFORT_VALUES, canonicalPath, isSecretLikeEnvName, normalizeEndpointForBinding, overlapsPi, parseAllowDotenv, parseConfigValue, pathsOverlap, serializeConfigValue, validateConfigDirAncestors, } from "./config.mjs";
 import { validateV3Endpoint } from "./http-client.mjs";
-import { absent, callerDir } from "./io.mjs";
+import { IS_WIN32, absent, callerDir, openNoFollowSync, resolveHome } from "./io.mjs";
 const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_NON_IDENT_PREFIX_RE = /^(?:sk-|xox[baprs]-|glpat-|pypi-|ya29\.|bearer\s)/i;
 const POSITIVE_INT_RE = /^\d+$/;
@@ -135,8 +136,8 @@ export function validateSetupEntry(key, value, targetConfig, env = process.env) 
     }
     if (key === "DS_STATE_DIR") {
         const base = callerDir();
-        const home = env.HOME || realHome();
-        const expanded = value === "~" ? home : (value.startsWith("~/") ? `${home}${value.slice(1)}` : value);
+        const home = resolveHome(env);
+        const expanded = value === "~" ? home : (value.startsWith("~/") ? join(home, value.slice(2)) : (IS_WIN32 && value.startsWith("~\\") ? join(home, value.slice(2)) : value));
         if (overlapsPi(expanded, base, home)) {
             throw new SetupError("DS_STATE_DIR must not overlap ~/.pi", 2);
         }
@@ -220,7 +221,7 @@ export function checkParentDirSafe(dir, allowMissing = false) {
 export function readExistingForUpdate(file) {
     let fd;
     try {
-        fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     }
     catch (error) {
         if (absent(error))
@@ -236,12 +237,14 @@ export function readExistingForUpdate(file) {
         if (!stat.isFile()) {
             throw new SetupError(`config path is not a regular file: ${file}`, 2);
         }
-        const uid = process.getuid?.();
-        if (uid !== undefined && stat.uid !== uid) {
-            throw new SetupError(`config file is not owned by current user: ${file}`, 2);
-        }
-        if ((stat.mode & 0o022) !== 0) {
-            throw new SetupError(`existing config file must not be group- or world-writable: ${file}`, 2);
+        if (!IS_WIN32) {
+            const uid = process.getuid?.();
+            if (uid !== undefined && stat.uid !== uid) {
+                throw new SetupError(`config file is not owned by current user: ${file}`, 2);
+            }
+            if ((stat.mode & 0o022) !== 0) {
+                throw new SetupError(`existing config file must not be group- or world-writable: ${file}`, 2);
+            }
         }
         const parts = [];
         const chunk = Buffer.alloc(64 * 1024);
@@ -415,10 +418,12 @@ function mergeConfigLines(existingText, updates, targetConfig, deletes, env) {
 function ensureConfigDir(dir) {
     const absDir = resolve(dir);
     checkParentDirSafe(absDir, true);
-    const segs = absDir.split("/").filter(Boolean);
-    let cur = "/";
+    const root = parse(absDir).root || sep;
+    const rest = absDir.slice(root.length);
+    const segs = rest.split(IS_WIN32 ? /[\\/]/ : "/").filter(Boolean);
+    let cur = root;
     for (const seg of segs) {
-        const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+        const next = cur === root ? `${root}${seg}` : `${cur}${sep}${seg}`;
         try {
             const st = lstatSync(next);
             if (st.isSymbolicLink()) {
@@ -435,26 +440,72 @@ function ensureConfigDir(dir) {
             if (!absent(error))
                 throw error;
             mkdirSync(next, { mode: 0o700 });
-            try {
-                const createdSt = lstatSync(next);
-                if (!createdSt.isSymbolicLink() && createdSt.isDirectory()) {
-                    chmodSync(next, 0o700);
+            if (!IS_WIN32) {
+                try {
+                    const createdSt = lstatSync(next);
+                    if (!createdSt.isSymbolicLink() && createdSt.isDirectory()) {
+                        chmodSync(next, 0o700);
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
         cur = next;
     }
     checkParentDirSafe(absDir, false);
 }
+let cachedWinUserSid = null;
+function currentWindowsUserSid() {
+    if (cachedWinUserSid !== null)
+        return cachedWinUserSid;
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+    const sid = res.status === 0 && typeof res.stdout === "string" ? res.stdout.trim() : "";
+    if (!/^S-1-\d+(?:-\d+)+$/.test(sid)) {
+        throw new SetupError("failed to resolve current Windows user SID for NTFS ACL hardening", 2);
+    }
+    cachedWinUserSid = sid;
+    return sid;
+}
+function hardenWindowsDirectKeyAcl(filePath) {
+    const sid = currentWindowsUserSid();
+    const res = spawnSync("icacls.exe", [filePath, "/inheritance:r", "/grant:r", `*${sid}:(R,W)`], {
+        encoding: "utf8",
+        timeout: 10_000,
+        windowsHide: true,
+    });
+    if (res.error !== undefined || res.status !== 0) {
+        throw new SetupError(`failed to harden NTFS ACL on ${filePath}`, 2);
+    }
+}
+function sleepSyncMs(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function renameWithWinRetry(src, dst) {
+    const maxAttempts = IS_WIN32 ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+            renameSync(src, dst);
+            return;
+        }
+        catch (error) {
+            const code = error?.code;
+            if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
+                sleepSyncMs(20);
+                continue;
+            }
+            throw error;
+        }
+    }
+}
 function fsyncDirectory(dir) {
+    if (IS_WIN32)
+        return;
     let fd = -1;
     try {
-        fd = openSync(dir, constants.O_RDONLY);
+        fd = openNoFollowSync(dir, constants.O_RDONLY);
         fsyncSync(fd);
     }
     catch {
-        // Some filesystems do not support fsync on directories.
     }
     finally {
         if (fd >= 0)
@@ -478,7 +529,7 @@ function toConfigWriteError(error, absFile) {
 function readSmallNoFollow(file) {
     let fd = -1;
     try {
-        fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        fd = openNoFollowSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
         const st = fstatSync(fd);
         if (!st.isFile())
             return null;
@@ -540,7 +591,7 @@ function parseLockMeta(raw) {
 function writeLockMeta(lockMeta, lockStat) {
     let fd = -1;
     try {
-        fd = openSync(lockMeta, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+        fd = openNoFollowSync(lockMeta, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600);
         const payload = Buffer.from(JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), dev: lockStat.dev, ino: lockStat.ino }), "utf8");
         let off = 0;
         while (off < payload.length) {
@@ -676,11 +727,18 @@ function prepareConfigUpdateText(absFile, existingText, updates, opts = {}) {
     const nextEntries = parseExistingEntries(nextText, { strict: true });
     validateMergedWireConfig(nextEntries);
     validateMergedAuthAndTransport(nextEntries);
+    let hasDirectApiKey = false;
+    for (const [k, v] of nextEntries) {
+        if (isDirectKeyName(k) && v !== "") {
+            hasDirectApiKey = true;
+            break;
+        }
+    }
     const data = Buffer.from(nextText, "utf8");
     if (data.length > MAX_CONFIG_BYTES) {
         throw new SetupError("resulting config file exceeds 1 MiB limit", 2);
     }
-    return { cleared, nextText, data };
+    return { cleared, nextText, data, hasDirectApiKey };
 }
 export function validateConfigUpdate(file, updates, opts = {}) {
     const env = opts.env ?? process.env;
@@ -713,7 +771,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
     if (opts.expectedSha256 !== undefined && existing.sha256 !== opts.expectedSha256) {
         throw new SetupError(`config file ${absFile} was modified concurrently; aborting write`, 2);
     }
-    const { cleared, data } = prepareConfigUpdateText(absFile, existing.text, updates, {
+    const { cleared, data, hasDirectApiKey } = prepareConfigUpdateText(absFile, existing.text, updates, {
         deletes: opts.deletes,
         env,
     });
@@ -731,7 +789,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
     for (let attempt = 0; attempt < 16; attempt += 1) {
         tmpPath = join(dir, `.config.tmp-${process.pid.toString(36)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
         try {
-            fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+            fd = openNoFollowSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
             break;
         }
         catch (error) {
@@ -749,6 +807,9 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
             off += writeSync(fd, data, off, data.length - off);
         }
         fsyncSync(fd);
+        if (IS_WIN32 && hasDirectApiKey) {
+            hardenWindowsDirectKeyAcl(tmpPath);
+        }
         // Two setup processes can both pass the final snapshot check before
         // either renames. Serialize only the check and publication, never prompts.
         const lock = `${absFile}.lock`;
@@ -787,17 +848,31 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
             if (!sameSnapshot(latest, existing)) {
                 throw new SetupError(`config file ${absFile} was modified concurrently; aborting write`, 2);
             }
-            try {
-                renameSync(tmpPath, absFile);
+            if (IS_WIN32) {
+                writtenStat = fstatSync(fd);
+                closeSync(fd);
+                fd = -1;
+                try {
+                    renameWithWinRetry(tmpPath, absFile);
+                }
+                catch (error) {
+                    throw toConfigWriteError(error, absFile);
+                }
+                tmpPath = "";
             }
-            catch (error) {
-                throw toConfigWriteError(error, absFile);
+            else {
+                try {
+                    renameSync(tmpPath, absFile);
+                }
+                catch (error) {
+                    throw toConfigWriteError(error, absFile);
+                }
+                tmpPath = "";
+                writtenStat = fstatSync(fd);
+                closeSync(fd);
+                fd = -1;
+                fsyncDirectory(dir);
             }
-            tmpPath = "";
-            writtenStat = fstatSync(fd);
-            closeSync(fd);
-            fd = -1;
-            fsyncDirectory(dir);
         }
         finally {
             if (metaIno !== null) {

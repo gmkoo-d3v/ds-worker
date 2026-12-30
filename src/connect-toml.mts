@@ -10,7 +10,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readSync,
   renameSync,
   unlinkSync,
@@ -19,7 +18,7 @@ import {
   writeSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve, sep } from "node:path";
 import {
   V3_ROLES,
   configPath as defaultConfigPath,
@@ -28,7 +27,7 @@ import {
   readConfigSnapshot,
   validateConfigDirAncestors,
 } from "./config.mts";
-import { absent } from "./io.mts";
+import { IS_WIN32, absent, openNoFollowSync, resolveHome } from "./io.mts";
 
 const MAX_CODEX_CONFIG_BYTES = 2 * 1024 * 1024;
 const CODEX_LOCK_STALE_MS = 60_000;
@@ -77,7 +76,7 @@ function backupFile(
     let fd = -1;
     try {
       if (snapshot !== undefined) {
-        fd = openSync(copy, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        fd = openNoFollowSync(copy, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
         writeAllSync(fd, snapshot.bytes);
         fchmodSync(fd, mode);
         fsyncSync(fd);
@@ -137,6 +136,13 @@ function resolveCommandPath(home: string, skillDir: string, commandPathOpt: stri
   let cmd: string;
   if (commandPathOpt !== undefined && commandPathOpt !== "") {
     cmd = commandPathOpt;
+  } else if (IS_WIN32) {
+    const localBinCmd = join(home, ".local", "bin", "ds-worker.cmd");
+    const localBin = join(home, ".local", "bin", "ds-worker");
+    const skillBinCmd = join(skillDir, "bin", "ds-worker.cmd");
+    cmd = existsSync(localBinCmd)
+      ? localBinCmd
+      : (existsSync(localBin) ? localBin : (existsSync(skillBinCmd) ? skillBinCmd : join(skillDir, "bin", "ds-worker")));
   } else {
     const localBin = join(home, ".local", "bin", "ds-worker");
     cmd = existsSync(localBin) ? localBin : join(skillDir, "bin", "ds-worker");
@@ -984,7 +990,7 @@ function parseCodexLockPid(raw: string): number | null {
 function readSmallCodexLockFile(file: string, expectedDev: number, expectedIno: number): string | null {
   let fd = -1;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     const st = fstatSync(fd);
     if (!st.isFile() || st.dev !== expectedDev || st.ino !== expectedIno) return null;
     const buf = Buffer.alloc(MAX_CODEX_LOCK_META_BYTES);
@@ -1049,7 +1055,7 @@ function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      lockFd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      lockFd = openNoFollowSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
       break;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -1133,7 +1139,7 @@ function readCodexConfigNoFollow(codexConfig: string): ReadCodexConfigResult {
 
   let fd: number;
   try {
-    fd = openSync(codexConfig, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(codexConfig, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (absent(error)) {
       return { exists: false, bytes: Buffer.alloc(0), text: "", stat: null, sha256: "" };
@@ -1177,10 +1183,12 @@ export function ensureCodexDirSafe(dir: string): void {
   if (preErr !== null) {
     throw new CodexMcpError(`refused codex mcp: ${preErr} (${absDir})`);
   }
-  const segs = absDir.split("/").filter(Boolean);
-  let cur = "/";
+  const root = parse(absDir).root || sep;
+  const rest = absDir.slice(root.length);
+  const segs = rest.split(IS_WIN32 ? /[\\/]/ : "/").filter(Boolean);
+  let cur = root;
   for (const seg of segs) {
-    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+    const next = cur === root ? `${root}${seg}` : `${cur}${sep}${seg}`;
     try {
       const st = lstatSync(next);
       if (st.isSymbolicLink()) {
@@ -1194,12 +1202,14 @@ export function ensureCodexDirSafe(dir: string): void {
       if (error instanceof CodexMcpError) throw error;
       if (!absent(error)) throw error;
       mkdirSync(next, { mode: 0o700 });
-      try {
-        const createdSt = lstatSync(next);
-        if (!createdSt.isSymbolicLink() && createdSt.isDirectory()) {
-          chmodSync(next, 0o700);
-        }
-      } catch {}
+      if (!IS_WIN32) {
+        try {
+          const createdSt = lstatSync(next);
+          if (!createdSt.isSymbolicLink() && createdSt.isDirectory()) {
+            chmodSync(next, 0o700);
+          }
+        } catch {}
+      }
     }
     cur = next;
   }
@@ -1210,12 +1220,12 @@ export function ensureCodexDirSafe(dir: string): void {
 }
 
 function fsyncDirectory(dir: string): void {
+  if (IS_WIN32) return;
   let fd = -1;
   try {
-    fd = openSync(dir, constants.O_RDONLY);
+    fd = openNoFollowSync(dir, constants.O_RDONLY);
     fsyncSync(fd);
   } catch {
-    // Best-effort: some filesystems do not support fsync on directories.
   } finally {
     if (fd >= 0) closeSync(fd);
   }
@@ -1238,7 +1248,7 @@ function writeCodexConfigAtomic(
   for (let attempt = 0; attempt < 16; attempt += 1) {
     tmpPath = join(dir, `.config.toml.tmp-${process.pid.toString(36)}-${randomBytes(6).toString("hex")}`);
     try {
-      fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+      fd = openNoFollowSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
@@ -1278,7 +1288,7 @@ export function getCodexMcpStatus(opts: {
   env?: NodeJS.ProcessEnv;
 } = {}): CodexMcpStatus {
   const env = opts.env ?? process.env;
-  const home = opts.home ?? env.HOME ?? "";
+  const home = opts.home ?? resolveHome(env);
   let codexHome: string;
   try {
     codexHome = resolveCodexHome(home, opts.codexHome, env);

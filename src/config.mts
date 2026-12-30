@@ -1,8 +1,9 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { absent, canonicalPath, foldPath } from "./io.mts";
+import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { IS_WIN32, absent, canonicalPath, foldPath, openNoFollowSync, resolveHome } from "./io.mts";
 export { canonicalPath };
 
 export function resolveConfigPath(
@@ -11,9 +12,9 @@ export function resolveConfigPath(
 ): string {
   if (env.DS_CONFIG) return env.DS_CONFIG;
   const xdg = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
-  if (xdg !== "") return `${xdg}/ds-worker/config`;
-  const home = opts.home ?? env.HOME ?? "";
-  return `${home}/.config/ds-worker/config`;
+  if (xdg !== "") return join(xdg, "ds-worker", "config");
+  const home = opts.home ?? resolveHome(env);
+  return join(home, ".config", "ds-worker", "config");
 }
 
 export const configPath = resolveConfigPath(process.env);
@@ -37,13 +38,22 @@ export function pathsOverlap(a: string, b: string): boolean {
   const na = foldPath(a);
   const nb = foldPath(b);
   if (na === "" || nb === "") return false;
-  if (na === sep || nb === sep) return true;
-  return na === nb || na.startsWith(`${nb}${sep}`) || nb.startsWith(`${na}${sep}`);
+  if (!IS_WIN32) {
+    if (na === sep || nb === sep) return true;
+    return na === nb || na.startsWith(`${nb}${sep}`) || nb.startsWith(`${na}${sep}`);
+  }
+  const ra = parse(na).root;
+  const rb = parse(nb).root;
+  if (ra !== "" && rb !== "" && ra !== rb) return false;
+  if (na === nb) return true;
+  const aPrefix = na.endsWith(sep) ? na : `${na}${sep}`;
+  const bPrefix = nb.endsWith(sep) ? nb : `${nb}${sep}`;
+  return na.startsWith(bPrefix) || nb.startsWith(aPrefix);
 }
 
 export function overlapsPi(p: string, baseDir?: string, trustedHome?: string): boolean {
   const candidates = [resolve(baseDir ?? process.cwd(), p), canonicalPath(p, baseDir)];
-  const homes = new Set([realHome(), process.env.HOME, trustedHome]);
+  const homes = new Set([realHome(), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined, trustedHome]);
   for (const h of homes) {
     if (!h) continue;
     const piRaw = resolve(h, ".pi");
@@ -87,8 +97,10 @@ function checkTrustedAncestors(file: string, home: string, uid: number | undefin
       return false;
     }
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    if (uid !== undefined && st.uid !== uid) return false;
-    if ((st.mode & 0o022) !== 0) return false;
+    if (!IS_WIN32) {
+      if (uid !== undefined && st.uid !== uid) return false;
+      if ((st.mode & 0o022) !== 0) return false;
+    }
     if (foldPath(dir) === foldPath(stop)) return true;
     const parent = dirname(dir);
     if (parent === dir) return false;
@@ -159,7 +171,9 @@ export function sandboxPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot
         }
         if (val === "off") {
           const uid = process.getuid?.();
-          const fileOk = (uid === undefined || trusted.stat.uid === uid) && (trusted.stat.mode & 0o022) === 0;
+          const fileOk = IS_WIN32
+            ? !trusted.stat.isSymbolicLink() && trusted.stat.isFile()
+            : (uid === undefined || trusted.stat.uid === uid) && (trusted.stat.mode & 0o022) === 0;
           const dirsOk = checkTrustedAncestors(trustedPath, realHome(), uid);
           if (!fileOk || !dirsOk) {
             return { value: "on", source: "default", error: "trusted home config failed ownership/permission/symlink checks for DS_WORKER_SANDBOX=off", warnings, trustedPath };
@@ -329,6 +343,55 @@ export function validateConfigDirAncestors(
   opts: { allowMissing?: boolean } = {},
 ): string | null {
   const errMsg = "config directory must be owner-owned, non-symlink, and free of unsafe group/world-writable ancestors";
+  if (IS_WIN32) {
+    const absDir = isAbsolute(dirPath) ? dirPath : resolve(process.cwd(), dirPath);
+    const root = parse(absDir).root;
+    if (root === "") return errMsg;
+    const rest = absDir.slice(root.length);
+    let cur = root;
+    let sawMissing = false;
+    for (const seg of rest.split(/[\\/]/).filter((s) => s !== "")) {
+      if (seg === ".") continue;
+      if (seg === "..") {
+        if (sawMissing) return errMsg;
+        cur = dirname(cur);
+        try {
+          const st = lstatSync(cur);
+          if (st.isSymbolicLink() || !st.isDirectory()) return errMsg;
+        } catch {
+          return errMsg;
+        }
+        continue;
+      }
+      const next = cur === root ? `${root}${seg}` : `${cur}${sep}${seg}`;
+      if (sawMissing) {
+        cur = next;
+        continue;
+      }
+      let st: Stats;
+      try {
+        st = lstatSync(next);
+      } catch (error) {
+        if (opts.allowMissing && absent(error)) {
+          sawMissing = true;
+          cur = next;
+          continue;
+        }
+        return errMsg;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) return errMsg;
+      cur = next;
+    }
+    if (!sawMissing) {
+      try {
+        const finalSt = lstatSync(cur);
+        if (finalSt.isSymbolicLink() || !finalSt.isDirectory()) return errMsg;
+      } catch {
+        return errMsg;
+      }
+    }
+    return null;
+  }
   const uid = process.getuid?.();
   const isSafeOwnerDir = (st: Stats): boolean =>
     !st.isSymbolicLink() && st.isDirectory() && (uid === undefined || st.uid === uid) && (st.mode & 0o022) === 0;
@@ -462,16 +525,66 @@ export function resolveStateDirFromSnapshot(
   snapshot: ConfigSnapshot,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const home = env.HOME || realHome();
+  const home = resolveHome(env);
   const rawEnv = typeof env.DS_STATE_DIR === "string" && env.DS_STATE_DIR !== "" ? env.DS_STATE_DIR : "";
   const rawFile = snapshot.entries.get("DS_STATE_DIR") ?? "";
-  const raw = rawEnv !== "" ? rawEnv : (rawFile !== "" ? rawFile : `${env.XDG_STATE_HOME || `${home}/.local/state`}/ds-worker`);
+  const defaultBase = env.XDG_STATE_HOME || join(home, ".local", "state");
+  const raw = rawEnv !== "" ? rawEnv : (rawFile !== "" ? rawFile : join(defaultBase, "ds-worker"));
   if (raw === "~") return home;
-  if (raw.startsWith("~/")) return `${home}${raw.slice(1)}`;
+  if (raw.startsWith("~/")) return join(home, raw.slice(2));
+  if (IS_WIN32 && raw.startsWith("~\\")) return join(home, raw.slice(2));
   return raw;
 }
 
+const WIN_ACL_CHECK_SCRIPT = [
+  "$ErrorActionPreference='Stop'",
+  "$cur=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  "$acl=[System.IO.File]::GetAccessControl($env:DS_ACL_PATH)",
+  "$owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+  "$allows=@($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow } | ForEach-Object { $_.IdentityReference.Value })",
+  "[PSCustomObject]@{cur=$cur;owner=$owner;allows=$allows} | ConvertTo-Json -Compress",
+].join(";");
+
+function checkWindowsDirectKeyAcl(file: string): string | null {
+  const errMsg = "config file with direct API key has overly broad NTFS permissions; run 'ds-worker setup' to restrict ACL to current user or use DS_API_KEY_ENV";
+  const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN_ACL_CHECK_SCRIPT], {
+    env: { ...process.env, DS_ACL_PATH: file },
+    encoding: "utf8",
+    timeout: 10_000,
+    windowsHide: true,
+  });
+  if (res.error !== undefined || res.status !== 0 || typeof res.stdout !== "string") {
+    return errMsg;
+  }
+  let parsed: { cur?: unknown; owner?: unknown; allows?: unknown };
+  try {
+    parsed = JSON.parse(res.stdout.trim()) as { cur?: unknown; owner?: unknown; allows?: unknown };
+  } catch {
+    return errMsg;
+  }
+  if (typeof parsed.cur !== "string" || parsed.cur === "" || typeof parsed.owner !== "string" || parsed.owner === "") {
+    return errMsg;
+  }
+  const allowedSids = new Set<string>([parsed.cur, "S-1-5-18", "S-1-5-32-544"]);
+  if (!allowedSids.has(parsed.owner)) return errMsg;
+  const allowsRaw = Array.isArray(parsed.allows)
+    ? parsed.allows
+    : (typeof parsed.allows === "string" ? [parsed.allows] : []);
+  if (allowsRaw.length === 0) return errMsg;
+  for (const sid of allowsRaw) {
+    if (typeof sid !== "string" || !allowedSids.has(sid)) return errMsg;
+  }
+  return null;
+}
+
 function checkDirectKeySecurity(file: string, stat: Stats): string | null {
+  if (IS_WIN32) {
+    const absFile = isAbsolute(file) ? file : resolve(process.cwd(), file);
+    if (validateConfigDirAncestors(dirname(absFile)) !== null) {
+      return "config file with direct API key must be non-symlink in a safe non-symlink directory";
+    }
+    return checkWindowsDirectKeyAcl(absFile);
+  }
   const errMsg = "config file with direct API key must be owner-only mode 0600, non-symlink, in a non-group/world-writable directory";
   const uid = process.getuid?.();
   if (uid !== undefined && stat.uid !== uid) {
@@ -489,7 +602,7 @@ export function readConfigSnapshot(file = configPath): ConfigSnapshot {
   const warnings: string[] = [];
   let fd: number;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openNoFollowSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -642,7 +755,9 @@ export function evaluateVerifyNetworkPolicy(opts: VerifyNetworkPolicyOptions): V
         }
         if (val === "loopback") {
           const st = trusted.stat;
-          const fileOk = st !== null && (uid === undefined || st.uid === uid) && (st.mode & 0o022) === 0;
+          const fileOk = IS_WIN32
+            ? st !== null && !st.isSymbolicLink() && st.isFile()
+            : st !== null && (uid === undefined || st.uid === uid) && (st.mode & 0o022) === 0;
           const dirsOk = checkTrustedAncestors(trustedPath, trustedHome, uid);
           if (!fileOk || !dirsOk) {
             return { value: "none", source: "default", error: "trusted home config failed ownership/permission/symlink checks for DS_VERIFY_NETWORK=loopback", warnings, trustedPath };

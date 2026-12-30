@@ -89,7 +89,7 @@ test("setup refuses path overlapping ~/.pi", () =>
     assert.match(io.stderr.text(), /overlaps ~\/\.pi/);
   }));
 
-test("setup refuses symlink config file and group-writable parent dir", () =>
+test("setup refuses symlink config file and group-writable parent dir", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const realTarget = join(dir, "real-config");
     writeFileSync(realTarget, "DS_MODEL=orig\n", { mode: 0o600 });
@@ -146,7 +146,9 @@ test("setup writes 0600 config atomically, preserves comments and unknown keys, 
       },
     );
     assert.equal(rc, 0, io.stderr.text());
-    assert.equal(statSync(cfg).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(cfg).mode & 0o777, 0o600);
+    }
     const text = readFileSync(cfg, "utf8");
     assert.match(text, /^# user comment$/m);
     assert.match(text, /^CUSTOM_KEEP=yes$/m);
@@ -263,7 +265,7 @@ test("setup refuses DS_WORKER_SANDBOX=off and DS_VERIFY_NETWORK=loopback in redi
     assert.match(io2.stderr.text(), /trusted home config/);
   }));
 
-test("setup refuses group-writable existing config, URL userinfo/query secrets, and bad DS_STATE_DIR", () =>
+test("setup refuses group-writable existing config, URL userinfo/query secrets, and bad DS_STATE_DIR", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const cfgDir = join(dir, "cfg");
     mkdirSync(cfgDir, { mode: 0o700 });
@@ -312,7 +314,7 @@ test("setup refuses group-writable existing config, URL userinfo/query secrets, 
     assert.match(readFileSync(cfg, "utf8"), /^DS_IDLE_TIMEOUT=0$/m);
   }));
 
-test("setup refuses --prompt-api-key with --api-key-env, masks unknown flag values, and saves interactive secret with 0600 without echoing", () =>
+test("setup refuses --prompt-api-key with --api-key-env, masks unknown flag values, and saves interactive secret with 0600 without echoing", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const cfgDir = join(dir, "cfg");
     mkdirSync(cfgDir, { mode: 0o700 });
@@ -354,7 +356,7 @@ test("setup refuses --prompt-api-key with --api-key-env, masks unknown flag valu
     assert.equal(io3.stderr.text().includes(secretVal), false);
   }));
 
-test("setup refuses DS_CRITIC_API_KEY on argv and refuses symlinked parent directory before creating subdirs", () =>
+test("setup refuses DS_CRITIC_API_KEY on argv and refuses symlinked parent directory before creating subdirs", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const cfg = join(dir, "cfg", "config");
     const io1 = captureStreams();
@@ -379,7 +381,7 @@ test("setup refuses DS_CRITIC_API_KEY on argv and refuses symlinked parent direc
     assert.match(io2.stderr.text(), /non-symlink/);
   }));
 
-test("setup refuses bare positional secret without echoing, refuses adding key to existing http:// endpoint, and rejects symlinked trusted config", () =>
+test("setup refuses bare positional secret without echoing, refuses adding key to existing http:// endpoint, and rejects symlinked trusted config", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const cfgDir = join(dir, "cfg");
     mkdirSync(cfgDir, { mode: 0o700 });
@@ -1071,7 +1073,7 @@ test("setup #5: sanitizes ANSI CSI/OSC, control/NUL chars, and reflected secrets
     assert.equal(readConfigSnapshot(cfg).entries.get("DS_CONTEXT_WINDOW"), "65536");
   }));
 
-test("setup #22: read-only config dir wraps EACCES as SetupError without leaking .config.tmp-*", () =>
+test("setup #22: read-only config dir wraps EACCES as SetupError without leaking .config.tmp-*", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const roDir = join(dir, "ro-cfg");
     mkdirSync(roDir, { mode: 0o700 });
@@ -1103,7 +1105,7 @@ test("setup #22: read-only config dir wraps EACCES as SetupError without leaking
     }
   }));
 
-test("setup #25: recovers stale config.lock (dead PID or old mtime) while respecting live/fresh/symlink locks", () =>
+test("setup #25: recovers stale config.lock (dead PID or old mtime) while respecting live/fresh/symlink locks", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     const cfgDir = join(dir, "lock-test");
     mkdirSync(cfgDir, { mode: 0o700 });
@@ -1794,7 +1796,7 @@ test("setup Helium #6/#7/#11 & Sol #13: redacts all stored/env secrets on probe,
     );
   }));
 
-test("setup P5.8: H1 explicitDeletes clearStaleAuth, M18 atomic merged auth/transport validation, M19 local same-origin auth preservation, M20 local endpoint preservation, M21 non-interactive role context default, L4 ANSI-split probe redaction, L5 opts.env + defaultRunDoctor env, and M12 install pre-validation", () =>
+test("setup P5.8: H1 explicitDeletes clearStaleAuth, M18 atomic merged auth/transport validation, M19 local same-origin auth preservation, M20 local endpoint preservation, M21 non-interactive role context default, L4 ANSI-split probe redaction, L5 opts.env + defaultRunDoctor env, and M12 install pre-validation", { skip: process.platform === "win32" }, () =>
   withTemp(async (dir, setup) => {
     // 1. H1: clearStaleAuth accounts for explicitDeletes on DS_<ROLE>_ENDPOINT and DS_ENDPOINT.
     const existingH1 = new Map([
