@@ -352,3 +352,113 @@ test("R2-F02 (win32): prepareRun succeeds when Git repository root itself is >= 
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("R3-F01a (win32): empty or corrupt .git at >= 275 chars matches < 248 parity and deep >= 296 linked worktree succeeds", { skip: !IS_WIN32 }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r3f01a-"));
+  const stateDir = join(base, "st");
+  mkdirSync(stateDir, { recursive: true });
+  const beforeTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-")));
+  try {
+    const shortEmpty = join(base, "se");
+    mkdirSync(join(shortEmpty, ".git"), { recursive: true });
+    writeFileSync(join(shortEmpty, "f.txt"), "ok\n");
+    const pShort = prepareRun(stateDir, shortEmpty, []);
+    try {
+      assert.equal(pShort.ignoreRules, false);
+      assert.equal(existsSync(join(pShort.work, ".git")), false);
+    } finally {
+      removeRun(pShort.run);
+    }
+
+    let deepParent = join(base, "dp");
+    while (join(deepParent, "empty_git").length < 275) {
+      deepParent = join(deepParent, "e1234567890123456789012345");
+    }
+    const deepEmpty = join(deepParent, "empty_git");
+    assert.ok(deepEmpty.length >= 275);
+    mkdirSync(join(deepEmpty, ".git"), { recursive: true });
+    writeFileSync(join(deepEmpty, "f.txt"), "ok\n");
+    const pDeepEmpty = prepareRun(stateDir, deepEmpty, []);
+    try {
+      assert.equal(pDeepEmpty.ignoreRules, false);
+      assert.equal(existsSync(join(pDeepEmpty.work, ".git")), false);
+    } finally {
+      removeRun(pDeepEmpty.run);
+    }
+
+    const deepCorrupt = join(deepParent, "corrupt_git");
+    assert.ok(deepCorrupt.length >= 275);
+    mkdirSync(deepCorrupt, { recursive: true });
+    writeFileSync(join(deepCorrupt, ".git"), "not-a-valid-gitfile\n");
+    writeFileSync(join(deepCorrupt, "f.txt"), "ok\n");
+    assert.throws(() => prepareRun(stateDir, deepCorrupt, []));
+
+    const mainRepo = join(base, "main");
+    mkdirSync(mainRepo, { recursive: true });
+    assert.equal(spawnSync("git", ["init", "-q"], { cwd: mainRepo, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["config", "user.email", "t@t"], { cwd: mainRepo, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["config", "user.name", "t"], { cwd: mainRepo, encoding: "utf8" }).status, 0);
+    writeFileSync(join(mainRepo, "wt.txt"), "from-wt\n");
+    assert.equal(spawnSync("git", ["add", "wt.txt"], { cwd: mainRepo, encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["commit", "-qm", "init"], { cwd: mainRepo, encoding: "utf8" }).status, 0);
+    const shortWt = join(base, "wt");
+    assert.equal(spawnSync("git", ["-c", "core.autocrlf=false", "worktree", "add", "-q", "-b", "wt-br", shortWt], { cwd: mainRepo, encoding: "utf8" }).status, 0);
+    let wtParent = join(base, "wp");
+    while (join(wtParent, "wt_root").length < 296) {
+      wtParent = join(wtParent, "w1234567890123456789012345");
+    }
+    mkdirSync(wtParent, { recursive: true });
+    const deepWt = join(wtParent, "wt_root");
+    assert.ok(deepWt.length >= 296);
+    renameSync(shortWt, deepWt);
+    const pWt = prepareRun(stateDir, deepWt, []);
+    try {
+      assert.equal(pWt.ignoreRules, true);
+      assert.equal(readFileSync(join(pWt.work, "wt.txt"), "utf8"), "from-wt\n");
+      const headRes = spawnSync("git", ["-C", pWt.work, "rev-parse", "HEAD"], { encoding: "utf8" });
+      assert.equal(headRes.status, 0, headRes.stderr);
+    } finally {
+      removeRun(pWt.run);
+    }
+
+    const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-") && !beforeTmp.has(n));
+    assert.deepEqual(leaked, []);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R3-F01b (win32): >= 304-char UNC Git repo fails closed with dubious ownership matching < 248-char UNC parity", { skip: !IS_WIN32 }, () => {
+  const wslTmp = "\\\\wsl.localhost\\Ubuntu-26.04\\tmp";
+  if (!existsSync(wslTmp)) return;
+  const tag = `ds-r3f01b-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const uncBase = join(wslTmp, tag);
+  const stateDir = mkdtempSync(join(tmpdir(), "ds-r3f01b-st-"));
+  const beforeTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-")));
+  try {
+    const initOut = spawnSync(
+      "wsl",
+      ["-d", "Ubuntu-26.04", "bash", "-lc", `set -e; mkdir -p /tmp/${tag}/short; git -C /tmp/${tag}/short init -q; git -C /tmp/${tag}/short config user.email t@t; git -C /tmp/${tag}/short config user.name t; echo ok > /tmp/${tag}/short/a.txt; git -C /tmp/${tag}/short add a.txt; git -C /tmp/${tag}/short commit -qm init`],
+      { encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(initOut.status, 0, initOut.stderr);
+    const shortUnc = join(uncBase, "short");
+    assert.throws(() => prepareRun(stateDir, shortUnc, []), /dubious ownership/i);
+
+    let deepParent = join(uncBase, "u");
+    while (join(deepParent, "repo").length < 304) {
+      deepParent = join(deepParent, "u1234567890123456789012345");
+    }
+    mkdirSync(deepParent, { recursive: true });
+    const deepUnc = join(deepParent, "repo");
+    assert.ok(deepUnc.length >= 304);
+    renameSync(shortUnc, deepUnc);
+    assert.throws(() => prepareRun(stateDir, deepUnc, []), /dubious ownership/i);
+
+    const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-") && !beforeTmp.has(n));
+    assert.deepEqual(leaked, []);
+  } finally {
+    rmSync(uncBase, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

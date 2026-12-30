@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -428,9 +428,78 @@ function win32GitCwdArgs(dir, args) {
     }
     return { cwd: dir, args };
 }
+const WIN32_UNC_GIT_META_ITEMS = ["HEAD", "config", "refs", "packed-refs", "objects", "shallow", "info"];
+function copyMetaTreeNoFollow(src, dst) {
+    const st = lstatSync(src, { throwIfNoEntry: false });
+    if (st === undefined || st.isSymbolicLink())
+        return;
+    if (st.isFile()) {
+        mkdirSync(dirname(dst), { recursive: true });
+        copyFileSync(src, dst);
+        return;
+    }
+    if (st.isDirectory()) {
+        mkdirSync(dst, { recursive: true });
+        for (const entry of readdirSync(src, { withFileTypes: true })) {
+            if (entry.isSymbolicLink())
+                continue;
+            copyMetaTreeNoFollow(join(src, entry.name), join(dst, entry.name));
+        }
+    }
+}
+function stageWin32UncGitMeta(source) {
+    const gitDir = resolveWin32GitDir(source);
+    if (gitDir === null)
+        return null;
+    let commonDir = gitDir;
+    try {
+        const rawCommon = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+        if (rawCommon !== "")
+            commonDir = resolve(gitDir, rawCommon);
+    }
+    catch (error) {
+        if (!absent(error))
+            throw error;
+    }
+    const tmpDir = mkdtempSync(join(tmpdir(), "ds-src-"));
+    try {
+        const stagedGit = join(tmpDir, ".git");
+        mkdirSync(stagedGit, { recursive: true });
+        if (commonDir !== gitDir) {
+            for (const item of WIN32_UNC_GIT_META_ITEMS) {
+                copyMetaTreeNoFollow(join(commonDir, item), join(stagedGit, item));
+            }
+        }
+        for (const item of WIN32_UNC_GIT_META_ITEMS) {
+            copyMetaTreeNoFollow(join(gitDir, item), join(stagedGit, item));
+        }
+        return tmpDir;
+    }
+    catch (error) {
+        try {
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
+        catch { }
+        throw error;
+    }
+}
 function withWin32ShortSource(source, fn) {
-    if (!IS_WIN32 || source.length < 248 || /^\\\\/.test(source)) {
+    if (!IS_WIN32 || source.length < 248) {
         return fn(source);
+    }
+    if (/^\\\\/.test(source)) {
+        const staged = stageWin32UncGitMeta(source);
+        if (staged === null)
+            return fn(source);
+        try {
+            return fn(staged);
+        }
+        finally {
+            try {
+                rmSync(staged, { recursive: true, force: true });
+            }
+            catch { }
+        }
     }
     let tmpDir = null;
     let juncPath = null;
@@ -462,18 +531,74 @@ function withWin32ShortSource(source, fn) {
         catch { }
     }
 }
+function isWin32UncSafeDirectoryAllowed(probe, timeout) {
+    const r = spawnSync("git", ["config", "--get-all", "safe.directory"], {
+        env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
+        encoding: "utf8",
+        windowsHide: true,
+        ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
+    });
+    if (r.status !== 0)
+        return false;
+    const target = probe.replace(/\\/g, "/").toLowerCase();
+    const uncPrefix = target.startsWith("//") ? target : `//${target.replace(/^\/+/, "")}`;
+    for (const rawLine of (r.stdout ?? "").split(/\r?\n/)) {
+        const entry = rawLine.trim();
+        if (entry === "*")
+            return true;
+        const norm = entry.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        if (norm !== "" && (norm === uncPrefix || norm === target))
+            return true;
+    }
+    return false;
+}
 function sourceTop(dir, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
     let probe = dir;
     if (IS_WIN32 && dir.length >= 248) {
         while (probe.length >= 248) {
             if (lstatSync(join(probe, ".git"), { throwIfNoEntry: false }) !== undefined)
-                return probe;
+                break;
             const parent = dirname(probe);
             if (parent === probe)
                 break;
             probe = parent;
         }
+    }
+    if (IS_WIN32 && probe.length >= 248) {
+        if (/^\\\\/.test(probe)) {
+            const gitDir = resolveWin32GitDir(probe);
+            if (gitDir === null) {
+                throw new Error(`git cannot tell whether ${dir} is in a repository: fatal: invalid gitfile format: ${join(probe, ".git")}`);
+            }
+            if (lstatSync(join(gitDir, "HEAD"), { throwIfNoEntry: false }) === undefined) {
+                return null;
+            }
+            if (!isWin32UncSafeDirectoryAllowed(probe, timeout)) {
+                throw new Error(`git cannot tell whether ${dir} is in a repository: fatal: detected dubious ownership in repository at '${probe.replace(/\\/g, "/")}'`);
+            }
+        }
+        return withWin32ShortSource(probe, (shortProbe) => {
+            const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "rev-parse", "--show-toplevel"], {
+                cwd: shortProbe,
+                env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
+                encoding: "utf8",
+                maxBuffer: Infinity,
+                windowsHide: true,
+                ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
+            });
+            const stderr = `${r.stderr ?? ""}${r.error?.message ?? ""}`.trim();
+            if (r.error !== undefined)
+                throwIfGitTimedOut(r.error, deadlineMs);
+            if (r.status === 128 && /^fatal: not a git repository\b/m.test(stderr))
+                return null;
+            const top = r.status === 0 ? (r.stdout ?? "").replace(/\r?\n$/, "") : "";
+            if (top === "") {
+                checkDeadline(deadlineMs);
+                throw new Error(`git cannot tell whether ${dir} is in a repository: ${stderr === "" ? `exit ${r.status ?? "?"}` : stderr}`);
+            }
+            return realpathSync.native(probe);
+        });
     }
     const call = win32GitCwdArgs(probe, ["rev-parse", "--show-toplevel"]);
     const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
@@ -571,9 +696,19 @@ function gitAt(cwd, args, deadlineMs) {
 function workGit(source, run, work, deadlineMs) {
     return withWin32ShortSource(source, (effSource) => {
         const symRes = gitAt(effSource, ["symbolic-ref", "-q", "HEAD"], deadlineMs);
+        if (symRes.status !== 0 && symRes.status !== 1) {
+            throw new Error(`git symbolic-ref failed: ${`${symRes.stderr ?? ""}${symRes.error?.message ?? ""}`.trim() || `exit ${symRes.status ?? "?"}`}`);
+        }
         const detached = symRes.status !== 0;
         const symRef = detached ? "" : (symRes.stdout ?? "").trim();
-        const headSha = detached ? (gitAt(effSource, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs).stdout ?? "").trim() : "";
+        let headSha = "";
+        if (detached) {
+            const revRes = gitAt(effSource, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], deadlineMs);
+            if (revRes.status !== 0 && revRes.status !== 1) {
+                throw new Error(`git rev-parse HEAD failed: ${`${revRes.stderr ?? ""}${revRes.error?.message ?? ""}`.trim() || `exit ${revRes.status ?? "?"}`}`);
+            }
+            headSha = revRes.status === 0 ? (revRes.stdout ?? "").trim() : "";
+        }
         const clone = join(run, "clone");
         if (IS_WIN32) {
             mkdirSync(clone, { recursive: true, mode: 0o700 });
@@ -586,7 +721,11 @@ function workGit(source, run, work, deadlineMs) {
                 throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
             }
             const fileUrl = pathToFileURL(effSource).href;
-            const hasBranches = (gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
+            const forEachRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs);
+            if (forEachRes.status !== 0) {
+                throw new Error(`git for-each-ref failed: ${`${forEachRes.stderr ?? ""}${forEachRes.error?.message ?? ""}`.trim() || `exit ${forEachRes.status ?? "?"}`}`);
+            }
+            const hasBranches = (forEachRes.stdout ?? "").trim() !== "";
             if (hasBranches) {
                 const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
                 if (fetchRes.status !== 0) {
