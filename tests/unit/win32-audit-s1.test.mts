@@ -4,10 +4,10 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { applyRun } from "../../src/apply.mts";
+import { applyRun, writeLifecycle } from "../../src/apply.mts";
 import { capture, linkRisk } from "../../src/capture.mts";
 import { readProcessInfo, splitWin32CommandLine } from "../../src/detach-process.mts";
 import { runBashInHands } from "../../src/hands.mts";
@@ -518,6 +518,94 @@ test("R2-L1 (win32): ds-worker wait --timeout 3 refreshes stderr_tail appended a
       try { r.end(); } catch {}
     }
     await new Promise<void>((res) => server.close(() => res()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R3-M1 (win32): prepareRun handles Windows repo paths with literal percent-escape sequences", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-r3-m1-")));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  try {
+    for (const folder of ["foo%20bar", "a%25b"]) {
+      const repo = join(root, folder);
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(repo, "a.txt"), `ok-${folder}\n`);
+      execFileSync("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["config", "user.email", "r3m1@test.invalid"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["config", "user.name", "r3m1"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["add", "a.txt"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, windowsHide: true });
+      const prep = prepareRun(stateDir, repo, []);
+      try {
+        assert.equal(readFileSync(join(prep.work, "a.txt"), "utf8"), `ok-${folder}\n`);
+      } finally {
+        removeRun(prep.run);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R3-M2 (win32): full prepareRun -> edit -> capture -> applyRun succeeds at DS_STATE_DIR length >= 185 and 200", { skip: process.platform !== "win32" }, () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-r3-m2-")));
+  try {
+    for (const targetLen of [185, 200]) {
+      const repo = join(root, `repo-${targetLen}`);
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(repo, "a.txt"), `v1-${targetLen}\n`);
+      execFileSync("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["config", "user.email", "r3m2@test.invalid"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["config", "user.name", "r3m2"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["add", "a.txt"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, windowsHide: true });
+      const need = Math.max(10, targetLen - root.length - 2);
+      const s1 = "x".repeat(Math.floor(need / 2));
+      const s2 = "y".repeat(need - s1.length);
+      const deepState = join(root, s1, s2);
+      mkdirSync(deepState, { recursive: true });
+      assert.ok(deepState.length >= targetLen);
+      const prep = prepareRun(deepState, repo, []);
+      try {
+        writeFileSync(join(prep.work, "a.txt"), `v2-${targetLen}\n`);
+        const cap = capture(prep.run, prep.before, prep.excluded);
+        assert.deepEqual(cap.changed, ["a.txt"]);
+        const canonicalRun = realpathSync.native(prep.run);
+        writeFileSync(join(prep.run, "result.json"), JSON.stringify({
+          schema_version: 2,
+          role: "worker",
+          run: basename(prep.run),
+          outcome: "CLEAN_RESULT",
+          execution: "completed",
+          verdict: "DONE",
+          exit: 0,
+          status: "completed",
+          errors: [],
+          sweep_ok: true,
+          survivors: [],
+          changed_files: cap.changed,
+          excluded: cap.excluded,
+          flagged: cap.flagged,
+          ignored: cap.ignored,
+          patch: join(canonicalRun, "change.patch"),
+          patch_sha256: cap.sha256,
+          base_tree: cap.baseTree,
+          work_tree: cap.workTree,
+          verify: null,
+          verify_changes: null,
+          target: prep.target,
+          prefix: prep.prefix,
+        }));
+        writeLifecycle(prep.run, "finalized");
+        const applied = applyRun(prep.run, repo, false, deepState, false, "off");
+        assert.equal(applied.code, 0);
+        assert.equal(readFileSync(join(repo, "a.txt"), "utf8"), `v2-${targetLen}\n`);
+      } finally {
+        removeRun(prep.run);
+      }
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DEV_NULL, IS_WIN32, absent, fold, openNoFollowSync } from "./io.mts";
 import { candidates, scanTree } from "./isolated-copy.mts";
 import type { Excluded, Scan } from "./isolated-copy.mts";
@@ -145,9 +145,19 @@ export function cleanGitEnv(): NodeJS.ProcessEnv {
 
 export function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): { status: number; stdout: Buffer; stderr: string; timedOut?: boolean } {
   const dir = resolve(gitDir);
+  const effectiveCwd = opts.cwd ?? dirname(dir);
+  let gitDirArg = dir;
+  if (IS_WIN32) {
+    const relDir = relative(effectiveCwd, dir);
+    if (relDir === "") {
+      gitDirArg = ".";
+    } else if (!isAbsolute(relDir) && relDir.length < dir.length) {
+      gitDirArg = relDir;
+    }
+  }
   const timeout = opts.timeoutMs === undefined ? undefined : Math.max(1, Math.floor(opts.timeoutMs));
-  const r = spawnSync("git", [`--git-dir=${dir}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...args], {
-    cwd: opts.cwd ?? dirname(dir),
+  const r = spawnSync("git", [`--git-dir=${gitDirArg}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...args], {
+    cwd: effectiveCwd,
     env: { ...cleanGitEnv(), ...opts.env },
     input: opts.input,
     maxBuffer: Infinity,

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, parse, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { cleanGitEnv, git } from "./capture.mjs";
 import { canonicalPath, overlapsPi, pathsOverlap, realHome } from "./config.mjs";
 import { DEV_NULL, IS_WIN32, absent, fold, foldPath, realPath } from "./io.mjs";
@@ -472,7 +473,7 @@ function workGit(source, run, work, deadlineMs) {
         if (remRes.status !== 0) {
             throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
         }
-        const fileUrl = `file:///${source.replace(/\\/g, "/")}`;
+        const fileUrl = pathToFileURL(source).href;
         const hasBranches = (gitAt(source, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs).stdout ?? "").trim() !== "";
         if (hasBranches) {
             const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
@@ -549,7 +550,7 @@ function workGit(source, run, work, deadlineMs) {
     if (headSha !== "") {
         if (runWorkGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
             if (IS_WIN32) {
-                const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", `file:///${source.replace(/\\/g, "/")}`, headSha], deadlineMs);
+                const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", pathToFileURL(source).href, headSha], deadlineMs);
                 if (f.status !== 0)
                     throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
             }
