@@ -428,4 +428,17 @@ check "Sol #9: Chat live probe returning tool_calls in 0-tool probe fails with e
 kill "$P57_PID" 2>/dev/null || true
 wait "$P57_PID" 2>/dev/null || true
 
+printf 'DS_CONTEXT_WINDOW=131072\n' >"$DS_CONFIG"
+DS_API_KEY="z9q" run --config
+check "Item 3.2: short API key emits non-fatal warning in --config without echoing raw key" \
+  eval '[ "$RC" -eq 0 ] && grep -q "warn  role .*API key.*shorter than 8 characters.*DS_API_KEY.*over-redaction" "$TMP/out" && ! grep -q "z9q" "$TMP/out" && ! grep -q "z9q" "$TMP/err"'
+
+DS_API_KEY="changeme" run --config
+check "Item 3.2: dummy placeholder API key emits non-fatal warning in --config without echoing raw key" \
+  eval '[ "$RC" -eq 0 ] && grep -q "warn  role .*API key.*placeholder.*DS_API_KEY.*over-redaction" "$TMP/out" && ! grep -q "changeme" "$TMP/out" && ! grep -q "changeme" "$TMP/err"'
+
+DS_API_KEY="sk-valid-long-key-9876543210" run --config
+check "Item 3.2: normal >=8 char API key emits no dummy/short warning" \
+  eval '[ "$RC" -eq 0 ] && ! grep -q "over-redaction" "$TMP/out" && ! grep -q "sk-valid-long-key-9876543210" "$TMP/out"'
+
 finish

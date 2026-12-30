@@ -8,6 +8,7 @@ import {
   canonicalPath,
   collectSecretValues,
   configPath,
+  findDummyOrShortApiKeyReason,
   isSecretLikeEnvName,
   normalizeEndpointForBinding,
   overlapsPi,
@@ -980,6 +981,19 @@ export async function runSetup(argv: string[], opts: SetupOptions = {}): Promise
   }
 
   stdout.write(`ds-worker setup: saved ${updates.size} setting(s) to ${targetConfig}\n`);
+  for (const [k, v] of updates) {
+    if (v === "") continue;
+    let candidate = "";
+    if (isDirectKeyName(k)) {
+      candidate = v;
+    } else if ((k === "DS_API_KEY_ENV" || k.endsWith("_API_KEY_ENV")) && API_KEY_ENV_RE.test(v)) {
+      candidate = typeof env[v] === "string" ? env[v]! : "";
+    }
+    const reason = findDummyOrShortApiKeyReason(candidate);
+    if (reason !== null) {
+      stderr.write(`ds-worker setup: warning: ${k} ${reason}; leave DS_API_KEY unset for keyless local endpoints to avoid stdout JSON path over-redaction\n`);
+    }
+  }
   if (!noDoctor) {
     const rc = opts.runDoctor ? opts.runDoctor(targetConfig) : defaultRunDoctor(targetConfig, env);
     if (rc !== 0) {

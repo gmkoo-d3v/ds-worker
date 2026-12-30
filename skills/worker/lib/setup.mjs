@@ -2,7 +2,7 @@ import { lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { V3_ROLES, buildRedactor, canonicalPath, collectSecretValues, configPath, isSecretLikeEnvName, normalizeEndpointForBinding, overlapsPi, readConfigSnapshot, resolveConfigPath, trustedConfigPath, validateConfigDirAncestors, } from "./config.mjs";
+import { V3_ROLES, buildRedactor, canonicalPath, collectSecretValues, configPath, findDummyOrShortApiKeyReason, isSecretLikeEnvName, normalizeEndpointForBinding, overlapsPi, readConfigSnapshot, resolveConfigPath, trustedConfigPath, validateConfigDirAncestors, } from "./config.mjs";
 import { FIREWORKS_MODEL_CONTEXTS } from "./fireworks-catalog.mjs";
 import { SETUP_PRESETS, buildLocalEndpoint, detectPresetFromEndpoint, firstDetectedEnv, isValidLocalEndpoint, parseLocalEndpointDefaults, readEnv, } from "./setup-presets.mjs";
 export { SETUP_PRESETS };
@@ -1025,6 +1025,21 @@ export async function runSetup(argv, opts = {}) {
         return error instanceof SetupError ? error.exitCode : 2;
     }
     stdout.write(`ds-worker setup: saved ${updates.size} setting(s) to ${targetConfig}\n`);
+    for (const [k, v] of updates) {
+        if (v === "")
+            continue;
+        let candidate = "";
+        if (isDirectKeyName(k)) {
+            candidate = v;
+        }
+        else if ((k === "DS_API_KEY_ENV" || k.endsWith("_API_KEY_ENV")) && API_KEY_ENV_RE.test(v)) {
+            candidate = typeof env[v] === "string" ? env[v] : "";
+        }
+        const reason = findDummyOrShortApiKeyReason(candidate);
+        if (reason !== null) {
+            stderr.write(`ds-worker setup: warning: ${k} ${reason}; leave DS_API_KEY unset for keyless local endpoints to avoid stdout JSON path over-redaction\n`);
+        }
+    }
     if (!noDoctor) {
         const rc = opts.runDoctor ? opts.runDoctor(targetConfig) : defaultRunDoctor(targetConfig, env);
         if (rc !== 0) {

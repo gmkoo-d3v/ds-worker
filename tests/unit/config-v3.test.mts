@@ -12,6 +12,7 @@ import {
   collectSecretValues,
   detectLegacyV2Config,
   evaluateVerifyNetworkPolicy,
+  findDummyOrShortApiKeyReason,
   isSecretLikeEnvName,
   isSensitiveEndpointQueryKey,
   maskApiKeyEnvName,
@@ -916,5 +917,29 @@ test("resolveRoleConfig accepts full none..max effort ladder and legacy aliases 
     assert.throws(() => resolveRoleConfig("direct", snap, {}, { DS_EFFORT: "max", DS_DIRECT_EFFORT: "high\r" }), ConfigError);
   } finally {
     rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test("findDummyOrShortApiKeyReason flags short and placeholder keys without echoing secret value", () => {
+  assert.equal(findDummyOrShortApiKeyReason(""), null);
+  assert.equal(findDummyOrShortApiKeyReason("sk-real-looking-key-1234567890"), null);
+  assert.equal(findDummyOrShortApiKeyReason("abcd1234"), null);
+
+  for (const shortKey of ["q", "z9q", "x7k2m9p"]) {
+    const reason = findDummyOrShortApiKeyReason(shortKey);
+    assert.ok(reason !== null, shortKey);
+    assert.match(reason, /shorter than 8 characters/);
+    assert.ok(!reason.includes(shortKey), `reason must not echo short key ${shortKey}`);
+  }
+
+  for (const dummyKey of [
+    "local", "LOCAL", "test", "none", "null", "dummy", "vllm", "ollama",
+    "lmstudio", "lm-studio", "token", "apikey", "api-key", "secret",
+    "changeme", "PLACEHOLDER", "not-needed", "no-key", "anything",
+  ]) {
+    const reason = findDummyOrShortApiKeyReason(dummyKey);
+    assert.ok(reason !== null, dummyKey);
+    assert.match(reason, /placeholder/);
+    assert.ok(!reason.toLowerCase().includes(dummyKey.toLowerCase()) || dummyKey.toLowerCase() === "placeholder", dummyKey);
   }
 });

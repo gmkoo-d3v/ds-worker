@@ -2256,3 +2256,66 @@ test("setup accepts none..max effort ladder and legacy aliases while rejecting i
     assert.equal(rcBad, 2);
     assert.match(ioBad.stderr.text(), /DS_EFFORT must be one of/);
   }));
+
+test("setup warns on short or dummy API keys without blocking save or echoing key", () =>
+  withTemp(async (dir, setup) => {
+    const cfg = join(dir, "dummy-key.cfg");
+    const ioShort = captureStreams();
+    const rcShort = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--endpoint", "http://127.0.0.1:8000/v1", "--model", "demo", "--api-key-env", "MY_SHORT_KEY"],
+      {
+        isTTY: false,
+        env: { HOME: dir, MY_SHORT_KEY: "z9q" },
+        stdout: ioShort.stdout as unknown as NodeJS.WritableStream,
+        stderr: ioShort.stderr as unknown as NodeJS.WritableStream,
+      },
+    );
+    assert.equal(rcShort, 0, ioShort.stderr.text());
+    assert.match(ioShort.stderr.text(), /warning: DS_API_KEY_ENV is shorter than 8 characters.*over-redaction/);
+    assert.ok(!ioShort.stderr.text().includes("z9q"));
+    assert.ok(!ioShort.stdout.text().includes("z9q"));
+
+    const ioDummy = captureStreams();
+    const rcDummy = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--endpoint", "http://127.0.0.1:8000/v1", "--model", "demo", "--api-key-env", "MY_DUMMY_KEY"],
+      {
+        isTTY: false,
+        env: { HOME: dir, MY_DUMMY_KEY: "changeme" },
+        stdout: ioDummy.stdout as unknown as NodeJS.WritableStream,
+        stderr: ioDummy.stderr as unknown as NodeJS.WritableStream,
+      },
+    );
+    assert.equal(rcDummy, 0, ioDummy.stderr.text());
+    assert.match(ioDummy.stderr.text(), /warning: DS_API_KEY_ENV matches a common placeholder value.*over-redaction/);
+    assert.ok(!ioDummy.stderr.text().includes("changeme"));
+
+    const ioDirect = captureStreams();
+    const rcDirect = await setup.runSetup(
+      ["--no-doctor", "--config", cfg, "--endpoint", "http://127.0.0.1:8000/v1", "--model", "demo", "--prompt-api-key"],
+      {
+        isTTY: true,
+        env: { HOME: dir },
+        stdout: ioDirect.stdout as unknown as NodeJS.WritableStream,
+        stderr: ioDirect.stderr as unknown as NodeJS.WritableStream,
+        promptLine: async (_label, def) => def,
+        promptSecret: async () => "vllm",
+        probeModels: async () => ({ ok: false, status: null, models: [], modelContexts: {}, error: "offline" }),
+      },
+    );
+    assert.equal(rcDirect, 0, ioDirect.stderr.text());
+    assert.match(ioDirect.stderr.text(), /warning: DS_API_KEY matches a common placeholder value.*over-redaction/);
+    assert.ok(!ioDirect.stderr.text().includes("vllm"));
+
+    const ioGood = captureStreams();
+    const rcGood = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--endpoint", "http://127.0.0.1:8000/v1", "--model", "demo", "--api-key-env", "MY_GOOD_KEY"],
+      {
+        isTTY: false,
+        env: { HOME: dir, MY_GOOD_KEY: "sk-real-looking-key-9876543210" },
+        stdout: ioGood.stdout as unknown as NodeJS.WritableStream,
+        stderr: ioGood.stderr as unknown as NodeJS.WritableStream,
+      },
+    );
+    assert.equal(rcGood, 0, ioGood.stderr.text());
+    assert.doesNotMatch(ioGood.stderr.text(), /over-redaction/);
+  }));

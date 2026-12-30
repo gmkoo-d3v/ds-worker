@@ -11,6 +11,7 @@ import {
   collectSecretValues,
   configPath,
   detectLegacyV2Config,
+  findDummyOrShortApiKeyReason,
   isSecretLikeEnvName,
   maskApiKeyEnvName,
   normalizeEffort,
@@ -208,6 +209,10 @@ async function doctorV3(args: string[], snapshot: ConfigSnapshot): Promise<numbe
         : (cfg.apiKey !== "" ? "direct:[set]" : "none");
       if (suspiciousEnv) {
         out(`warn  role ${role} API_KEY_ENV name looks secret-like (masked)`);
+      }
+      const dummyKeyReason = findDummyOrShortApiKeyReason(cfg.apiKey);
+      if (dummyKeyReason !== null) {
+        out(`warn  role ${role} API key ${dummyKeyReason}; leave DS_API_KEY unset for keyless local endpoints to avoid stdout JSON path over-redaction`);
       }
       const effDesc = cfg.effort !== "" ? cfg.effort : "(default)";
       const ctxDesc = cfg.contextWindow !== null ? String(cfg.contextWindow) : "(unset)";

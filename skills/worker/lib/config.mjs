@@ -1096,6 +1096,37 @@ function redactCredentialPatterns(text) {
         .replace(GH_PAT_RE, "[REDACTED]")
         .replace(AWS_KEY_RE, "[REDACTED]");
 }
+const DUMMY_API_KEY_VALUES = new Set([
+    "local",
+    "test",
+    "none",
+    "null",
+    "dummy",
+    "vllm",
+    "ollama",
+    "lmstudio",
+    "lm-studio",
+    "token",
+    "apikey",
+    "api-key",
+    "secret",
+    "changeme",
+    "placeholder",
+    "not-needed",
+    "no-key",
+    "anything",
+]);
+export function findDummyOrShortApiKeyReason(key) {
+    if (key === "")
+        return null;
+    if (DUMMY_API_KEY_VALUES.has(key.trim().toLowerCase())) {
+        return `matches a common placeholder value (${key.length} chars)`;
+    }
+    if (key.length < 8) {
+        return `is shorter than 8 characters (${key.length} chars)`;
+    }
+    return null;
+}
 export function buildRedactor(secrets) {
     const variants = new Set();
     for (const secret of secrets) {
