@@ -15,7 +15,7 @@ import {
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { V3Role } from "./config.mts";
 import type { ToolDefinition } from "./http-client.mts";
-import { IS_WIN32, absent, canonicalPath, fold, foldPath, openNoFollowSync } from "./io.mts";
+import { IS_WIN32, absent, canonicalPath, fold, foldPath, isInvalidWin32Segment, openNoFollowSync } from "./io.mts";
 
 export const TOOL_NAMES_READER = ["read", "grep", "glob", "list"] as const;
 export const TOOL_NAMES_WORKER = ["read", "grep", "glob", "list", "edit", "write", "bash"] as const;
@@ -368,16 +368,8 @@ export function resolveContainedPath(
     }
     const rawSegs = checkRaw.split(/[\\/]/).filter(Boolean);
     for (const seg of rawSegs) {
-      if (seg !== "." && seg !== ".." && /^\.{1,2}[. ]+$/.test(seg)) {
+      if (isInvalidWin32Segment(seg)) {
         throw new Error(`invalid Windows path segment: ${rawPath}`);
-      }
-      if (opts.allowMissingLeaf || opts.createParents) {
-        if (/[. ]$/.test(seg) && seg !== "." && seg !== "..") {
-          throw new Error(`Windows path segment cannot end with dot or space: ${rawPath}`);
-        }
-        if (/^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i.test(seg)) {
-          throw new Error(`reserved Windows device name not allowed: ${rawPath}`);
-        }
       }
     }
   }

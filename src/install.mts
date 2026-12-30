@@ -216,31 +216,46 @@ function renameWithWinRetry(src: string, dst: string): void {
 }
 
 function installWinCmdShim(sourceCmd: string, destCmd: string): void {
-  mkdirSync(dirname(destCmd), { recursive: true });
-  const targetLib = join(SKILL, "lib", destCmd.endsWith("ds-doctor.cmd") ? "ds-doctor.mjs" : "ds-worker.mjs");
-  const escapedTargetLib = targetLib.replace(/%/g, "%%");
-  const content = existsSync(sourceCmd) && !existsSync(targetLib)
-    ? readFileSync(sourceCmd, "utf8")
-    : `@setlocal DisableDelayedExpansion\n@node "${escapedTargetLib}" %*\n`;
-  const st = lstatSync(destCmd, { throwIfNoEntry: false });
-  if (st !== undefined) {
-    if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
-      die(`cannot install shim at ${destCmd}: existing entry is not a regular file`);
+  const writeFileWithBackup = (dest: string, content: string, encoding: BufferEncoding): void => {
+    const st = lstatSync(dest, { throwIfNoEntry: false });
+    if (st !== undefined) {
+      if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+        die(`cannot install shim at ${dest}: existing entry is not a regular file`);
+      }
+      if (readFileSync(dest, "utf8") === content) return;
+      const backup = `${dest}.bak.${randomBytes(4).toString("hex")}`;
+      renameWithWinRetry(dest, backup);
+      console.log(`backed up ${dest} -> ${backup}`);
     }
-    const existing = readFileSync(destCmd, "utf8");
-    if (existing === content) return;
-    const backup = `${destCmd}.bak.${randomBytes(4).toString("hex")}`;
-    renameWithWinRetry(destCmd, backup);
-    console.log(`backed up ${destCmd} -> ${backup}`);
+    const tmp = `${dest}.tmp.${randomBytes(6).toString("hex")}`;
+    try {
+      writeFileSync(tmp, content, { encoding, flag: "wx" });
+      renameWithWinRetry(tmp, dest);
+    } catch (error) {
+      try { unlinkSync(tmp); } catch {}
+      throw error;
+    }
+  };
+  mkdirSync(dirname(destCmd), { recursive: true });
+  const isDoctor = destCmd.endsWith("ds-doctor.cmd");
+  const shimBase = isDoctor ? "ds-doctor" : "ds-worker";
+  const targetLib = join(SKILL, "lib", `${shimBase}.mjs`);
+  if (existsSync(sourceCmd) && !existsSync(targetLib)) {
+    writeFileWithBackup(destCmd, readFileSync(sourceCmd, "utf8"), "utf8");
+    return;
   }
-  const tmp = `${destCmd}.tmp.${randomBytes(6).toString("hex")}`;
-  try {
-    writeFileSync(tmp, content, { encoding: "utf8", flag: "wx" });
-    renameWithWinRetry(tmp, destCmd);
-  } catch (error) {
-    try { unlinkSync(tmp); } catch {}
-    throw error;
-  }
+  const shimMjs = join(dirname(destCmd), `${shimBase}.shim.mjs`);
+  const shimMjsContent = [
+    `import { spawnSync } from "node:child_process";`,
+    `const target = ${JSON.stringify(targetLib)};`,
+    `const r = spawnSync(process.execPath, [target, ...process.argv.slice(2)], { stdio: "inherit" });`,
+    `if (r.error) throw r.error;`,
+    `if (r.signal) process.kill(process.pid, r.signal);`,
+    `process.exit(r.status ?? 1);`,
+    "",
+  ].join("\n");
+  writeFileWithBackup(shimMjs, shimMjsContent, "utf8");
+  writeFileWithBackup(destCmd, `@echo off\r\nnode "%~dp0${shimBase}.shim.mjs" %*\r\n`, "ascii");
 }
 
 function checkLegacyOpenCodeArtifacts(): void {

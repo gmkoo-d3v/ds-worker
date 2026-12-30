@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { capture } from "../../src/capture.mts";
 import { pathsOverlap } from "../../src/config.mts";
 import { resolveDetachedRunDir } from "../../src/detach.mts";
 import { splitWin32CommandLine } from "../../src/detach-process.mts";
@@ -168,7 +169,8 @@ test("F6 (win32): install.mjs backs up foreign ds-worker.cmd to .bak.* and is id
     assert.equal(baks1.length, 1);
     assert.equal(readFileSync(join(binDir, baks1[0]!), "utf8"), "@echo CUSTOM USER WRAPPER\r\n");
     const installed1 = readFileSync(shimPath, "utf8");
-    assert.match(installed1, /ds-worker\.mjs/);
+    assert.match(installed1, /ds-worker\.shim\.mjs/);
+    assert.match(readFileSync(join(binDir, "ds-worker.shim.mjs"), "utf8"), /ds-worker\.mjs/);
 
     const r2 = spawnSync(process.execPath, [installScript], { env, encoding: "utf8", windowsHide: true });
     assert.equal(r2.status, 0, r2.stderr || r2.stdout);
@@ -216,4 +218,36 @@ test("F8: isAbsCleanPath rejects ASCII control characters", () => {
 test("F9: splitWin32CommandLine preserves unquoted NBSP inside a single token", () => {
   const tokens = splitWin32CommandLine("node.exe C:\\dir\\file\u00a0name.mjs\tworker --internal-detached-run run-1");
   assert.deepEqual(tokens, ["node.exe", "C:\\dir\\file\u00a0name.mjs", "worker", "--internal-detached-run", "run-1"]);
+});
+
+test("S3-M1 (win32): prepareRun and capture succeed at DS_STATE_DIR length >= 225 and >= 248", { skip: process.platform !== "win32" }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-s3m1-"));
+  const repo = join(base, "repo");
+  mkdirSync(repo, { recursive: true });
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "T"], { cwd: repo, stdio: "ignore" });
+    writeFileSync(join(repo, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, stdio: "ignore" });
+    for (const targetLen of [228, 252]) {
+      let stateDir = join(base, `st-${targetLen}`);
+      while (stateDir.length < targetLen) {
+        stateDir = join(stateDir, "abcdefghij1234567890");
+      }
+      mkdirSync(stateDir, { recursive: true });
+      assert.ok(stateDir.length >= targetLen);
+      const prep = prepareRun(stateDir, repo);
+      try {
+        writeFileSync(join(prep.work, "a.txt"), `v2-${targetLen}\n`);
+        const cap = capture(prep.run, prep.before, prep.excluded, prep.ignoreRules);
+        assert.ok(cap.changed.includes("a.txt"));
+      } finally {
+        removeRun(prep.run);
+      }
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

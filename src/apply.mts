@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { type BigIntStats, chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { type BigIntStats, chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fold, gitRaw, hasExactName, isFlagged, linkRisk, readBlobs, unreadable } from "./capture.mts";
 import { canonicalPath, overlapsPi, pathsOverlap, protectedPaths } from "./config.mts";
@@ -980,8 +981,73 @@ class ApplyGuard {
     const leaf = segs[segs.length - 1] ?? "";
     const parts = segs.slice(0, -1);
     const origCwd = process.cwd();
+    let shortTmp: string | null = null;
+    let shortLink: string | null = null;
+    const targetDirPath = parts.length === 0 ? this.rootReal : join(this.rootReal, ...parts);
     try {
       this.verifyChain([]);
+      if (IS_WIN32 && targetDirPath.length >= 240 && !/^\\\\/.test(this.rootReal)) {
+        const rootSt = lstatSync(this.rootReal, { bigint: true });
+        if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.rootPin.dev || rootSt.ino !== this.rootPin.ino) {
+          throw new Error(`target root ${this.rootReal} changed during apply`);
+        }
+        let curAbs = this.rootReal;
+        let curPin: DirPin = this.rootPin;
+        for (let i = 0; i < parts.length; i += 1) {
+          const seg = parts[i]!;
+          const prefixParts = parts.slice(0, i);
+          const label = parts.slice(0, i + 1).join("/");
+          const nextAbs = join(curAbs, seg);
+          let st = lstatSync(nextAbs, { bigint: true, throwIfNoEntry: false });
+          if (st === undefined) {
+            if (!create) return null;
+            this.verifyChain(prefixParts, curPin);
+            mkdirSync(nextAbs);
+            written.push(`${label}/`);
+            st = lstatSync(nextAbs, { bigint: true });
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              throw new Error(`${label} is a link or not a folder`);
+            }
+            this.verifyChain(prefixParts, curPin);
+            this.pinned.set(nextAbs, { dev: st.dev, ino: st.ino });
+          } else {
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+              throw new Error(`${label} is a link or not a folder`);
+            }
+            const prev = this.pinned.get(nextAbs);
+            if (prev !== undefined && (prev.dev !== st.dev || prev.ino !== st.ino)) {
+              throw new Error(`${label} changed during apply (possible ancestor swap)`);
+            }
+            if (prev === undefined) {
+              this.pinned.set(nextAbs, { dev: st.dev, ino: st.ino });
+            }
+          }
+          const expectedPin = this.pinned.get(nextAbs)!;
+          const segSt = lstatSync(nextAbs, { bigint: true });
+          if (segSt.isSymbolicLink() || !segSt.isDirectory() || segSt.dev !== expectedPin.dev || segSt.ino !== expectedPin.ino) {
+            throw new Error(`${label} changed during apply (possible ancestor swap)`);
+          }
+          curAbs = nextAbs;
+          curPin = expectedPin;
+        }
+        shortTmp = mkdtempSync(join(tmpdir(), "ds-apply-"));
+        shortLink = join(shortTmp, "d");
+        symlinkSync(curAbs, shortLink, "junction");
+        process.chdir(shortLink);
+        const dotStat = statSync(".", { bigint: true });
+        if (!dotStat.isDirectory() || dotStat.dev !== curPin.dev || dotStat.ino !== curPin.ino) {
+          throw new Error(`target directory ${curAbs} changed during chdir`);
+        }
+        const pinnedReal = realpathSync.native(".");
+        const foldedPinned = foldPath(pinnedReal);
+        const foldedRoot = foldPath(this.rootReal);
+        const rootPrefix = foldedRoot.endsWith(sep) ? foldedRoot : `${foldedRoot}${sep}`;
+        if (foldedPinned !== foldPath(curAbs) || (foldedPinned !== foldedRoot && !foldedPinned.startsWith(rootPrefix))) {
+          throw new Error(`pinned directory ${pinnedReal} diverges from ${curAbs} (possible ancestor swap)`);
+        }
+        this.verifyChain(parts, curPin);
+        return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0 });
+      }
       if (IS_WIN32) {
         const rootSt = lstatSync(this.rootReal, { bigint: true });
         if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.rootPin.dev || rootSt.ino !== this.rootPin.ino) {
@@ -1085,6 +1151,12 @@ class ApplyGuard {
         process.chdir(origCwd);
       } catch {
         // Best-effort restore if origCwd disappeared externally.
+      }
+      if (shortLink !== null) {
+        try { rmdirSync(shortLink); } catch {}
+      }
+      if (shortTmp !== null) {
+        try { rmdirSync(shortTmp); } catch {}
       }
     }
   }
@@ -1235,8 +1307,9 @@ function restoreRescueLeaf(rescueTarget: string, finalTarget: string, isSymlink:
       return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (IS_WIN32 && (code === "ENOTSUP" || code === "ENOSYS" || code === "EPERM" || code === "EACCES") && lstatSync(finalTarget, { throwIfNoEntry: false }) === undefined) {
-        renameWithWinRetry(rescueTarget, finalTarget);
+      if (IS_WIN32 && (code === "ENOTSUP" || code === "ENOSYS" || code === "EPERM" || code === "EACCES")) {
+        copyFileSync(rescueTarget, finalTarget, constants.COPYFILE_EXCL);
+        try { unlinkSync(rescueTarget); } catch {}
         return true;
       }
       throw error;
@@ -1551,8 +1624,8 @@ function put(
           throw new Error(`staged temp file changed before rename (possible ancestor swap)`);
         }
       }
+      let publishedByCopy = false;
       if (change.before === null) {
-        let publishedByRename = false;
         try {
           linkSync(tempTarget, finalTarget);
         } catch (error) {
@@ -1562,25 +1635,27 @@ function put(
           }
           if (IS_WIN32 && (code === "ENOTSUP" || code === "ENOSYS" || code === "EPERM" || code === "EACCES")) {
             guard.verifyChain(parts, dirPin);
-            if (lstatSync(finalTarget, { throwIfNoEntry: false }) !== undefined) {
-              throw new Error(`${change.path} changed during apply (created after preflight)`);
+            try {
+              copyFileSync(tempTarget, finalTarget, constants.COPYFILE_EXCL);
+            } catch (copyErr) {
+              const copyCode = (copyErr as NodeJS.ErrnoException | null)?.code;
+              if (copyCode === "EEXIST") {
+                throw new Error(`${change.path} changed during apply (created after preflight)`);
+              }
+              throw copyErr;
             }
-            renameWithWinRetry(tempTarget, finalTarget);
-            publishedByRename = true;
+            publishedByCopy = true;
           } else {
             throw error;
           }
         }
         onMutated();
-        if (!publishedByRename) {
-          cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
-        }
+        cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
       } else {
         if (existingStat === null) {
           throw new Error(`${change.path} changed during apply (missing before write)`);
         }
         moveLeafToRescue(finalTarget, rescueTarget, change.path, change.before, existingStat, hash, "write", onMutated);
-        let publishedByRename = false;
         try {
           if (after.mode === "120000") {
             symlinkSync(bytes, finalTarget);
@@ -1591,13 +1666,8 @@ function put(
               const linkCode = (linkErr as NodeJS.ErrnoException | null)?.code;
               if (IS_WIN32 && (linkCode === "ENOTSUP" || linkCode === "ENOSYS" || linkCode === "EPERM" || linkCode === "EACCES")) {
                 guard.verifyChain(parts, dirPin);
-                if (lstatSync(finalTarget, { throwIfNoEntry: false }) !== undefined) {
-                  const err = new Error("EEXIST") as NodeJS.ErrnoException;
-                  err.code = "EEXIST";
-                  throw err;
-                }
-                renameWithWinRetry(tempTarget, finalTarget);
-                publishedByRename = true;
+                copyFileSync(tempTarget, finalTarget, constants.COPYFILE_EXCL);
+                publishedByCopy = true;
               } else {
                 throw linkErr;
               }
@@ -1615,7 +1685,7 @@ function put(
           throw pubErr;
         }
         onMutated();
-        if (after.mode !== "120000" && !publishedByRename) {
+        if (after.mode !== "120000") {
           cleanupTempSafe(tempTarget, tempPin, guard, parts, dirPin);
         }
         const archived = archiveOrUnlinkRescue(rescueTarget, existingStat, change.path, change.before.mode === "120000", rescueDir, onMutated);
@@ -1632,7 +1702,11 @@ function put(
         }
       } else {
         const postRenameFinal = lstatSync(finalTarget, { bigint: true });
-        if (tempPin === null || !sameNode(postRenameFinal, tempPin)) {
+        if (publishedByCopy) {
+          if (postRenameFinal.isSymbolicLink() || !postRenameFinal.isFile() || !readFileSync(finalTarget).equals(bytes)) {
+            throw new Error(`applied file changed after copy (possible ancestor swap)`);
+          }
+        } else if (tempPin === null || !sameNode(postRenameFinal, tempPin)) {
           throw new Error(`applied file changed after rename (possible ancestor swap)`);
         }
       }
@@ -1958,7 +2032,13 @@ function applyLocked(run: string, target: string, allowFlagged: boolean, allowVe
     }
   } catch (error) {
     let lcNote = "";
-    try { writeLifecycle(run, "partial", text(error)); } catch (lcErr) { lcNote = `\nwarning: could not update lifecycle.json to partial: ${text(lcErr)}`; }
+    try {
+      if (written.length === 0) {
+        writeLifecycle(run, "finalized");
+      } else {
+        writeLifecycle(run, "partial", text(error));
+      }
+    } catch (lcErr) { lcNote = `\nwarning: could not update lifecycle.json to partial: ${text(lcErr)}`; }
     return { code: 1, written, message: `failed part-way: ${text(error)}\nthe run is kept: ${run}\nwritten so far in ${target}:${written.length === 0 ? " nothing" : listing(written)}${lcNote}` };
   }
   try {

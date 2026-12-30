@@ -37,8 +37,9 @@ export function pathsOverlap(a, b) {
             return true;
         return na === nb || na.startsWith(`${nb}${sep}`) || nb.startsWith(`${na}${sep}`);
     }
-    const ra = parse(na).root;
-    const rb = parse(nb).root;
+    const normRoot = (r) => (r.startsWith("\\\\") && r.endsWith("\\") ? r.slice(0, -1) : r);
+    const ra = normRoot(parse(na).root);
+    const rb = normRoot(parse(nb).root);
     if (ra !== "" && rb !== "" && ra !== rb)
         return false;
     if (na === nb)

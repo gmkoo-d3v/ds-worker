@@ -60,7 +60,7 @@ function hasObservationalRunningEvidence(stateDir, runDir, pid, startedAt, env) 
     }
     return false;
 }
-function inspectDetachedProcessForRead(stateDir, runDir, meta, env) {
+function inspectDetachedProcessForRead(stateDir, runDir, meta, env, timeoutMs) {
     const pid = meta.pid;
     if (!Number.isSafeInteger(pid) || pid <= 1 || pid > MAX_PID)
         return "mismatch";
@@ -68,7 +68,7 @@ function inspectDetachedProcessForRead(stateDir, runDir, meta, env) {
         return "mismatch";
     if (!isPidAlive(pid))
         return "dead";
-    const proc = readProcessInfo(pid, env);
+    const proc = readProcessInfo(pid, env, timeoutMs);
     if (proc.ok) {
         const cls = classifyDetachedProcess(proc, meta.run, meta.script_path);
         if (cls === "match")
@@ -620,7 +620,7 @@ function buildSubcommandRedactor(snapshot, env, meta) {
     }
     return buildRedactor(collectSecretValues(snapshot, env, extra));
 }
-export function inspectDetachedRun(stateDir, runDir, run, snapshot, env = process.env) {
+export function inspectDetachedRun(stateDir, runDir, run, snapshot, env = process.env, timeoutMs) {
     const metaRes = readDetachedMetaDetailed(runDir, run);
     if (metaRes.status === 'read_error')
         throw new DetachRefusalError(`run '${run}' could not read detached.json: ${metaRes.error}`, 1);
@@ -724,7 +724,7 @@ export function inspectDetachedRun(stateDir, runDir, run, snapshot, env = proces
                     && lockInfo.pid !== null
                     && lockInfo.pid > 1
                     && (lockInfo.kind === "worker" || lockInfo.kind === "reader")) {
-                    const lockProcState = inspectDetachedProcessForRead(stateDir, runDir, { ...activeMeta, pid: lockInfo.pid, run }, env);
+                    const lockProcState = inspectDetachedProcessForRead(stateDir, runDir, { ...activeMeta, pid: lockInfo.pid, run }, env, timeoutMs);
                     if (lockProcState === "running") {
                         return buildRunning(activeMeta, lockInfo.pid);
                     }
@@ -806,7 +806,7 @@ export function inspectDetachedRun(stateDir, runDir, run, snapshot, env = proces
                 throw new DetachRefusalError(`run '${run}' could not finalize result: ${transitionedRes.error}`, 1);
             }
         }
-        const procState = inspectDetachedProcessForRead(stateDir, runDir, { ...activeMeta, run }, env);
+        const procState = inspectDetachedProcessForRead(stateDir, runDir, { ...activeMeta, run }, env, timeoutMs);
         if (procState !== "running") {
             if (procState === "unverified") {
                 const liveLock = inspectLock(stateDir, runDir, env);
@@ -814,6 +814,9 @@ export function inspectDetachedRun(stateDir, runDir, run, snapshot, env = proces
                     && liveLock.alive
                     && (liveLock.kind === "worker" || liveLock.kind === "reader")) {
                     return { inspection: buildRunning(activeMeta, liveLock.pid ?? activeMeta.pid), redact };
+                }
+                if (IS_WIN32 && timeoutMs !== undefined && isPidAlive(activeMeta.pid)) {
+                    return { inspection: buildRunning(activeMeta, activeMeta.pid), redact };
                 }
             }
             // Re-check result.json and recover any valid .result.staged.json on the FIRST call
@@ -1146,7 +1149,8 @@ export async function runWait(stateDir, args, ctx) {
                 }
             }
             const { inspection, redact } = cachedResult ?? (() => {
-                const res = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env);
+                const remainingForInspect = Number.isFinite(deadlineMs) ? Math.max(1, deadlineMs - Date.now()) : undefined;
+                const res = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env, remainingForInspect);
                 if (IS_WIN32 && res.inspection.state === "running" && res.inspection.pid !== null) {
                     const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
                     winVerified = {

@@ -18,6 +18,17 @@ export function resolveHome(env = process.env) {
         return "";
     }
 }
+export function isInvalidWin32Segment(seg) {
+    if (seg === "." || seg === "..")
+        return false;
+    if (/[<>:"|?*]/.test(seg))
+        return true;
+    if (/[. ]$/.test(seg))
+        return true;
+    if (/^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i.test(seg))
+        return true;
+    return false;
+}
 export function isAbsCleanPath(p, maxLen) {
     if (typeof p !== "string" || p === "" || /[\x00-\x1f\x7f]/.test(p))
         return false;
@@ -39,7 +50,7 @@ export function isAbsCleanPath(p, maxLen) {
         const parts = p.slice(2).split("\\");
         if (parts.length < 2)
             return false;
-        return parts.every((seg) => seg !== "" && seg !== "." && seg !== "..");
+        return parts.every((seg) => seg !== "" && seg !== "." && seg !== ".." && !isInvalidWin32Segment(seg));
     }
     if (!/^[A-Za-z]:\\/.test(p))
         return false;
@@ -47,7 +58,7 @@ export function isAbsCleanPath(p, maxLen) {
     if (tail === "")
         return true;
     const parts = tail.split("\\");
-    return parts.every((seg) => seg !== "" && seg !== "." && seg !== "..");
+    return parts.every((seg) => seg !== "" && seg !== "." && seg !== ".." && !isInvalidWin32Segment(seg));
 }
 export function openNoFollowSync(path, flags, mode) {
     if (!IS_WIN32) {
@@ -98,8 +109,10 @@ export function foldPath(path) {
     const root = parse(trimmed).root;
     if (!CASE_INSENSITIVE_FS || trimmed === "" || trimmed === sep)
         return trimmed;
-    if (IS_WIN32 && trimmed === root)
-        return trimmed.replace(/\//g, "\\").toLowerCase();
+    if (IS_WIN32 && trimmed === root) {
+        const norm = trimmed.replace(/\//g, "\\").toLowerCase();
+        return norm.startsWith("\\\\") && norm.endsWith("\\") ? norm.slice(0, -1) : norm;
+    }
     return trimmed.split(IS_WIN32 ? /[\\/]/ : sep).map((seg) => {
         if (seg === "")
             return "";

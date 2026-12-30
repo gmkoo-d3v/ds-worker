@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DEV_NULL, IS_WIN32, absent, fold, openNoFollowSync } from "./io.mts";
 import { candidates, scanTree } from "./isolated-copy.mts";
 import type { Excluded, Scan } from "./isolated-copy.mts";
@@ -143,6 +144,29 @@ export function cleanGitEnv(): NodeJS.ProcessEnv {
   };
 }
 
+function withWin32ShortCwd<T>(cwd: string, mountParent: boolean, fn: (shortCwd: string) => T): T {
+  if (!IS_WIN32 || cwd.length < 248 || /^\\\\/.test(cwd)) return fn(cwd);
+  const targetDir = mountParent ? dirname(cwd) : cwd;
+  let tmpDir: string | null = null;
+  let juncPath: string | null = null;
+  try {
+    tmpDir = mkdtempSync(join(tmpdir(), "ds-cwd-"));
+    juncPath = join(tmpDir, "d");
+    symlinkSync(targetDir, juncPath, "junction");
+  } catch {
+    if (tmpDir !== null) {
+      try { rmdirSync(tmpDir); } catch {}
+    }
+    return fn(cwd);
+  }
+  try {
+    return fn(mountParent ? join(juncPath, basename(cwd)) : juncPath);
+  } finally {
+    try { rmdirSync(juncPath); } catch {}
+    try { rmdirSync(tmpDir); } catch {}
+  }
+}
+
 export function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): { status: number; stdout: Buffer; stderr: string; timedOut?: boolean } {
   const dir = resolve(gitDir);
   const effectiveCwd = opts.cwd ?? dirname(dir);
@@ -156,13 +180,19 @@ export function gitRaw(gitDir: string, args: string[], opts: GitOptions = {}): {
     }
   }
   const timeout = opts.timeoutMs === undefined ? undefined : Math.max(1, Math.floor(opts.timeoutMs));
-  const r = spawnSync("git", [`--git-dir=${gitDirArg}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...args], {
-    cwd: effectiveCwd,
-    env: { ...cleanGitEnv(), ...opts.env },
-    input: opts.input,
-    maxBuffer: Infinity,
-    windowsHide: true,
-    ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
+  const mountParent = IS_WIN32 && (gitDirArg.startsWith("..\\") || gitDirArg === "..");
+  const r = withWin32ShortCwd(effectiveCwd, mountParent, (shortCwd) => {
+    const mappedArgs = shortCwd === effectiveCwd
+      ? args
+      : args.map((a) => (a === `--work-tree=${effectiveCwd}` ? "--work-tree=." : a));
+    return spawnSync("git", [`--git-dir=${gitDirArg}`, "-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", `core.attributesFile=${DEV_NULL}`, ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...mappedArgs], {
+      cwd: shortCwd,
+      env: { ...cleanGitEnv(), ...opts.env },
+      input: opts.input,
+      maxBuffer: Infinity,
+      windowsHide: true,
+      ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
+    });
   });
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
   const stderr = `${r.stderr?.toString("utf8") ?? ""}${r.error ? r.error.message : ""}`;
@@ -385,6 +415,52 @@ function pastLinkOrFile(base: string, path: string): boolean {
 function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: number): string[] {
   const asked = paths.filter((path) => !pastLinkOrFile(base, path));
   if (asked.length === 0) return [];
+  if (IS_WIN32 && (base.length >= 240 || gitDir.length >= 240)) {
+    const tmpCheck = mkdtempSync(join(tmpdir(), "ds-ign-"));
+    try {
+      const tmpGit = join(tmpCheck, "g");
+      const tmpWork = join(tmpCheck, "w");
+      mkdirSync(tmpWork, { recursive: true });
+      const initRes = gitRaw(tmpGit, ["init", "-q", "--bare"], { cwd: tmpCheck, timeoutMs });
+      if (initRes.timedOut) throw new DeadlineExceeded("git check-ignore timed out");
+      if (initRes.status !== 0) throw new Error(`git check-ignore init failed: ${initRes.stderr.trim()}`);
+      const excludeSrc = join(gitDir, "info", "exclude");
+      const excludeSt = lstatSync(excludeSrc, { throwIfNoEntry: false });
+      if (excludeSt?.isFile()) {
+        mkdirSync(join(tmpGit, "info"), { recursive: true });
+        copyFileSync(excludeSrc, join(tmpGit, "info", "exclude"));
+      }
+      const seenDirs = new Set<string>([""]);
+      for (const p of asked) {
+        const segs = p.split("/");
+        let cur = "";
+        for (let i = 0; i < segs.length - 1; i += 1) {
+          cur = cur === "" ? segs[i]! : `${cur}/${segs[i]!}`;
+          seenDirs.add(cur);
+        }
+      }
+      for (const relDir of seenDirs) {
+        const srcIgnore = relDir === "" ? join(base, ".gitignore") : join(base, ...relDir.split("/"), ".gitignore");
+        const st = lstatSync(srcIgnore, { throwIfNoEntry: false });
+        if (st?.isFile()) {
+          const dstDir = relDir === "" ? tmpWork : join(tmpWork, ...relDir.split("/"));
+          mkdirSync(dstDir, { recursive: true });
+          copyFileSync(srcIgnore, join(dstDir, ".gitignore"));
+        }
+      }
+      const r = gitRaw(tmpGit, [`--work-tree=${tmpWork}`, "-c", `core.excludesFile=${DEV_NULL}`, "check-ignore", "--no-index", "--stdin", "-z"], {
+        input: Buffer.concat(asked.map((path) => Buffer.from(`./${path}\0`, "utf8"))),
+        cwd: tmpWork,
+        timeoutMs,
+      });
+      if (r.timedOut) throw new DeadlineExceeded("git check-ignore timed out");
+      if (r.status !== 0 && r.status !== 1) throw new Error(`git check-ignore failed: ${r.stderr.trim()}`);
+      const matched = new Set(r.stdout.toString("utf8").split("\0").filter((path) => path.startsWith("./")).map((path) => path.slice(2)));
+      return asked.filter((path) => matched.has(path));
+    } finally {
+      try { rmSync(tmpCheck, { recursive: true, force: true }); } catch {}
+    }
+  }
   const r = gitRaw(gitDir, [`--work-tree=${base}`, "-c", `core.excludesFile=${DEV_NULL}`, "check-ignore", "--no-index", "--stdin", "-z"], {
     input: Buffer.concat(asked.map((path) => Buffer.from(`./${path}\0`, "utf8"))),
     cwd: base,

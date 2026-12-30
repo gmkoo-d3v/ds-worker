@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, cpSync, fchmodSync, openSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -462,6 +462,18 @@ function withWin32ShortSource(source, fn) {
         catch { }
     }
 }
+function moveDirCrossDevice(src, dst) {
+    try {
+        renameSync(src, dst);
+    }
+    catch (error) {
+        const code = error?.code;
+        if (code !== "EXDEV" && code !== "EPERM" && code !== "EACCES")
+            throw error;
+        cpSync(src, dst, { recursive: true });
+        rmSync(src, { recursive: true, force: true });
+    }
+}
 function sourceTop(dir, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
     let probe = dir;
@@ -591,19 +603,21 @@ function mustGit(gitDir, args, deadlineMs) {
     }
 }
 function gitAt(cwd, args, deadlineMs) {
-    const timeout = remainingMs(deadlineMs);
-    const call = win32GitCwdArgs(cwd, args);
-    const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
-        cwd: call.cwd,
-        env: cleanGitEnv(),
-        encoding: "utf8",
-        maxBuffer: Infinity,
-        windowsHide: true,
-        ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
+    return withWin32ShortSource(cwd, (shortCwd) => {
+        const timeout = remainingMs(deadlineMs);
+        const call = win32GitCwdArgs(shortCwd, args);
+        const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
+            cwd: call.cwd,
+            env: cleanGitEnv(),
+            encoding: "utf8",
+            maxBuffer: Infinity,
+            windowsHide: true,
+            ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
+        });
+        if (r.error !== undefined)
+            throwIfGitTimedOut(r.error, deadlineMs);
+        return r;
     });
-    if (r.error !== undefined)
-        throwIfGitTimedOut(r.error, deadlineMs);
-    return r;
 }
 function workGit(source, run, work, deadlineMs) {
     return withWin32ShortSource(source, (effSource) => {
@@ -623,43 +637,115 @@ function workGit(source, run, work, deadlineMs) {
         }
         const clone = join(run, "clone");
         if (IS_WIN32) {
-            mkdirSync(clone, { recursive: true, mode: 0o700 });
-            const initRes = gitAt(clone, ["init", "-q"], deadlineMs);
-            if (initRes.status !== 0) {
-                throw new Error(`git init failed: ${`${initRes.stderr ?? ""}${initRes.error?.message ?? ""}`.trim()}`);
-            }
-            const remRes = gitAt(clone, ["remote", "add", "origin", source], deadlineMs);
-            if (remRes.status !== 0) {
-                throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
-            }
-            const fileUrl = pathToFileURL(effSource).href;
-            const forEachRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs);
-            if (forEachRes.status !== 0) {
-                throw new Error(`git for-each-ref failed: ${`${forEachRes.stderr ?? ""}${forEachRes.error?.message ?? ""}`.trim() || `exit ${forEachRes.status ?? "?"}`}`);
-            }
-            const hasBranches = (forEachRes.stdout ?? "").trim() !== "";
-            if (hasBranches) {
-                const fetchRes = gitAt(clone, ["fetch", "--quiet", "--no-tags", "--update-shallow", fileUrl, "+refs/heads/*:refs/remotes/origin/*"], deadlineMs);
-                if (fetchRes.status !== 0) {
-                    const errMsg = `${fetchRes.stderr ?? ""}${fetchRes.error?.message ?? ""}`.trim();
-                    if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
-                        throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+            const useShortClone = join(run, "clone").length >= 200;
+            const clone = useShortClone ? mkdtempSync(join(tmpdir(), "ds-cl-")) : join(run, "clone");
+            try {
+                mkdirSync(clone, { recursive: true, mode: 0o700 });
+                const fmtRes = gitAt(effSource, ["rev-parse", "--show-object-format"], deadlineMs);
+                const objFmt = fmtRes.status === 0 ? (fmtRes.stdout ?? "").trim() : "";
+                const initArgs = objFmt === "sha256" ? ["init", "-q", "--object-format=sha256"] : ["init", "-q"];
+                const initRes = gitAt(clone, initArgs, deadlineMs);
+                if (initRes.status !== 0) {
+                    throw new Error(`git init failed: ${`${initRes.stderr ?? ""}${initRes.error?.message ?? ""}`.trim()}`);
+                }
+                const remRes = gitAt(clone, ["remote", "add", "origin", source], deadlineMs);
+                if (remRes.status !== 0) {
+                    throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
+                }
+                const fileUrl = pathToFileURL(effSource).href;
+                const forEachRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs);
+                if (forEachRes.status !== 0) {
+                    throw new Error(`git for-each-ref failed: ${`${forEachRes.stderr ?? ""}${forEachRes.error?.message ?? ""}`.trim() || `exit ${forEachRes.status ?? "?"}`}`);
+                }
+                const hasBranches = (forEachRes.stdout ?? "").trim() !== "";
+                const tagRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/tags/"], deadlineMs);
+                if (tagRes.status !== 0) {
+                    throw new Error(`git for-each-ref tags failed: ${`${tagRes.stderr ?? ""}${tagRes.error?.message ?? ""}`.trim() || `exit ${tagRes.status ?? "?"}`}`);
+                }
+                const hasTags = (tagRes.stdout ?? "").trim() !== "";
+                const refspecs = [];
+                if (hasBranches)
+                    refspecs.push("+refs/heads/*:refs/remotes/origin/*");
+                if (hasTags)
+                    refspecs.push("+refs/tags/*:refs/tags/*");
+                if (refspecs.length > 0) {
+                    const fetchRes = gitAt(clone, ["fetch", "--quiet", "--update-shallow", fileUrl, ...refspecs], deadlineMs);
+                    if (fetchRes.status !== 0) {
+                        const errMsg = `${fetchRes.stderr ?? ""}${fetchRes.error?.message ?? ""}`.trim();
+                        if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
+                            throw new RepoRefusalError(`git clone --no-local failed (missing offline objects?): ${errMsg}`);
+                        }
+                        throw new Error(`git fetch failed: ${errMsg}`);
                     }
-                    throw new Error(`git fetch failed: ${errMsg}`);
+                }
+                if (symRef !== "") {
+                    const branchName = symRef.replace(/^refs\/heads\//, "");
+                    const remoteRef = `refs/remotes/origin/${branchName}`;
+                    if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
+                        const u1 = gitAt(clone, ["update-ref", symRef, remoteRef], deadlineMs);
+                        if (u1.status !== 0)
+                            throw new Error(`git update-ref failed: ${(u1.stderr ?? "").trim()}`);
+                    }
+                    const u2 = gitAt(clone, ["symbolic-ref", "HEAD", symRef], deadlineMs);
+                    if (u2.status !== 0)
+                        throw new Error(`git symbolic-ref failed: ${(u2.stderr ?? "").trim()}`);
+                }
+                const cloneGit = (args) => {
+                    const r = gitAt(clone, args, deadlineMs);
+                    return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
+                };
+                const mustCloneGit = (args) => {
+                    const r = gitAt(clone, args, deadlineMs);
+                    if (r.status !== 0)
+                        throw new Error(`git ${args[0]} failed: ${`${r.stderr ?? ""}${r.error ? r.error.message : ""}`.trim()}`);
+                };
+                mustCloneGit(["config", "remote.origin.pushurl", NO_PUSH]);
+                for (const key of ["remote.origin.promisor", "remote.origin.partialclonefilter", "extensions.partialclone"]) {
+                    cloneGit(["config", "--unset-all", key]);
+                }
+                const cloneAlternatesPath = join(clone, ".git", "objects", "info", "alternates");
+                let cloneAlternates = "";
+                try {
+                    cloneAlternates = readFileSync(cloneAlternatesPath, "utf8").trim();
+                }
+                catch (error) {
+                    if (!absent(error))
+                        throw error;
+                }
+                if (cloneAlternates !== "") {
+                    throw new RepoRefusalError("cloned work/.git unexpectedly retains external alternates");
+                }
+                if (headSha !== "") {
+                    if (cloneGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
+                        const f = gitAt(clone, ["fetch", "--quiet", "--update-shallow", pathToFileURL(effSource).href, headSha], deadlineMs);
+                        if (f.status !== 0)
+                            throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
+                    }
+                    mustCloneGit(["update-ref", "--no-deref", "HEAD", headSha]);
+                }
+                if (cloneGit(["rev-parse", "--verify", "-q", "HEAD^{commit}"]).status === 0) {
+                    const revCheck = cloneGit(["rev-list", "--objects", "--missing=print", "HEAD"]);
+                    if (revCheck.status !== 0 || revCheck.stdout.split("\n").some((line) => line.startsWith("?"))) {
+                        throw new RepoRefusalError("repository has missing offline/promisor objects; cannot run self-contained copy");
+                    }
+                    mustCloneGit(["read-tree", "HEAD"]);
+                }
+                const mode = statSync(work).mode & 0o7777;
+                chmodSync(work, mode | 0o700);
+                moveDirCrossDevice(join(clone, ".git"), join(work, ".git"));
+                chmodSync(work, mode);
+                if (!useShortClone)
+                    rmdirSync(clone);
+            }
+            finally {
+                if (useShortClone) {
+                    try {
+                        rmSync(clone, { recursive: true, force: true });
+                    }
+                    catch { }
                 }
             }
-            if (symRef !== "") {
-                const branchName = symRef.replace(/^refs\/heads\//, "");
-                const remoteRef = `refs/remotes/origin/${branchName}`;
-                if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
-                    const u1 = gitAt(clone, ["update-ref", symRef, remoteRef], deadlineMs);
-                    if (u1.status !== 0)
-                        throw new Error(`git update-ref failed: ${(u1.stderr ?? "").trim()}`);
-                }
-                const u2 = gitAt(clone, ["symbolic-ref", "HEAD", symRef], deadlineMs);
-                if (u2.status !== 0)
-                    throw new Error(`git symbolic-ref failed: ${(u2.stderr ?? "").trim()}`);
-            }
+            return;
         }
         else {
             const r = gitAt(run, ["clone", "--quiet", "--no-local", "--no-checkout", "--", source, clone], deadlineMs);
@@ -785,7 +871,24 @@ export function prepareRunInto(run, stateDir, dir, protectedExtra = [], deadline
         copyTree(base, work, [], deadlineMs);
         for (const name of ["tmp", "home"])
             mkdirSync(join(run, name), { mode: 0o700 });
-        mustGit(join(run, "private.git"), ["init", "-q", "--bare"], deadlineMs);
+        const privGit = join(run, "private.git");
+        if (IS_WIN32 && privGit.length >= 200) {
+            const tmpPriv = mkdtempSync(join(tmpdir(), "ds-priv-"));
+            try {
+                const stagedPriv = join(tmpPriv, "private.git");
+                mustGit(stagedPriv, ["init", "-q", "--bare"], deadlineMs);
+                moveDirCrossDevice(stagedPriv, privGit);
+            }
+            finally {
+                try {
+                    rmSync(tmpPriv, { recursive: true, force: true });
+                }
+                catch { }
+            }
+        }
+        else {
+            mustGit(privGit, ["init", "-q", "--bare"], deadlineMs);
+        }
         if (top !== null) {
             mkdirSync(join(run, "private.git", "info"), { recursive: true });
             writeFileSync(join(run, "private.git", "info", "exclude"), userExclude(target, deadlineMs), { mode: 0o600 });

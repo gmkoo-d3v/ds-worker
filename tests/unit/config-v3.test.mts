@@ -1,6 +1,7 @@
 import "./isolated-env.mts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,12 +108,29 @@ test("secret collisions preserve v2 enums, hashes and apply paths while masking 
   assert.deepEqual(redactJsonValue(adversarialKeys, redact, { preserveApplyPaths: true }), expectedRedacted);
 });
 
+let cachedWinSid: string | null = null;
+function restrictWin32OwnerOnly(filePath: string): void {
+  if (process.platform !== "win32") return;
+  if (cachedWinSid === null) {
+    const who = spawnSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+    const m = /"(S-1-\d+(?:-\d+)+)"/.exec(who.stdout ?? "");
+    if (!m) throw new Error("failed to resolve Windows user SID");
+    cachedWinSid = m[1]!;
+  }
+  const res = spawnSync("icacls.exe", [filePath, "/inheritance:r", "/grant:r", `*${cachedWinSid}:(F)`], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (res.status !== 0) throw new Error(`icacls failed: ${res.stderr}`);
+}
+
 function makeTempCfg(content: string, mode = 0o600): { dir: string; file: string } {
   const dir = mkdtempSync(join(tmpdir(), "ds-cfgv3-"));
   chmodSync(dir, 0o700);
   const file = join(dir, "config");
   writeFileSync(file, content, { mode });
   chmodSync(file, mode);
+  if (mode === 0o600) restrictWin32OwnerOnly(file);
   return { dir, file };
 }
 

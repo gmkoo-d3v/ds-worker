@@ -862,11 +862,40 @@ test("argument validation & host path confinement refuse injections, traversal, 
 });
 
 test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds_cancel, worker, critic, and concurrency", async (t) => {
+  const pendingDelays: Array<{ ms: number; res: Parameters<typeof sendSse>[0] }> = [];
+  let delayReleased = false;
+  let delayFallback: ReturnType<typeof setTimeout> | null = null;
+  const releaseDelays = (): void => {
+    if (delayReleased) return;
+    delayReleased = true;
+    if (delayFallback !== null) {
+      clearTimeout(delayFallback);
+      delayFallback = null;
+    }
+    const sorted = [...pendingDelays].sort((a, b) => a.ms - b.ms);
+    const offsets = [0, 250, 550];
+    sorted.forEach((entry, idx) => {
+      const wait = offsets[idx] ?? idx * 250;
+      const timer = setTimeout(() => {
+        if (!entry.res.writableEnded && !entry.res.destroyed) sendSse(entry.res, `DONE_DELAY:${entry.ms}`);
+      }, wait);
+      entry.res.once("close", () => clearTimeout(timer));
+    });
+  };
   const mock = await startMockServer(t, (_req, res, body) => {
     const raw = JSON.stringify(body.messages ?? []);
     const delayMatch = /DELAY:(\d+)/.exec(raw);
     if (delayMatch) {
       const ms = Number(delayMatch[1]!);
+      if (ms === 1300 || ms === 200 || ms === 700) {
+        pendingDelays.push({ ms, res });
+        if (pendingDelays.length >= 3) {
+          releaseDelays();
+        } else if (delayFallback === null) {
+          delayFallback = setTimeout(releaseDelays, 5000);
+        }
+        return;
+      }
       const timer = setTimeout(() => {
         if (!res.writableEnded && !res.destroyed) sendSse(res, `DONE_DELAY:${ms}`);
       }, ms);

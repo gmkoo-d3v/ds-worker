@@ -450,7 +450,7 @@ async function parseArgs(argv, snapshot) {
         }
         switch (arg) {
             case "--file": {
-                const file = isAbsolute(value) ? value : resolve(callerDir(), value);
+                const file = IS_WIN32 ? (isAbsolute(value) ? value : resolve(callerDir(), value)) : (value.startsWith("/") ? value : `${callerDir()}/${value}`);
                 let exists = false;
                 try {
                     exists = statSync(file).isFile();
@@ -641,7 +641,7 @@ async function parseArgs(argv, snapshot) {
     let real = "";
     try {
         named = realpathSync.native(dir);
-        real = realpathSync.native(isAbsolute(given) ? given : resolve(process.cwd(), given));
+        real = realpathSync.native(IS_WIN32 ? (isAbsolute(given) ? given : resolve(process.cwd(), given)) : (given.startsWith("/") ? given : `${process.cwd()}/${given}`));
     }
     catch { }
     if (real === "" || !statSync(real).isDirectory())

@@ -26,6 +26,22 @@ delete process.env.CODEX_HOME;
 
 const CONNECT_URL = new URL("../../src/connect.mjs", import.meta.url).href;
 
+let cachedWinSid: string | null = null;
+function restrictWin32OwnerOnly(filePath: string): void {
+  if (process.platform !== "win32") return;
+  if (cachedWinSid === null) {
+    const who = spawnSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+    const m = /"(S-1-\d+(?:-\d+)+)"/.exec(who.stdout ?? "");
+    if (!m) throw new Error("failed to resolve Windows user SID");
+    cachedWinSid = m[1]!;
+  }
+  const res = spawnSync("icacls.exe", [filePath, "/inheritance:r", "/grant:r", `*${cachedWinSid}:(F)`], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (res.status !== 0) throw new Error(`icacls failed: ${res.stderr}`);
+}
+
 function captureStreams() {
   let out = "";
   let err = "";
@@ -689,6 +705,7 @@ test("connect codex --mcp extracts env_vars from DS_CONFIG snapshot + env withou
       "",
     ].join("\n"), { mode: 0o600 });
     chmodSync(dsConfigFile, 0o600);
+    restrictWin32OwnerOnly(dsConfigFile);
 
     const env: NodeJS.ProcessEnv = {
       HOME: home,

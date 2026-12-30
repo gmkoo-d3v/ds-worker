@@ -558,7 +558,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
     }
     switch (arg) {
       case "--file": {
-        const file = isAbsolute(value) ? value : resolve(callerDir(), value);
+        const file = IS_WIN32 ? (isAbsolute(value) ? value : resolve(callerDir(), value)) : (value.startsWith("/") ? value : `${callerDir()}/${value}`);
         let exists = false;
         try { exists = statSync(file).isFile(); } catch {}
         if (!exists) throw new Refusal(`--file ${value} does not exist`);
@@ -691,7 +691,7 @@ async function parseArgs(argv: string[], snapshot: ConfigSnapshot): Promise<Opti
   let real = "";
   try {
     named = realpathSync.native(dir);
-    real = realpathSync.native(isAbsolute(given) ? given : resolve(process.cwd(), given));
+    real = realpathSync.native(IS_WIN32 ? (isAbsolute(given) ? given : resolve(process.cwd(), given)) : (given.startsWith("/") ? given : `${process.cwd()}/${given}`));
   } catch {}
   if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
   if (foldPath(named) !== foldPath(real)) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);

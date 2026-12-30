@@ -171,7 +171,13 @@ function skipNodeFlagsInPsArgs(afterExe) {
     return afterExe.slice(pos).trimStart();
 }
 function isAbsoluteScriptPath(p) {
-    return p.startsWith("/") || /^[A-Za-z]:\\/.test(p);
+    if (p.startsWith("/") || /^[A-Za-z]:\\/.test(p))
+        return true;
+    if (p.startsWith("\\\\") && !p.startsWith("\\\\.\\") && !p.startsWith("\\\\?\\")) {
+        const parts = p.slice(2).split("\\");
+        return parts.length >= 3 && parts.every((seg) => seg !== "" && seg !== "." && seg !== "..");
+    }
+    return false;
 }
 function matchesDsWorkerFlagsAndRun(afterScript, run) {
     const roleTok = readNextWsToken(afterScript, 0);
@@ -196,9 +202,11 @@ export function classifyDetachedRunPsArgs(argsText, run, comm, expectedScriptPat
         if (!isAbsoluteScriptPath(expectedScriptPath) || !isDsWorkerScript(expectedScriptPath)) {
             return "mismatch";
         }
-        if (fromScript.startsWith(expectedScriptPath)
-            && fromScript.length > expectedScriptPath.length
-            && /\s/.test(fromScript[expectedScriptPath.length])) {
+        if (fromScript.length > expectedScriptPath.length
+            && /\s/.test(fromScript[expectedScriptPath.length])
+            && (IS_WIN32
+                ? foldPath(fromScript.slice(0, expectedScriptPath.length)) === foldPath(expectedScriptPath)
+                : fromScript.startsWith(expectedScriptPath))) {
             return matchesDsWorkerFlagsAndRun(fromScript.slice(expectedScriptPath.length), run)
                 ? "match"
                 : "mismatch";
@@ -409,13 +417,14 @@ export function splitWin32CommandLine(cmdLine) {
         tokens.push(cur);
     return tokens;
 }
-function readWin32ProcessInfo(pid) {
+function readWin32ProcessInfo(pid, timeoutMs = 3000) {
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) {
         return { ok: false, missing: true, reason: "dead" };
     }
     const psCmd = `try { $c=([wmi]"Win32_Process.Handle='${pid}'").CommandLine; if($null -ne $c){[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))} } catch {}`;
     const encoded = Buffer.from(psCmd, "utf16le").toString("base64");
-    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    const psTimeout = Math.max(1, Math.min(3000, Math.floor(timeoutMs)));
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { encoding: "utf8", timeout: psTimeout, windowsHide: true });
     if (res.error !== undefined || res.status !== 0 || typeof res.stdout !== "string") {
         if (!isPidAlive(pid))
             return { ok: false, missing: true, reason: "dead" };
@@ -441,9 +450,9 @@ function readWin32ProcessInfo(pid) {
     }
     return { ok: true, kind: "tokens", tokens };
 }
-export function readProcessInfo(pid, env = process.env) {
+export function readProcessInfo(pid, env = process.env, timeoutMs) {
     if (IS_WIN32)
-        return readWin32ProcessInfo(pid);
+        return readWin32ProcessInfo(pid, timeoutMs);
     let procPermissionDenied = false;
     if (process.platform === "linux") {
         const isProcZombie = () => {
