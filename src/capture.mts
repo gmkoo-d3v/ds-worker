@@ -96,8 +96,8 @@ function compareUnchangedSideBySide(
     let workFd: number | undefined;
     let baseFd: number | undefined;
     try {
-      workFd = openSync(workAbs, constants.O_RDONLY | constants.O_NOFOLLOW);
-      baseFd = openSync(baseAbs, constants.O_RDONLY | constants.O_NOFOLLOW);
+      workFd = openSync(workAbs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      baseFd = openSync(baseAbs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const workStat = fstatSync(workFd);
       const baseStat = fstatSync(baseFd);
       if (

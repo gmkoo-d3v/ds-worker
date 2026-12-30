@@ -10,6 +10,7 @@ import {
   buildSanitizedPath,
   buildSeatbeltSandboxCommand,
   buildV3SandboxCommand,
+  bwrapStatusHasChildPid,
   deriveToolchains,
   escapeSbplString,
   isOsSandboxSupportedPlatform,
@@ -188,7 +189,18 @@ test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandbo
   assert.equal(launchRefusal(1, "bwrap: setting up uid map: Permission denied\n", "linux"), "bwrap: setting up uid map: Permission denied");
   assert.equal(launchRefusal(0, "bwrap: ignored\n", "linux"), null);
   assert.equal(launchRefusal(1, "normal child stderr\n", "linux"), null);
+  assert.equal(launchRefusal(1, "bwrap: fake child stderr\n", "linux", { bwrapChildStarted: true }), null);
+  assert.equal(launchRefusal(1, "bwrap: real launch failure\n", "linux", { bwrapChildStarted: false }), "bwrap: real launch failure");
+  assert.equal(launchRefusal(1, "unexpected pre-exec failure\n", "linux", { bwrapChildStarted: false }), "unexpected pre-exec failure");
+  assert.equal(launchRefusal(1, "", "linux", { bwrapChildStarted: false }), "bwrap failed before launching child");
+  assert.equal(launchRefusal(0, "", "linux", { bwrapChildStarted: false }), null);
   assert.equal(launchRefusal(71, "sandbox-exec: refused\n", "darwin"), "sandbox-exec: refused");
+
+  assert.equal(bwrapStatusHasChildPid('{"child-pid": 12345}\n'), true);
+  assert.equal(bwrapStatusHasChildPid('{"exit-code": 1}\n'), false);
+  assert.equal(bwrapStatusHasChildPid('{"child-pid": 0}\n'), false);
+  assert.equal(bwrapStatusHasChildPid('not-json\n{"child-pid": 42}\n'), true);
+  assert.equal(bwrapStatusHasChildPid(""), false);
 
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-bwrap-unit-")));
   try {
@@ -277,10 +289,16 @@ test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandbo
       assert.ok(workerStr.includes(`--bind ${fakeHome} ${fakeHome}`));
       assert.ok(worker.command.lastIndexOf("--bind") < worker.command.indexOf("--remount-ro"));
 
-      const helper = buildBwrapSandboxCommand(["/usr/bin/node", "/opt/h.mjs"], { ...common, kind: "helper", cwd: runDir });
+      const helper = buildBwrapSandboxCommand(["/usr/bin/node", "/opt/h.mjs"], { ...common, kind: "helper", cwd: runDir, jsonStatusFd: 4 });
       const helperStr = helper.command.join(" ");
       assert.ok(helperStr.includes(`--bind ${runDir} ${runDir}`));
       assert.ok(helperStr.includes(`--chdir ${runDir}`));
+      assert.ok(helperStr.includes("--json-status-fd 4"));
+
+      assert.throws(
+        () => buildBwrapSandboxCommand(["/usr/bin/true"], { ...common, kind: "reader", jsonStatusFd: 2 }),
+        ToolchainRefusalError,
+      );
 
       assert.throws(
         () => buildBwrapSandboxCommand(["/usr/bin/true"], { ...common, kind: "reader", workDir: "/tmp/bad\npath" }),

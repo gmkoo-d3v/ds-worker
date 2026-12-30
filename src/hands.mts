@@ -23,10 +23,12 @@ import { DeadlineExceeded, armDeadlineTimer } from "./process-watchdog.mts";
 import {
   buildSanitizedPath,
   buildV3SandboxCommand,
+  bwrapStatusHasChildPid,
   deriveToolchains,
   ensureMktempShim,
   isOsSandboxSupportedPlatform,
   launchRefusal,
+  sandboxBackendForPlatform,
 } from "./sandbox.mts";
 import type { FileToolName } from "./tools.mts";
 import { MAX_HANDS_REQ_BYTES, MAX_TOOL_OUTPUT_BYTES, truncateUtf8 } from "./tools.mts";
@@ -376,6 +378,7 @@ export async function runFileToolInHands(
   if (ctx.role === "worker") mkdirSync(ctx.tmpDir, { recursive: true, mode: 0o700 });
 
   const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
+  const isBwrap = useOsSandbox && sandboxBackendForPlatform(process.platform) === "bwrap";
   const runnerPath = resolveBuiltModule("hands-runner");
   const baseCmd = [process.execPath, runnerPath, toolName];
   let cmd = baseCmd;
@@ -399,6 +402,7 @@ export async function runFileToolInHands(
       resolvedBins: tc.resolvedBins,
       activeConfigPath: ctx.activeConfigPath,
       verifyNetwork: "none",
+      ...(isBwrap ? { jsonStatusFd: 4 } : {}),
     });
     cmd = built.command;
     env = built.env;
@@ -427,16 +431,19 @@ export async function runFileToolInHands(
   const child: ChildProcess = spawn(cmd[0] ?? "", cmd.slice(1), {
     cwd: ctx.cwd,
     detached: true,
-    stdio: ["pipe", "ignore", "pipe", "pipe"],
+    stdio: isBwrap ? ["pipe", "ignore", "pipe", "pipe", "pipe"] : ["pipe", "ignore", "pipe", "pipe"],
     env: { ...env, PWD: ctx.cwd },
   });
 
   if (child.pid !== undefined) ctx.leaders?.add(child.pid);
   const fd3 = child.stdio[3] as NodeJS.ReadableStream | null;
+  const fd4 = isBwrap ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
   const fd3Read = fd3 ? readStreamBounded(fd3, MAX_IPC_RES_BYTES) : null;
+  const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
   const stderrRead = child.stderr ? readStreamBounded(child.stderr, 64 * 1024) : null;
   const streams: BoundedReader[] = [];
   if (fd3Read) streams.push(fd3Read);
+  if (fd4Read) streams.push(fd4Read);
   if (stderrRead) streams.push(stderrRead);
 
   if (child.stdin) {
@@ -458,7 +465,15 @@ export async function runFileToolInHands(
   });
 
   const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
-  const refusal = useOsSandbox ? launchRefusal(waited.exitCode, errBuf.toString("utf8")) : null;
+  const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
+  const refusal = useOsSandbox
+    ? launchRefusal(
+        waited.exitCode,
+        errBuf.toString("utf8"),
+        process.platform,
+        isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined,
+      )
+    : null;
   if (refusal !== null) {
     return {
       ok: false,
@@ -585,6 +600,8 @@ export async function runBashInHands(
   const scriptPath = join(scriptsDir, `${id}.sh`);
   let readScriptFd = -1;
   let child: ChildProcess;
+  const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
+  const isBwrap = useOsSandbox && sandboxBackendForPlatform(process.platform) === "bwrap";
   try {
     const sFd = openSync(scriptPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
@@ -597,7 +614,6 @@ export async function runBashInHands(
 
     readScriptFd = openSync(scriptPath, constants.O_RDONLY | constants.O_NOFOLLOW);
 
-    const useOsSandbox = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform);
     const baseCmd = ["/bin/bash", "/dev/fd/3"];
     let cmd = baseCmd;
     let env: Record<string, string>;
@@ -619,6 +635,7 @@ export async function runBashInHands(
         resolvedBins: tc.resolvedBins,
         activeConfigPath: ctx.activeConfigPath,
         verifyNetwork: opts.isVerify ? (ctx.verifyNetwork ?? "none") : "none",
+        ...(isBwrap ? { jsonStatusFd: 4 } : {}),
       });
       cmd = built.command;
       env = built.env;
@@ -629,7 +646,7 @@ export async function runBashInHands(
     child = spawn(cmd[0] ?? "", cmd.slice(1), {
       cwd: ctx.cwd,
       detached: true,
-      stdio: ["ignore", "pipe", "pipe", readScriptFd],
+      stdio: isBwrap ? ["ignore", "pipe", "pipe", readScriptFd, "pipe"] : ["ignore", "pipe", "pipe", readScriptFd],
       env: { ...env, PWD: ctx.cwd },
     });
   } catch (error) {
@@ -650,9 +667,12 @@ export async function runBashInHands(
 
   const outRead = child.stdout ? readStreamBounded(child.stdout, MAX_BASH_LOG_READ_BYTES) : null;
   const errRead = child.stderr ? readStreamBounded(child.stderr, MAX_BASH_LOG_READ_BYTES) : null;
+  const fd4 = isBwrap ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
+  const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
   const streams: BoundedReader[] = [];
   if (outRead) streams.push(outRead);
   if (errRead) streams.push(errRead);
+  if (fd4Read) streams.push(fd4Read);
 
   let waited: WaitResult;
   try {
@@ -668,6 +688,7 @@ export async function runBashInHands(
 
   const outBuf = outRead ? await outRead.done : Buffer.alloc(0);
   const errBuf = errRead ? await errRead.done : Buffer.alloc(0);
+  const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
   const rawOut = `${outBuf.toString("utf8")}${outRead?.exceeded() ? "\n...[stdout truncated]" : ""}`;
   const rawErr = `${errBuf.toString("utf8")}${errRead?.exceeded() ? "\n...[stderr truncated]" : ""}`;
   const safeOut = ctx.redact(rawOut);
@@ -690,7 +711,12 @@ export async function runBashInHands(
     writeFileSync(opts.combinedLogPath, combined.endsWith("\n") || combined === "" ? combined : `${combined}\n`, { mode: 0o600 });
   }
   const code: number = waited.interrupted ? 130 : waited.timedOut ? 124 : (waited.exitCode ?? 127);
-  const refused = ctx.sandbox === "on" && isOsSandboxSupportedPlatform(process.platform) && launchRefusal(waited.exitCode, rawErr) !== null;
+  const refused = useOsSandbox && launchRefusal(
+    waited.exitCode,
+    rawErr,
+    process.platform,
+    isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined,
+  ) !== null;
   const output = formatBashToolOutput(combined, code, waited.timedOut, waited.interrupted);
 
   return {
@@ -712,6 +738,7 @@ function helperCommand(
   op: "capture-a" | "capture-b" | "remove-run",
 ) {
   const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath);
+  const isBwrap = sandboxBackendForPlatform(process.platform) === "bwrap";
   return buildV3SandboxCommand([process.execPath, resolveBuiltModule("helper-runner"), op], {
     ...tc,
     kind: "helper",
@@ -722,6 +749,7 @@ function helperCommand(
     activeConfigPath: ctx.activeConfigPath,
     trustedCodeFiles: trustedRunnerFiles("helper-runner"),
     verifyNetwork: "none",
+    ...(isBwrap ? { jsonStatusFd: 4 } : {}),
   });
 }
 
@@ -736,18 +764,25 @@ export function removeRunInHelperSandboxSync(
     return scope === "copies" ? ["base", "work"].flatMap((name) => removeRun(join(runDir, name))) : removeRun(runDir);
   }
   if (!lstatSync(runDir).isDirectory()) throw new Error("cleanup requires a real run directory");
+  const isBwrap = sandboxBackendForPlatform(process.platform) === "bwrap";
   const built = helperCommand({ stateDir, runDir, fakeHome: runDir, activeConfigPath: configPath }, "remove-run");
   const res = spawnSync(built.command[0]!, built.command.slice(1), {
     cwd: runDir,
     env: { ...built.env, PWD: runDir },
-    stdio: ["pipe", "ignore", "pipe", "pipe"],
+    stdio: isBwrap ? ["pipe", "ignore", "pipe", "pipe", "pipe"] : ["pipe", "ignore", "pipe", "pipe"],
     input: JSON.stringify({ target: runDir, scope }),
     timeout: 30_000,
     killSignal: "SIGKILL",
     maxBuffer: MAX_HELPER_RES_BYTES,
   });
   if (res.error) throw res.error;
-  const refusal = launchRefusal(res.status, res.stderr?.toString() ?? "");
+  const statusRaw = isBwrap && res.output?.[4] ? res.output[4].toString() : "";
+  const refusal = launchRefusal(
+    res.status,
+    res.stderr?.toString() ?? "",
+    process.platform,
+    isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusRaw) } : undefined,
+  );
   if (refusal) throw new HelperLaunchRefusal(refusal);
   if (res.status !== 0 || !res.output[3]?.length) throw new Error(`remove-run helper failed (exit ${res.status ?? "?"})`);
   const reply = JSON.parse(res.output[3].toString()) as { ok: boolean; remaining?: unknown; error?: string };
@@ -781,6 +816,7 @@ export async function runHelperInSandbox<T>(
   }
 
   mkdirSync(ctx.fakeHome, { recursive: true, mode: 0o700 });
+  const isBwrap = sandboxBackendForPlatform(process.platform) === "bwrap";
   const built = helperCommand(ctx, op);
   if (ctx.deadlineMs !== undefined && Number.isFinite(ctx.deadlineMs) && performance.now() >= ctx.deadlineMs) {
     throw new DeadlineExceeded(`max-runtime exceeded before ${op}`);
@@ -788,15 +824,18 @@ export async function runHelperInSandbox<T>(
   const child: ChildProcess = spawn(built.command[0] ?? "", built.command.slice(1), {
     cwd: ctx.runDir,
     detached: true,
-    stdio: ["pipe", "ignore", "pipe", "pipe"],
+    stdio: isBwrap ? ["pipe", "ignore", "pipe", "pipe", "pipe"] : ["pipe", "ignore", "pipe", "pipe"],
     env: { ...built.env, PWD: ctx.runDir },
   });
 
   const fd3 = child.stdio[3] as NodeJS.ReadableStream | null;
+  const fd4 = isBwrap ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
   const fd3Read = fd3 ? readStreamBounded(fd3, MAX_HELPER_RES_BYTES) : null;
+  const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
   const errRead = child.stderr ? readStreamBounded(child.stderr, 64 * 1024) : null;
   const streams: BoundedReader[] = [];
   if (fd3Read) streams.push(fd3Read);
+  if (fd4Read) streams.push(fd4Read);
   if (errRead) streams.push(errRead);
 
   if (child.stdin) {
@@ -813,7 +852,13 @@ export async function runHelperInSandbox<T>(
   });
 
   const errBuf = errRead ? await errRead.done : Buffer.alloc(0);
-  const refusal = launchRefusal(waited.exitCode, errBuf.toString("utf8"));
+  const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
+  const refusal = launchRefusal(
+    waited.exitCode,
+    errBuf.toString("utf8"),
+    process.platform,
+    isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined,
+  );
   if (refusal !== null) throw new HelperLaunchRefusal(ctx.redact(refusal), waited.sweepOk, waited.survivors);
   if (!waited.sweepOk) {
     throw new HelperSweepError(op, waited.survivors);

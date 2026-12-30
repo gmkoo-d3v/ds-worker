@@ -109,6 +109,12 @@ pass("hands-runner IPC worker write succeeds under bwrap", hWrite.ok && hWrite.s
 const bRes = await hands.runBashInHands({ ...ctxBase, role: "worker" }, "echo BWRAP_FD3_OK && cat hello.txt");
 pass("worker /bin/bash /dev/fd/3 executes cleanly under bwrap", bRes.ok && bRes.output.includes("BWRAP_FD3_OK") && bRes.output.includes("hello-bwrap"), bRes.output.slice(0, 80));
 
+const bFakeRefusal = await hands.runBashInHands({ ...ctxBase, role: "worker" }, "printf 'bwrap: fake error\\n' >&2; exit 1");
+pass("worker child bwrap: stderr with exit 1 is NOT misclassified as sandboxRefused", bFakeRefusal.ok === false && bFakeRefusal.exitCode === 1 && bFakeRefusal.sandboxRefused === false, JSON.stringify({ ok: bFakeRefusal.ok, exitCode: bFakeRefusal.exitCode, sandboxRefused: bFakeRefusal.sandboxRefused }));
+
+const bFd4Closed = await hands.runBashInHands({ ...ctxBase, role: "worker" }, "printf '{\"child-pid\": 1}\\n' >&4 2>/dev/null; echo RC=$?");
+pass("bwrap closes --json-status-fd 4 in sandboxed child", bFd4Closed.ok && !bFd4Closed.output.includes("RC=0"), bFd4Closed.output.slice(0, 80));
+
 const srv = net.createServer((s) => { s.on("error", () => {}); s.end("HOST_LOOP"); });
 await new Promise((r) => srv.listen(0, "127.0.0.1", r));
 const hostPort = srv.address().port;
@@ -186,5 +192,19 @@ RC=0
 TEST_REAL_HOME="$TMP/bwrap-home" NODE_OPTIONS="--require=$THOOK" "$CLI" apply "$RUN_NAME" >"$TMP/apply.out" 2>"$TMP/apply.err" || RC=$?
 check "ds-worker apply applies v3-bwrap run cleanly" \
   eval '[ "$RC" -eq 0 ] && [ "$(cat "$TMP/work/bwrap_e2e.txt")" = "bwrap-edited" ]'
+
+STUB_RUN='printf "bwrap: fake error\n" >&2; exit 1' STUB_TEXT="" mock_set
+RC=0
+TEST_REAL_HOME="$TMP/bwrap-home" NODE_OPTIONS="--require=$THOOK" "$CLI" worker --dir "$TMP/work" --json "trigger fake bwrap stderr" >"$TMP/fake.json" 2>"$TMP/fake.err" || RC=$?
+check "ds-worker worker does NOT exit 3 (SANDBOX_NOT_APPLIED) when child writes bwrap: to stderr" \
+  eval '[ "$RC" -ne 3 ] && [ "$(jget "$TMP/fake.json" sandbox)" = "v3-bwrap" ] && [ "$(jget "$TMP/fake.json" outcome)" != "SANDBOX_NOT_APPLIED" ]'
+
+mkdir -p "$TMP/no-bwrap-bin"
+ln -s "$(command -v git)" "$TMP/no-bwrap-bin/git"
+ln -s "$(command -v node)" "$TMP/no-bwrap-bin/node"
+RC=0
+PATH="$TMP/no-bwrap-bin" TEST_REAL_HOME="$TMP/bwrap-home" NODE_OPTIONS="--require=$THOOK" node "$SKILL/lib/ds-worker.mjs" worker --dir "$TMP/work" --json "missing bwrap" >"$TMP/nobwrap.json" 2>"$TMP/nobwrap.err" || RC=$?
+check "ds-worker worker exits 3 when bwrap is missing on PATH" \
+  eval '[ "$RC" -eq 3 ] && grep -qi "bubblewrap\|bwrap" "$TMP/nobwrap.err"'
 
 finish

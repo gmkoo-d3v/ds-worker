@@ -34,12 +34,38 @@ export function resolveBwrapPath(envPath?: string): string | null {
   return findBinaryOnPath("bwrap", envPath ?? process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin");
 }
 
-export function launchRefusal(status: number | null, stderr: string, platform: NodeJS.Platform = process.platform): string | null {
+export function bwrapStatusHasChildPid(raw: string): boolean {
+  for (const line of raw.split("\n")) {
+    const trimmed = line.replace(/\r$/, "").trim();
+    if (trimmed === "") continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { "child-pid"?: unknown };
+      const pid = parsed["child-pid"];
+      if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) return true;
+    } catch {}
+  }
+  return false;
+}
+
+export function launchRefusal(
+  status: number | null,
+  stderr: string,
+  platform: NodeJS.Platform = process.platform,
+  opts?: { bwrapChildStarted?: boolean },
+): string | null {
   if (platform === "linux") {
+    if (opts?.bwrapChildStarted === true) return null;
     if (status === 0 || status === null) return null;
     for (const raw of stderr.split("\n")) {
       const line = raw.replace(/\r$/, "").trim();
       if (/^bwrap:/.test(line)) return line;
+    }
+    if (opts?.bwrapChildStarted === false) {
+      for (const raw of stderr.split("\n")) {
+        const line = raw.replace(/\r$/, "").trim();
+        if (line !== "") return line;
+      }
+      return "bwrap failed before launching child";
     }
     return null;
   }
@@ -407,6 +433,7 @@ export type V3SandboxOptions = {
   resolvedBins?: string[];
   activeConfigPath?: string;
   verifyNetwork?: "none" | "loopback";
+  jsonStatusFd?: number;
 };
 
 const BWRAP_PATH_BAD_RE = /[\0\r\n]/;
@@ -473,8 +500,14 @@ export function buildBwrapSandboxCommand(
     "--unshare-uts",
     "--unshare-cgroup-try",
     "--unshare-net",
-    "--ro-bind", "/usr", "/usr",
   ];
+  if (opts.jsonStatusFd !== undefined) {
+    if (!Number.isInteger(opts.jsonStatusFd) || opts.jsonStatusFd < 3) {
+      throw new ToolchainRefusalError("bwrap jsonStatusFd must be an integer >= 3");
+    }
+    args.push("--json-status-fd", String(opts.jsonStatusFd));
+  }
+  args.push("--ro-bind", "/usr", "/usr");
 
   for (const sysPath of ["/bin", "/sbin", "/lib", "/lib64"]) {
     if (process.platform === "linux") {
@@ -680,9 +713,10 @@ export function v3SandboxProblem(
     return BWRAP_INSTALL_HINT;
   }
   const probeBin = backend === "bwrap" && !existsSync("/usr/bin/true") ? "/bin/true" : "/usr/bin/true";
+  const isBwrap = backend === "bwrap";
   let built: { command: string[]; profileText: string; env: Record<string, string> };
   try {
-    built = buildV3SandboxCommand([probeBin], opts);
+    built = buildV3SandboxCommand([probeBin], isBwrap ? { ...opts, jsonStatusFd: 4 } : opts);
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -698,9 +732,11 @@ export function v3SandboxProblem(
     maxBuffer: Infinity,
     timeout,
     killSignal: "SIGKILL",
+    ...(isBwrap ? { stdio: ["ignore", "pipe", "pipe", "ignore", "pipe"] as const } : {}),
   });
   const code = (check.error as NodeJS.ErrnoException | undefined)?.code;
-  const refused = launchRefusal(check.status, check.stderr ?? "", process.platform);
+  const bwrapChildStarted = isBwrap ? bwrapStatusHasChildPid(String(check.output?.[4] ?? "")) : undefined;
+  const refused = launchRefusal(check.status, check.stderr ?? "", process.platform, isBwrap ? { bwrapChildStarted } : undefined);
   if (refused !== null) {
     if (backend === "bwrap" && /uid map|userns|namespace|permission denied|operation not permitted/i.test(refused)) {
       return `${refused} (check /proc/sys/kernel/apparmor_restrict_unprivileged_userns or install the bubblewrap AppArmor profile, or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config)`;

@@ -340,3 +340,55 @@ test("capture in-process unchanged comparison catches exec-bit, multi-chunk (>64
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("capture fails immediately without hanging when unchanged path is swapped to a FIFO before openSync", () => {
+  if (process.platform === "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "ds-cap-fifo-"));
+  try {
+    const base = join(root, "base");
+    const work = join(root, "work");
+    mkdirSync(base, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(base, "target.txt"), "same\n");
+    writeFileSync(join(work, "target.txt"), "same\n");
+    const before = scanTree(work, []).scan;
+
+    const hook = join(root, "fifo-swap-hook.cjs");
+    writeFileSync(hook, `const fs = require("node:fs");
+const cp = require("node:child_process");
+const orig = fs.lstatSync;
+let seen = 0;
+fs.lstatSync = function (p, ...args) {
+  const st = orig.call(this, p, ...args);
+  if (typeof p === "string" && p.endsWith("/work/target.txt")) {
+    seen += 1;
+    if (seen === 2) {
+      fs.unlinkSync(p);
+      const r = cp.spawnSync("mkfifo", [p]);
+      if (r.status !== 0) throw new Error("mkfifo failed");
+    }
+  }
+  return st;
+};
+require("node:module").syncBuiltinESMExports();
+`);
+    const captureExt = import.meta.url.endsWith(".mjs") ? "mjs" : "mts";
+    const captureUrl = new URL(`../../src/capture.${captureExt}`, import.meta.url).href;
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--require",
+        hook,
+        "--input-type=module",
+        "-e",
+        `import { capture } from ${JSON.stringify(captureUrl)}; capture(${JSON.stringify(root)}, new Map(${JSON.stringify([...before])}), [], false);`,
+      ],
+      { encoding: "utf8", timeout: 2500 },
+    );
+    assert.equal((child.error as NodeJS.ErrnoException | undefined)?.code, undefined, "must not time out on FIFO");
+    assert.notEqual(child.status, 0);
+    assert.match(child.stderr, /unchanged path differs from base: target\.txt/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
