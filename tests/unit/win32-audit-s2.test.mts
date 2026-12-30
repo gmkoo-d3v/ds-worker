@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { runBashInHands, runFileToolInHands } from "../../src/hands.mts";
 import type { HandsContext } from "../../src/hands.mts";
-import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
+import { isWin32UncOwnedByCurrentUser, prepareRun, removeRun } from "../../src/isolated-copy.mts";
 import { isAbsCleanPath } from "../../src/io.mts";
 import { validateWorkerResultV2 } from "../../src/outcome.mts";
 import { resolveContainedPath } from "../../src/tools.mts";
@@ -460,5 +460,62 @@ test("R3-F01b (win32): >= 304-char UNC Git repo fails closed with dubious owners
   } finally {
     rmSync(uncBase, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("R4-F01 (win32): evil process.cwd() .git/config safe.directory=* cannot bypass dubious ownership on < 248 or >= 306-char UNC Git repos", { skip: !IS_WIN32 }, () => {
+  const localBase = mkdtempSync(join(tmpdir(), "ds-r4f01-"));
+  const stateDir = join(localBase, "st");
+  const evilCwd = join(localBase, "evil");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(join(evilCwd, ".git"), { recursive: true });
+  writeFileSync(join(evilCwd, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n[safe]\n\tdirectory = *\n", "utf8");
+  let localDeepParent = join(localBase, "ld");
+  while (join(localDeepParent, "repo").length < 306) {
+    localDeepParent = join(localDeepParent, "l1234567890123456789012345");
+  }
+  const localDeep = join(localDeepParent, "repo");
+  const localDeepGit = join(localDeep, ".git");
+  mkdirSync(localDeepGit, { recursive: true });
+  assert.ok(localDeep.length >= 306);
+  assert.equal(isWin32UncOwnedByCurrentUser(localDeep, localDeepGit), true);
+
+  const wslTmp = "\\\\wsl.localhost\\Ubuntu-26.04\\tmp";
+  if (!existsSync(wslTmp)) {
+    rmSync(localBase, { recursive: true, force: true });
+    return;
+  }
+  const tag = `ds-r4f01-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const uncBase = join(wslTmp, tag);
+  const beforeTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-")));
+  const origCwd = process.cwd();
+  try {
+    const initOut = spawnSync(
+      "wsl",
+      ["-d", "Ubuntu-26.04", "bash", "-lc", `set -e; mkdir -p /tmp/${tag}/short; git -C /tmp/${tag}/short init -q; git -C /tmp/${tag}/short config user.email t@t; git -C /tmp/${tag}/short config user.name t; echo ok > /tmp/${tag}/short/a.txt; git -C /tmp/${tag}/short add a.txt; git -C /tmp/${tag}/short commit -qm init`],
+      { encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(initOut.status, 0, initOut.stderr);
+    const shortUnc = join(uncBase, "short");
+    let deepParent = join(uncBase, "u");
+    while (join(deepParent, "repo").length < 306) {
+      deepParent = join(deepParent, "u1234567890123456789012345");
+    }
+    mkdirSync(deepParent, { recursive: true });
+    const deepUnc = join(deepParent, "repo");
+    assert.ok(deepUnc.length >= 306);
+
+    process.chdir(evilCwd);
+    assert.throws(() => prepareRun(stateDir, shortUnc, []), /dubious ownership/i);
+    renameSync(shortUnc, deepUnc);
+    assert.throws(() => prepareRun(stateDir, deepUnc, []), /dubious ownership/i);
+    assert.equal(isWin32UncOwnedByCurrentUser(deepUnc, join(deepUnc, ".git")), false);
+
+    const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-src-") && !beforeTmp.has(n));
+    assert.deepEqual(leaked, []);
+  } finally {
+    process.chdir(origCwd);
+    rmSync(uncBase, { recursive: true, force: true });
+    rmSync(localBase, { recursive: true, force: true });
   }
 });

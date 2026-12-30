@@ -531,26 +531,39 @@ function withWin32ShortSource(source, fn) {
         catch { }
     }
 }
-function isWin32UncSafeDirectoryAllowed(probe, timeout) {
-    const r = spawnSync("git", ["config", "--get-all", "safe.directory"], {
-        env: { ...cleanGitEnv(), LC_ALL: "C", LANGUAGE: "" },
+function toExtendedWin32Path(p) {
+    if (p.length < 248 || p.startsWith("\\\\?\\"))
+        return p;
+    if (p.startsWith("\\\\"))
+        return `\\\\?\\UNC\\${p.slice(2)}`;
+    if (/^[A-Za-z]:\\/.test(p))
+        return `\\\\?\\${p}`;
+    return p;
+}
+const WIN32_OWNER_CHECK_PS = Buffer.from([
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$ErrorActionPreference = 'Stop'",
+    "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    "$o1 = (Get-Acl -LiteralPath $env:DS_OWNER_P1).GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+    "$o2 = (Get-Acl -LiteralPath $env:DS_OWNER_P2).GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+    "if ($me -and $o1 -and $o2 -and $o1 -eq $me -and $o2 -eq $me) { Write-Output 'MATCH' } else { exit 1 }",
+].join("\n"), "utf16le").toString("base64");
+export function isWin32UncOwnedByCurrentUser(probe, gitDir, timeout) {
+    if (!IS_WIN32)
+        return false;
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", WIN32_OWNER_CHECK_PS], {
+        env: {
+            ...process.env,
+            DS_OWNER_P1: toExtendedWin32Path(probe),
+            DS_OWNER_P2: toExtendedWin32Path(gitDir),
+        },
         encoding: "utf8",
         windowsHide: true,
         ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }),
     });
-    if (r.status !== 0)
+    if (r.error !== undefined || r.status !== 0)
         return false;
-    const target = probe.replace(/\\/g, "/").toLowerCase();
-    const uncPrefix = target.startsWith("//") ? target : `//${target.replace(/^\/+/, "")}`;
-    for (const rawLine of (r.stdout ?? "").split(/\r?\n/)) {
-        const entry = rawLine.trim();
-        if (entry === "*")
-            return true;
-        const norm = entry.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-        if (norm !== "" && (norm === uncPrefix || norm === target))
-            return true;
-    }
-    return false;
+    return (r.stdout ?? "").trim() === "MATCH";
 }
 function sourceTop(dir, deadlineMs) {
     const timeout = remainingMs(deadlineMs);
@@ -574,7 +587,7 @@ function sourceTop(dir, deadlineMs) {
             if (lstatSync(join(gitDir, "HEAD"), { throwIfNoEntry: false }) === undefined) {
                 return null;
             }
-            if (!isWin32UncSafeDirectoryAllowed(probe, timeout)) {
+            if (!isWin32UncOwnedByCurrentUser(probe, gitDir, timeout)) {
                 throw new Error(`git cannot tell whether ${dir} is in a repository: fatal: detected dubious ownership in repository at '${probe.replace(/\\/g, "/")}'`);
             }
         }
