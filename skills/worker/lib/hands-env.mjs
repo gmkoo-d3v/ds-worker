@@ -38,6 +38,7 @@ export function trustedRunnerFiles(entry) {
             "capture", "capture-git", "capture-ignore", "capture-diff", "capture-trees",
             "isolated-copy", "isolated-copy-tree", "isolated-copy-git", "isolated-copy-run",
             "io", "process-watchdog", "process-sweep", "config",
+            "config-schema", "config-secrets", "config-paths", "config-policy", "config-resolve",
         ];
     const files = [];
     for (const n of names) {
