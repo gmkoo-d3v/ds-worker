@@ -1,4 +1,4 @@
-import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "../platform/path-match.mts";
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSegment, type GitSegmentOptions } from "../platform/path-match.mts";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
@@ -9,7 +9,7 @@ import {
   realHome,
   resolveStateDirFromSnapshot,
 } from "../config/config.mts";
-import { IS_WIN32, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mts";
+import { IS_WIN32, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mts";
 import { writerRefusal } from "../workspace/isolated-copy.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mts";
 
@@ -22,6 +22,13 @@ export function expandTildePath(raw: string, env: NodeJS.ProcessEnv): string {
   return raw;
 }
 
+function validationHomes(env: NodeJS.ProcessEnv): Set<string> {
+  return new Set([
+    realHome(), resolveHome(env), resolveHome(process.env), env.HOME, process.env.HOME,
+    IS_WIN32 ? env.USERPROFILE : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
+  ].filter((home): home is string => Boolean(home)));
+}
+
 export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serverCwd: string): string[] {
   const roots = new Set<string>();
   const add = (p: string | undefined): void => {
@@ -31,17 +38,7 @@ export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serv
     roots.add(canonicalPath(abs, serverCwd));
   };
 
-  const homes = new Set<string>();
-  const rh = realHome();
-  if (rh) homes.add(rh);
-  const envHome = resolveHome(env);
-  if (envHome !== "") homes.add(envHome);
-  const procHome = resolveHome(process.env);
-  if (procHome !== "") homes.add(procHome);
-  if (typeof env.HOME === "string" && env.HOME !== "") homes.add(env.HOME);
-  if (typeof process.env.HOME === "string" && process.env.HOME !== "") homes.add(process.env.HOME);
-
-  for (const h of homes) {
+  for (const h of validationHomes(env)) {
     for (const sub of USER_SECRET_SUBPATHS) {
       add(join(h, sub));
     }
@@ -85,6 +82,7 @@ export function isInsideDenied(
   env: NodeJS.ProcessEnv,
   deniedRoots: readonly string[],
 ): boolean {
+  if (hasWin32Stream(rawPath) || hasWin32Stream(realPathStr)) return true;
   const resolvedRaw = resolve(baseDir, rawPath);
   const canRaw = canonicalPath(rawPath, baseDir);
   const canReal = canonicalPath(realPathStr, baseDir);
@@ -98,16 +96,7 @@ export function isInsideDenied(
     stripDataVolumePrefix(realPathStr),
     stripDataVolumePrefix(canReal),
   ];
-  const homes = new Set<string>();
-  const rh = realHome();
-  if (rh) homes.add(rh);
-  const envHome = resolveHome(env);
-  if (envHome !== "") homes.add(envHome);
-  const procHome = resolveHome(process.env);
-  if (procHome !== "") homes.add(procHome);
-  if (typeof env.HOME === "string" && env.HOME !== "") homes.add(env.HOME);
-  if (typeof process.env.HOME === "string" && process.env.HOME !== "") homes.add(process.env.HOME);
-  for (const h of homes) {
+  for (const h of validationHomes(env)) {
     const piRaw = resolve(h, ".pi");
     const piCan = canonicalPath(piRaw);
     for (const c of candidates) {
@@ -129,6 +118,7 @@ export function overlapsDenied(
   env: NodeJS.ProcessEnv,
   deniedRoots: readonly string[],
 ): boolean {
+  if (hasWin32Stream(rawPath) || (realOrCanPath !== null && hasWin32Stream(realOrCanPath))) return true;
   if (overlapsPi(rawPath, baseDir, env.HOME)) return true;
   if (realOrCanPath !== null && overlapsPi(realOrCanPath, baseDir, env.HOME)) return true;
   const resolvedRaw = resolve(baseDir, rawPath);
@@ -159,8 +149,7 @@ export function overlapsDenied(
 
 export function isHomeOrAbove(realDir: string, env: NodeJS.ProcessEnv): boolean {
   if (writerRefusal(realDir)) return true;
-  const envHomeRaw = resolveHome(env);
-  if (envHomeRaw !== "") {
+  for (const envHomeRaw of validationHomes(env)) {
     const nh = foldPath(stripTrailingSep(canonicalPath(envHomeRaw)));
     const nr = foldPath(stripTrailingSep(realDir));
     if (nh !== "" && (nh === nr || (parse(nr).root === nr ? nh.startsWith(nr) : nh.startsWith(`${nr}${sep}`)))) {
@@ -173,11 +162,14 @@ export function isHomeOrAbove(realDir: string, env: NodeJS.ProcessEnv): boolean 
 function hasPathHygieneError(label: string, value: string): string | null {
   if (value === "") return `${label} must be a non-empty path`;
   if (CTRL_CHAR_RE.test(value)) return `${label} must not contain control characters or NUL`;
+  if (hasWin32Stream(value)) return `${label} must not contain a Windows stream`;
   if (value.includes("~")) return `${label} must not contain '~'`;
   return null;
 }
 
-export { hasGitSegment };
+export function hasGitSegment(path: string, opts: GitSegmentOptions = {}): boolean {
+  return matchGitSegment(path, { normalizeWin32: IS_WIN32, ...opts });
+}
 
 export function validateConfinementRoot(
   rawRoot: string,

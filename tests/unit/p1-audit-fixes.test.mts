@@ -1,0 +1,192 @@
+import "./isolated-env.mts";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Writable } from "node:stream";
+import { test, type TestContext } from "node:test";
+import { collectCliFileDeniedRoots, hasGitSegment, isInsidePi } from "../../src/cli/ds-worker-validate.mts";
+import { overlapsPi, pathsOverlap } from "../../src/config/config.mts";
+import { applyConnectAction, CONNECT_TOOLS } from "../../src/connect/connect.mts";
+import { linkTool } from "../../src/connect/connect-link.mts";
+import { runHelperInSandbox } from "../../src/hands/hands.mts";
+import { validateDsRunArgs } from "../../src/mcp/mcp-validation.mts";
+import { collectDeniedRoots, isHomeOrAbove, isInsideDenied } from "../../src/mcp/mcp-validation-paths.mts";
+import { fileContains, IS_WIN32 } from "../../src/platform/io.mts";
+import { loadAttachmentsNoFollow } from "../../src/runtime/agent-loop.mts";
+
+function fixture(t: TestContext): string {
+  const root = fs.mkdtempSync(join(tmpdir(), "ds-p1-"));
+  const env = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, DS_CONFIG: process.env.DS_CONFIG };
+  t.after(() => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+test("fileContains matches UTF-8 across 64 KiB reads", (t) => {
+  const file = join(fixture(t), "boundary");
+  for (const char of ["é", "한", "😀"]) {
+    for (let split = 1; split < Buffer.byteLength(char); split++) {
+      fs.writeFileSync(file, "a".repeat(65536 - split) + char + "z");
+      assert.equal(fileContains(file, "a" + char), true);
+      assert.equal(fileContains(file, char + "z"), true);
+      assert.equal(fileContains(file, "\uFFFD"), false);
+    }
+  }
+});
+
+for (const scope of ["copies", "contents"]) {
+  test("remove-run honors " + scope + " without an OS sandbox", async (t) => {
+    const stateDir = fixture(t);
+    const runDir = join(stateDir, "runs", "example");
+    const fakeHome = join(runDir, "home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    for (const sub of ["base", "work"]) {
+      fs.mkdirSync(join(runDir, sub));
+      fs.writeFileSync(join(runDir, sub, "file"), sub);
+    }
+    const keep = ["change.patch", "lifecycle.json", "result.json"];
+    for (const name of keep) fs.writeFileSync(join(runDir, name), name);
+    const result = await runHelperInSandbox({
+      stateDir, runDir, fakeHome, sandbox: "off", cancel: new AbortController().signal, redact: (s) => s,
+    }, "remove-run", { target: runDir, scope });
+    assert.deepEqual(result, { ok: true, remaining: [] });
+    assert.deepEqual(fs.readdirSync(runDir).sort(), scope === "copies" ? [...keep, "home"].sort() : []);
+  });
+}
+
+for (const failure of ["invalid target", "stat", "create"]) {
+  test("connect restores the original junction after failed " + failure, { skip: !IS_WIN32 }, (t) => {
+    const root = fixture(t);
+    const home = join(root, "home");
+    const tool = CONNECT_TOOLS.find((entry) => entry.id === "claude")!;
+    const dest = tool.targetPath(home, join(root, "xdg"));
+    const old = join(root, "old");
+    const skillDir = join(root, "new");
+    for (const dir of [dirname(dest), old, skillDir]) fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync(old, dest, "junction");
+    if (failure === "invalid target") {
+      const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
+      const invalid = skillDir + "\0bad";
+      assert.equal(linkTool(tool, dest, invalid, invalid, home, sink, sink), false);
+    } else {
+      const { symlinkSync, lstatSync } = fs;
+      const types: unknown[] = [];
+      try {
+        if (failure === "stat") {
+          t.mock.method(fs, "lstatSync", (path: fs.PathLike, opts?: fs.StatOptions) => {
+            if (String(path).includes(".link.aside-")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+            return lstatSync(path, opts);
+          });
+        }
+        t.mock.method(fs, "symlinkSync", (...args: Parameters<typeof symlinkSync>) => {
+          if (args[0] === skillDir && args[1] === dest) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+          types.push(args[2]);
+          symlinkSync(...args);
+        });
+        syncBuiltinESMExports();
+        assert.equal(applyConnectAction(["claude"], false, { home, skillDir }).ok, false);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+      assert.deepEqual(types, ["junction"]);
+    }
+    assert.equal(fs.realpathSync.native(dest), fs.realpathSync.native(old));
+    assert.deepEqual(fs.readdirSync(dirname(dest)), ["worker"]);
+  });
+}
+
+function profileFixture(t: TestContext) {
+  const root = fixture(t);
+  const profile = join(root, "profile");
+  const home = join(root, "msys");
+  const cfg = join(root, "config");
+  fs.mkdirSync(home);
+  fs.writeFileSync(cfg, "DS_MODEL=m\nDS_ENDPOINT=http://127.0.0.1:8000/v1\n");
+  const env = { HOME: home, USERPROFILE: profile, DS_CONFIG: cfg };
+  for (const dir of [".ssh", ".aws", ".pi"]) {
+    fs.mkdirSync(join(profile, dir), { recursive: true });
+    fs.writeFileSync(join(profile, dir, "fixture"), "fixture");
+  }
+  return { root, profile, cfg, env };
+}
+
+test("MCP protects the supplied USERPROFILE with a distinct HOME", { skip: !IS_WIN32 }, (t) => {
+  const { root, profile, cfg, env } = profileFixture(t);
+  const key = join(profile, ".ssh", "fixture");
+  const args = { role: "direct", prompt: "hi", dir: profile, files: [key] };
+  assert.equal(validateDsRunArgs(args, root, cfg, env).ok, false);
+  assert.equal(isHomeOrAbove(profile, env), true);
+  assert.ok(collectDeniedRoots(cfg, env, root).includes(dirname(key)));
+  assert.equal(isInsideDenied(join(profile, ".pi"), join(profile, ".pi"), root, env, []), true);
+});
+
+test("CLI protects USERPROFILE alongside HOME", { skip: !IS_WIN32 }, (t) => {
+  const { root, profile, env } = profileFixture(t);
+  Object.assign(process.env, env);
+  assert.equal(isInsidePi(join(profile, ".pi"), root), true);
+  assert.ok(collectCliFileDeniedRoots(join(root, "state"), root).includes(join(profile, ".ssh")));
+});
+
+test("attachments protect USERPROFILE alongside HOME", { skip: !IS_WIN32 }, (t) => {
+  const { profile, env } = profileFixture(t);
+  Object.assign(process.env, env);
+  for (const dir of [".pi", ".ssh", ".aws"]) {
+    assert.throws(() => loadAttachmentsNoFollow([join(profile, dir, "fixture")]), /overlaps/);
+  }
+});
+
+function supportsStreams(t: TestContext, root: string): boolean {
+  const probe = join(root, "probe");
+  fs.writeFileSync(probe, "host");
+  try {
+    fs.writeFileSync(probe + ":test", "stream");
+    return true;
+  } catch (error) {
+    if (!["EINVAL", "ENOTSUP", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    t.skip("temporary volume lacks named streams");
+    return false;
+  }
+}
+
+test("CLI and MCP reject named streams on the git directory", { skip: !IS_WIN32 }, (t) => {
+  const { root, cfg, env } = profileFixture(t);
+  if (!supportsStreams(t, root)) return;
+  const dir = join(root, "ws");
+  fs.mkdirSync(join(dir, ".git"), { recursive: true });
+  const file = join(dir, ".git:fixture");
+  fs.writeFileSync(file, "fixture");
+  const args = { role: "reviewer", prompt: "hi", dir, files: [file] };
+  assert.equal(validateDsRunArgs(args, root, cfg, env).ok, false);
+  assert.equal(hasGitSegment(file), true);
+});
+
+test("attachments and overlap checks protect NTFS stream hosts", { skip: !IS_WIN32 }, (t) => {
+  const { root, cfg, profile, env } = profileFixture(t);
+  Object.assign(process.env, env);
+  if (!supportsStreams(t, root)) return;
+  const git = join(root, ".git");
+  const plain = join(root, "plain");
+  fs.writeFileSync(git, "gitdir: fixture");
+  fs.writeFileSync(plain, "ok");
+  assert.equal(loadAttachmentsNoFollow([plain])[0]?.content, "ok");
+  for (const host of [git, cfg, join(profile, ".pi"), join(profile, ".ssh"), plain]) {
+    const stream = host + ":fixture";
+    fs.writeFileSync(stream, "fixture");
+    assert.throws(() => loadAttachmentsNoFollow([stream]), /Windows stream/);
+    assert.equal(pathsOverlap(stream, host), true);
+    assert.equal(pathsOverlap(host, stream), true);
+  }
+  assert.equal(overlapsPi(join(profile, ".pi:fixture")), true);
+  for (const host of [git, cfg]) {
+    assert.throws(() => loadAttachmentsNoFollow([host]), /inside \.git|overlaps denied path/);
+    assert.throws(() => loadAttachmentsNoFollow([host + "::$DATA"]), /Windows stream|inside \.git|overlaps denied path/);
+  }
+});

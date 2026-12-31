@@ -108,8 +108,14 @@ export async function runHelperInSandbox<T>(
       const vc: VerifyChanges = captureVerifyChanges(p.run, cap.postScan, cap, p.ignoreRules, ctx.deadlineMs, ctx.cancel);
       return { ok: true, verifyChanges: vc } as T;
     }
-    const p = payload as { target: string };
-    return { ok: true, remaining: removeRun(p.target) } as T;
+    const p = payload as { target: string; scope?: "copies" | "contents" };
+    let remaining = p.scope === "copies"
+      ? ["base", "work"].flatMap((name) => removeRun(join(p.target, name)))
+      : removeRun(p.target, p.scope === "contents");
+    if (p.scope !== "copies" && remaining.length > 0) {
+      remaining = removeRun(p.target, p.scope === "contents");
+    }
+    return { ok: true, remaining } as T;
   }
 
   mkdirSync(ctx.fakeHome, { recursive: true, mode: 0o700 });

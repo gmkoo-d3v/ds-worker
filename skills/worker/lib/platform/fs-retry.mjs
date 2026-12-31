@@ -129,7 +129,7 @@ export function writeAllSync(fd, data) {
     while (off < data.length)
         off += writeSync(fd, data, off, data.length - off);
 }
-export function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink, asJunction = false) {
+export function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink, asJunction = IS_WIN32) {
     try {
         if (wasSymlink) {
             const target = readlinkSync(savedPath, { encoding: "buffer" });

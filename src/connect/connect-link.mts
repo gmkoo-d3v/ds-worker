@@ -202,7 +202,7 @@ class SkillLinkTransaction {
           }
         } catch (postMoveError) {
           if (this.savedSlot !== "") {
-            restoreMovedEntryBestEffort(this.savedSlot, dest, wasInitiallySymlink);
+            this.restore(this.savedSlot, wasInitiallySymlink);
           }
           throw postMoveError;
         }
@@ -231,7 +231,7 @@ class SkillLinkTransaction {
           if (backupPath !== "") {
             this.restore(backupPath, movedIsSymlink);
           } else if (this.savedSlot !== "") {
-            restoreMovedEntryBestEffort(this.savedSlot, dest, true);
+            this.restore(this.savedSlot, true);
             this.savedSlot = "";
           }
           throw error;

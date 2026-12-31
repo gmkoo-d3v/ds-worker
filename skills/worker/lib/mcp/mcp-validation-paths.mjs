@@ -1,8 +1,8 @@
-import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "../platform/path-match.mjs";
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSegment } from "../platform/path-match.mjs";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { canonicalPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "../config/config.mjs";
-import { IS_WIN32, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mjs";
+import { IS_WIN32, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mjs";
 import { writerRefusal } from "../workspace/isolated-copy.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mjs";
 export const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -14,6 +14,12 @@ export function expandTildePath(raw, env) {
         return join(home, raw.slice(2));
     return raw;
 }
+function validationHomes(env) {
+    return new Set([
+        realHome(), resolveHome(env), resolveHome(process.env), env.HOME, process.env.HOME,
+        IS_WIN32 ? env.USERPROFILE : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
+    ].filter((home) => Boolean(home)));
+}
 export function collectDeniedRoots(cfgPath, env, serverCwd) {
     const roots = new Set();
     const add = (p) => {
@@ -23,21 +29,7 @@ export function collectDeniedRoots(cfgPath, env, serverCwd) {
         roots.add(abs);
         roots.add(canonicalPath(abs, serverCwd));
     };
-    const homes = new Set();
-    const rh = realHome();
-    if (rh)
-        homes.add(rh);
-    const envHome = resolveHome(env);
-    if (envHome !== "")
-        homes.add(envHome);
-    const procHome = resolveHome(process.env);
-    if (procHome !== "")
-        homes.add(procHome);
-    if (typeof env.HOME === "string" && env.HOME !== "")
-        homes.add(env.HOME);
-    if (typeof process.env.HOME === "string" && process.env.HOME !== "")
-        homes.add(process.env.HOME);
-    for (const h of homes) {
+    for (const h of validationHomes(env)) {
         for (const sub of USER_SECRET_SUBPATHS) {
             add(join(h, sub));
         }
@@ -76,6 +68,8 @@ export function collectDeniedRoots(cfgPath, env, serverCwd) {
     return [...roots];
 }
 export function isInsideDenied(rawPath, realPathStr, baseDir, env, deniedRoots) {
+    if (hasWin32Stream(rawPath) || hasWin32Stream(realPathStr))
+        return true;
     const resolvedRaw = resolve(baseDir, rawPath);
     const canRaw = canonicalPath(rawPath, baseDir);
     const canReal = canonicalPath(realPathStr, baseDir);
@@ -89,21 +83,7 @@ export function isInsideDenied(rawPath, realPathStr, baseDir, env, deniedRoots) 
         stripDataVolumePrefix(realPathStr),
         stripDataVolumePrefix(canReal),
     ];
-    const homes = new Set();
-    const rh = realHome();
-    if (rh)
-        homes.add(rh);
-    const envHome = resolveHome(env);
-    if (envHome !== "")
-        homes.add(envHome);
-    const procHome = resolveHome(process.env);
-    if (procHome !== "")
-        homes.add(procHome);
-    if (typeof env.HOME === "string" && env.HOME !== "")
-        homes.add(env.HOME);
-    if (typeof process.env.HOME === "string" && process.env.HOME !== "")
-        homes.add(process.env.HOME);
-    for (const h of homes) {
+    for (const h of validationHomes(env)) {
         const piRaw = resolve(h, ".pi");
         const piCan = canonicalPath(piRaw);
         for (const c of candidates) {
@@ -120,6 +100,8 @@ export function isInsideDenied(rawPath, realPathStr, baseDir, env, deniedRoots) 
     return false;
 }
 export function overlapsDenied(rawPath, realOrCanPath, baseDir, env, deniedRoots) {
+    if (hasWin32Stream(rawPath) || (realOrCanPath !== null && hasWin32Stream(realOrCanPath)))
+        return true;
     if (overlapsPi(rawPath, baseDir, env.HOME))
         return true;
     if (realOrCanPath !== null && overlapsPi(realOrCanPath, baseDir, env.HOME))
@@ -149,8 +131,7 @@ export function overlapsDenied(rawPath, realOrCanPath, baseDir, env, deniedRoots
 export function isHomeOrAbove(realDir, env) {
     if (writerRefusal(realDir))
         return true;
-    const envHomeRaw = resolveHome(env);
-    if (envHomeRaw !== "") {
+    for (const envHomeRaw of validationHomes(env)) {
         const nh = foldPath(stripTrailingSep(canonicalPath(envHomeRaw)));
         const nr = foldPath(stripTrailingSep(realDir));
         if (nh !== "" && (nh === nr || (parse(nr).root === nr ? nh.startsWith(nr) : nh.startsWith(`${nr}${sep}`)))) {
@@ -164,11 +145,15 @@ function hasPathHygieneError(label, value) {
         return `${label} must be a non-empty path`;
     if (CTRL_CHAR_RE.test(value))
         return `${label} must not contain control characters or NUL`;
+    if (hasWin32Stream(value))
+        return `${label} must not contain a Windows stream`;
     if (value.includes("~"))
         return `${label} must not contain '~'`;
     return null;
 }
-export { hasGitSegment };
+export function hasGitSegment(path, opts = {}) {
+    return matchGitSegment(path, { normalizeWin32: IS_WIN32, ...opts });
+}
 export function validateConfinementRoot(rawRoot, label, serverCwd, env, deniedRoots) {
     const hygiene = hasPathHygieneError(label, rawRoot);
     if (hygiene !== null)

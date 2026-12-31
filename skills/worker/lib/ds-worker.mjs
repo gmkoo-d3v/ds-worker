@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { writeLifecycle } from "./apply/apply.mjs";
 import { buildRedactor, canonicalPath, collectSecretValues, configPath, overlapsPi, pathsOverlap, readConfigSnapshot, resolveStateDirFromSnapshot, sandboxPolicy, } from "./config/config.mjs";
 import { DetachRefusalError, STAGED_RESULT_FILENAME, allocateDetachedRunDir, readDetachedMetaDetailed, resolveDetachedRunDir, spawnDetachedRun, } from "./detach/detach.mjs";
-import { callerDir, headLines, insideFolder, settle, tailLines } from "./platform/io.mjs";
+import { IS_WIN32, hasWin32Stream, callerDir, headLines, insideFolder, settle, tailLines } from "./platform/io.mjs";
 import { stateChild, writerRefusal } from "./workspace/isolated-copy.mjs";
 import { executionOf } from "./outcome/outcome.mjs";
 import { runConnect } from "./connect/connect.mjs";
@@ -113,7 +113,9 @@ class WorkerCliSession {
                 stripDataVolumePrefix(fileCan),
                 stripDataVolumePrefix(realCan),
             ];
-            if (fileCandidates.some((c) => hasGitSegment(c))) {
+            if (fileCandidates.some(hasWin32Stream))
+                throw new Refusal("--file must not contain a Windows stream");
+            if (fileCandidates.some((c) => hasGitSegment(c, { normalizeWin32: IS_WIN32 }))) {
                 throw new Refusal(`--file ${file} must not be inside a .git directory`);
             }
             if (fileCandidates.some((c) => overlapsPi(c, base)))

@@ -92,7 +92,13 @@ export async function runHelperInSandbox(ctx, op, payload) {
             return { ok: true, verifyChanges: vc };
         }
         const p = payload;
-        return { ok: true, remaining: removeRun(p.target) };
+        let remaining = p.scope === "copies"
+            ? ["base", "work"].flatMap((name) => removeRun(join(p.target, name)))
+            : removeRun(p.target, p.scope === "contents");
+        if (p.scope !== "copies" && remaining.length > 0) {
+            remaining = removeRun(p.target, p.scope === "contents");
+        }
+        return { ok: true, remaining };
     }
     mkdirSync(ctx.fakeHome, { recursive: true, mode: 0o700 });
     const isBwrap = sandboxBackendForPlatform(process.platform) === "bwrap";

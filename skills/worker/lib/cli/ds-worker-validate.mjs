@@ -1,19 +1,22 @@
-import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "../platform/path-match.mjs";
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSegment } from "../platform/path-match.mjs";
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { RefusalError, estimateTokens, loadAttachmentsNoFollow } from "../runtime/agent-loop.mjs";
 import { buildRedactor, canonicalPath, collectSecretValues, configPath, detectLegacyV2Config, overlapsPi, protectedPaths, readConfigSnapshot, realHome, resolveAllowDotenv, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, shouldBlockProjectSecrets, verifyNetworkPolicy, } from "../config/config.mjs";
 import { validateV3Endpoint } from "../http/http-client.mjs";
-import { callerDir, resolveHome } from "../platform/io.mjs";
+import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mjs";
 import { stateChild } from "../workspace/isolated-copy.mjs";
 import { buildUserMessage, getRolePrompt } from "../runtime/prompts.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, isOsSandboxSupportedPlatform } from "../sandbox/sandbox.mjs";
 import { isProjectSecretPath, projectSecretBlockedMessage } from "../tools/tools.mjs";
 import { Refusal } from "./ds-worker-cli.mjs";
-export { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment };
+export { stripDataVolumePrefix, isSameOrInsidePath };
+export function hasGitSegment(path, opts = {}) {
+    return matchGitSegment(path, { normalizeWin32: IS_WIN32, ...opts });
+}
 export function isInsidePi(pathStr, base) {
     const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];
-    const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME]);
+    const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined]);
     for (const h of homes) {
         if (!h)
             continue;
@@ -48,16 +51,10 @@ export function collectCliFileDeniedRoots(stateDir, base) {
         add("/proc");
         add("/sys");
     }
-    const homes = new Set();
-    const rh = realHome();
-    if (rh !== "")
-        homes.add(rh);
-    const envHome = resolveHome(process.env);
-    if (envHome !== "")
-        homes.add(envHome);
-    if (typeof process.env.HOME === "string" && process.env.HOME !== "")
-        homes.add(process.env.HOME);
+    const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined]);
     for (const h of homes) {
+        if (!h)
+            continue;
         for (const sub of USER_SECRET_SUBPATHS) {
             add(join(h, sub));
         }

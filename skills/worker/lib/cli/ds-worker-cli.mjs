@@ -4,7 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { normalizeEffort } from "../config/config.mjs";
 import { DEFAULT_PROGRESS_INTERVAL_SEC, isSafeRunId } from "../detach/detach.mjs";
-import { IS_WIN32, callerDir, foldPath, onPath } from "../platform/io.mjs";
+import { IS_WIN32, hasWin32Stream, callerDir, foldPath, onPath } from "../platform/io.mjs";
 import { armDeadlineTimer } from "../platform/process-watchdog.mjs";
 const MAX_TIME_LIMIT_SEC = BigInt(Number.MAX_SAFE_INTEGER);
 const USAGE = `ds-worker — standalone zero-dependency delegated subagent runner (v3).
@@ -191,6 +191,8 @@ export async function parseArgs(argv, snapshot, lifecycle, cancelSignal, process
         }
         switch (arg) {
             case "--file": {
+                if (hasWin32Stream(value))
+                    throw new Refusal("--file must not contain a Windows stream");
                 const file = IS_WIN32 ? (isAbsolute(value) ? value : resolve(callerDir(), value)) : (value.startsWith("/") ? value : `${callerDir()}/${value}`);
                 let exists = false;
                 try {
@@ -378,6 +380,8 @@ export async function parseArgs(argv, snapshot, lifecycle, cancelSignal, process
     if (BigInt(progress) > MAX_TIME_LIMIT_SEC)
         throw new Refusal("--progress-interval is out of range");
     const given = dir === "" ? "." : dir;
+    if (hasWin32Stream(given))
+        throw new Refusal("--dir must not contain a Windows stream");
     dir = resolve(callerDir(), given);
     let named = "";
     let real = "";
@@ -390,7 +394,9 @@ export async function parseArgs(argv, snapshot, lifecycle, cancelSignal, process
         throw new Refusal("--dir does not exist");
     if (foldPath(named) !== foldPath(real))
         throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-    if (hasGitSegment(real)) {
+    if (hasWin32Stream(real))
+        throw new Refusal("--dir resolves to a Windows stream");
+    if (hasGitSegment(real, { normalizeWin32: IS_WIN32 })) {
         throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
     }
     if (!onPath("git"))

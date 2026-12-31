@@ -149,7 +149,7 @@ export function writeAllSync(fd: number, data: Buffer): void {
 }
 
 export function restoreMovedEntryBestEffort(
-  savedPath: string, dest: string, wasSymlink: boolean, asJunction = false,
+  savedPath: string, dest: string, wasSymlink: boolean, asJunction = IS_WIN32,
 ): boolean {
   try {
     if (wasSymlink) {

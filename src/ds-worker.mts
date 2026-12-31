@@ -22,7 +22,7 @@ import {
   resolveDetachedRunDir,
   spawnDetachedRun,
 } from "./detach/detach.mts";
-import { callerDir, headLines, insideFolder, settle, tailLines } from "./platform/io.mts";
+import { IS_WIN32, hasWin32Stream, callerDir, headLines, insideFolder, settle, tailLines } from "./platform/io.mts";
 import { stateChild, writerRefusal } from "./workspace/isolated-copy.mts";
 import { executionOf } from "./outcome/outcome.mts";
 import { runConnect } from "./connect/connect.mts";
@@ -129,7 +129,8 @@ class WorkerCliSession {
         stripDataVolumePrefix(fileCan),
         stripDataVolumePrefix(realCan),
       ];
-      if (fileCandidates.some((c) => hasGitSegment(c))) {
+      if (fileCandidates.some(hasWin32Stream)) throw new Refusal("--file must not contain a Windows stream");
+      if (fileCandidates.some((c) => hasGitSegment(c, { normalizeWin32: IS_WIN32 }))) {
         throw new Refusal(`--file ${file} must not be inside a .git directory`);
       }
       if (fileCandidates.some((c) => overlapsPi(c, base))) throw new Refusal(`--file ${file} overlaps ~/.pi`);

@@ -1,4 +1,4 @@
-import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "../platform/path-match.mts";
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSegment, type GitSegmentOptions } from "../platform/path-match.mts";
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { RefusalError, estimateTokens, loadAttachmentsNoFollow } from "../runtime/agent-loop.mts";
@@ -21,7 +21,7 @@ import {
 } from "../config/config.mts";
 import type { ConfigSnapshot, SandboxPolicy } from "../config/config.mts";
 import { validateV3Endpoint } from "../http/http-client.mts";
-import { callerDir, resolveHome } from "../platform/io.mts";
+import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mts";
 import { stateChild } from "../workspace/isolated-copy.mts";
 import { buildUserMessage, getRolePrompt } from "../runtime/prompts.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, isOsSandboxSupportedPlatform } from "../sandbox/sandbox.mts";
@@ -29,11 +29,15 @@ import { isProjectSecretPath, projectSecretBlockedMessage } from "../tools/tools
 import { Refusal } from "./ds-worker-cli.mts";
 import type { Options, ValidatedRun, Redact, OnRedact } from "./ds-worker-cli.mts";
 
-export { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment };
+export { stripDataVolumePrefix, isSameOrInsidePath };
+
+export function hasGitSegment(path: string, opts: GitSegmentOptions = {}): boolean {
+  return matchGitSegment(path, { normalizeWin32: IS_WIN32, ...opts });
+}
 
 export function isInsidePi(pathStr: string, base: string): boolean {
   const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];
-  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME]);
+  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined]);
   for (const h of homes) {
     if (!h) continue;
     const piRaw = resolve(h, ".pi");
@@ -63,13 +67,9 @@ export function collectCliFileDeniedRoots(stateDir: string, base: string): strin
     add("/proc");
     add("/sys");
   }
-  const homes = new Set<string>();
-  const rh = realHome();
-  if (rh !== "") homes.add(rh);
-  const envHome = resolveHome(process.env);
-  if (envHome !== "") homes.add(envHome);
-  if (typeof process.env.HOME === "string" && process.env.HOME !== "") homes.add(process.env.HOME);
+  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined]);
   for (const h of homes) {
+    if (!h) continue;
     for (const sub of USER_SECRET_SUBPATHS) {
       add(join(h, sub));
     }

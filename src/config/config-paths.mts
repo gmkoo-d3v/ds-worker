@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } fr
 import type { Stats } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { IS_WIN32, absent, canonicalPath, foldPath, openNoFollowSync, resolveHome } from "../platform/io.mts";
+import { IS_WIN32, absent, canonicalPath, foldPath, openNoFollowSync, resolveHome, withoutWin32Stream } from "../platform/io.mts";
 import { MAX_CONFIG_BYTES, parseConfigValue, type ConfigSnapshot, isDirectApiKeyName } from "./config-schema.mts";
 
 export function resolveConfigPath(
@@ -31,8 +31,8 @@ export function trustedConfigPath(): string {
 }
 
 export function pathsOverlap(a: string, b: string): boolean {
-  const na = foldPath(a);
-  const nb = foldPath(b);
+  const na = foldPath(withoutWin32Stream(a));
+  const nb = foldPath(withoutWin32Stream(b));
   if (na === "" || nb === "") return false;
   if (!IS_WIN32) {
     if (na === sep || nb === sep) return true;

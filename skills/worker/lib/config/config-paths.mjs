@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { IS_WIN32, absent, canonicalPath, foldPath, openNoFollowSync, resolveHome } from "../platform/io.mjs";
+import { IS_WIN32, absent, canonicalPath, foldPath, openNoFollowSync, resolveHome, withoutWin32Stream } from "../platform/io.mjs";
 import { MAX_CONFIG_BYTES, parseConfigValue, isDirectApiKeyName } from "./config-schema.mjs";
 export function resolveConfigPath(env = process.env, opts = {}) {
     if (env.DS_CONFIG)
@@ -26,8 +26,8 @@ export function trustedConfigPath() {
     return home === "" ? "" : join(home, ".config", "ds-worker", "config");
 }
 export function pathsOverlap(a, b) {
-    const na = foldPath(a);
-    const nb = foldPath(b);
+    const na = foldPath(withoutWin32Stream(a));
+    const nb = foldPath(withoutWin32Stream(b));
     if (na === "" || nb === "")
         return false;
     if (!IS_WIN32) {

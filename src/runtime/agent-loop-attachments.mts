@@ -10,7 +10,7 @@ import {
   realHome,
   resolveStateDirFromSnapshot,
 } from "../config/config.mts";
-import { openNoFollowSync, resolveHome } from "../platform/io.mts";
+import { IS_WIN32, hasWin32Stream, openNoFollowSync, resolveHome } from "../platform/io.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mts";
 import type { AttachedFile } from "./prompts.mts";
 import { RefusalError } from "./agent-loop-runtime.mts";
@@ -33,7 +33,7 @@ function collectAttachmentDenyRoots(): string[] {
     add("/proc");
     add("/sys");
   }
-  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME].filter((v): v is string => Boolean(v)));
+  const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined].filter((v): v is string => Boolean(v)));
   for (const h of homes) {
     for (const sub of USER_SECRET_SUBPATHS) {
       add(resolve(h, sub));
@@ -57,6 +57,9 @@ function collectAttachmentDenyRoots(): string[] {
 
 function attachmentPathVariants(filePath: string): string[] {
   const out = new Set<string>([filePath, resolve(filePath), canonicalPath(filePath)]);
+  if ([...out].some(hasWin32Stream)) {
+    throw new RefusalError(`attachment path must not contain a Windows stream: ${filePath}`, 2);
+  }
   for (const candidate of [...out]) {
     out.add(stripDataVolumePrefix(candidate, { caseSensitive: true, requireTrailingSlash: true }));
   }
@@ -72,7 +75,7 @@ export function loadAttachmentsNoFollow(paths: string[]): AttachedFile[] {
       throw new RefusalError(`attachment path must not contain NUL bytes: ${filePath}`, 2);
     }
     const variants = attachmentPathVariants(filePath);
-    if (variants.some((path) => hasGitSegment(path, { fallbackLowercase: true }))) {
+    if (variants.some((path) => hasGitSegment(path, { fallbackLowercase: true, normalizeWin32: IS_WIN32 }))) {
       throw new RefusalError(`attachment path inside .git is forbidden: ${filePath}`, 2);
     }
     if (overlapsPi(filePath) || variants.some((v) => overlapsPi(v))) {

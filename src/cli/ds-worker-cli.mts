@@ -6,7 +6,7 @@ import type { VerifyChanges } from "../workspace/capture.mts";
 import { normalizeEffort } from "../config/config.mts";
 import type { ConfigSnapshot, ResolvedRoleConfig, SandboxPolicy, VerifyNetworkPolicy } from "../config/config.mts";
 import { DEFAULT_PROGRESS_INTERVAL_SEC, isSafeRunId } from "../detach/detach.mts";
-import { IS_WIN32, callerDir, foldPath, onPath } from "../platform/io.mts";
+import { IS_WIN32, hasWin32Stream, callerDir, foldPath, onPath } from "../platform/io.mts";
 import type { Excluded } from "../workspace/isolated-copy.mts";
 import type { Execution, Verdict } from "../outcome/outcome.mts";
 import { armDeadlineTimer } from "../platform/process-watchdog.mts";
@@ -301,6 +301,7 @@ export async function parseArgs(
     }
     switch (arg) {
       case "--file": {
+        if (hasWin32Stream(value)) throw new Refusal("--file must not contain a Windows stream");
         const file = IS_WIN32 ? (isAbsolute(value) ? value : resolve(callerDir(), value)) : (value.startsWith("/") ? value : `${callerDir()}/${value}`);
         let exists = false;
         try { exists = statSync(file).isFile(); } catch {}
@@ -429,6 +430,7 @@ export async function parseArgs(
   if (BigInt(progress) > MAX_TIME_LIMIT_SEC) throw new Refusal("--progress-interval is out of range");
 
   const given = dir === "" ? "." : dir;
+  if (hasWin32Stream(given)) throw new Refusal("--dir must not contain a Windows stream");
   dir = resolve(callerDir(), given);
   let named = "";
   let real = "";
@@ -438,7 +440,8 @@ export async function parseArgs(
   } catch {}
   if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
   if (foldPath(named) !== foldPath(real)) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-  if (hasGitSegment(real)) {
+  if (hasWin32Stream(real)) throw new Refusal("--dir resolves to a Windows stream");
+  if (hasGitSegment(real, { normalizeWin32: IS_WIN32 })) {
     throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
   }
   if (!onPath("git")) throw new Refusal("git not found on PATH");

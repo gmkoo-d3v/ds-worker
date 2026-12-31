@@ -6,6 +6,16 @@ const IGNORABLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 export const IS_WIN32 = process.platform === "win32";
 export const DEV_NULL = IS_WIN32 ? "NUL" : "/dev/null";
 export const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+export function withoutWin32Stream(path) {
+    if (!IS_WIN32)
+        return path;
+    const drive = /^(?:[\\/]{2}[?.][\\/])?[A-Za-z]:/.exec(path);
+    const colon = path.indexOf(":", drive?.[0].length ?? 0);
+    return colon < 0 ? path : path.slice(0, colon);
+}
+export function hasWin32Stream(path) {
+    return withoutWin32Stream(path) !== path;
+}
 export function resolveHome(env = process.env) {
     if (typeof env.HOME === "string" && env.HOME !== "")
         return env.HOME;
@@ -361,18 +371,19 @@ export function fileContains(path, needle) {
     try {
         if (!fstatSync(fd).isFile())
             return false;
-        const step = Math.max(CHUNK, needle.length);
-        const buffer = Buffer.alloc(step);
-        const overlap = needle.length - 1;
-        let carry = "";
+        const bytes = Buffer.from(needle, "utf8");
+        const step = Math.max(CHUNK, bytes.length);
+        const buffer = Buffer.alloc(step + bytes.length - 1);
+        let carry = 0;
         for (;;) {
-            const read = readSync(fd, buffer, 0, step, null);
+            const read = readSync(fd, buffer, carry, step, null);
             if (read === 0)
                 return false;
-            const window = carry + buffer.toString("utf8", 0, read);
-            if (window.includes(needle))
+            const end = carry + read;
+            if (buffer.subarray(0, end).includes(bytes))
                 return true;
-            carry = overlap > 0 ? window.slice(-overlap) : "";
+            carry = Math.min(end, bytes.length - 1);
+            buffer.copy(buffer, 0, end - carry, end);
         }
     }
     catch {

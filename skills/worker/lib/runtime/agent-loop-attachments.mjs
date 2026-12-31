@@ -2,7 +2,7 @@ import { hasGitSegment, stripDataVolumePrefix } from "../platform/path-match.mjs
 import { closeSync, constants, fstatSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import { canonicalPath, configPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "../config/config.mjs";
-import { openNoFollowSync, resolveHome } from "../platform/io.mjs";
+import { IS_WIN32, hasWin32Stream, openNoFollowSync, resolveHome } from "../platform/io.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mjs";
 import { RefusalError } from "./agent-loop-runtime.mjs";
 const MAX_ATTACHMENT_FILE_BYTES = 4 * 1024 * 1024;
@@ -24,7 +24,7 @@ function collectAttachmentDenyRoots() {
         add("/proc");
         add("/sys");
     }
-    const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME].filter((v) => Boolean(v)));
+    const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined].filter((v) => Boolean(v)));
     for (const h of homes) {
         for (const sub of USER_SECRET_SUBPATHS) {
             add(resolve(h, sub));
@@ -47,6 +47,9 @@ function collectAttachmentDenyRoots() {
 }
 function attachmentPathVariants(filePath) {
     const out = new Set([filePath, resolve(filePath), canonicalPath(filePath)]);
+    if ([...out].some(hasWin32Stream)) {
+        throw new RefusalError(`attachment path must not contain a Windows stream: ${filePath}`, 2);
+    }
     for (const candidate of [...out]) {
         out.add(stripDataVolumePrefix(candidate, { caseSensitive: true, requireTrailingSlash: true }));
     }
@@ -61,7 +64,7 @@ export function loadAttachmentsNoFollow(paths) {
             throw new RefusalError(`attachment path must not contain NUL bytes: ${filePath}`, 2);
         }
         const variants = attachmentPathVariants(filePath);
-        if (variants.some((path) => hasGitSegment(path, { fallbackLowercase: true }))) {
+        if (variants.some((path) => hasGitSegment(path, { fallbackLowercase: true, normalizeWin32: IS_WIN32 }))) {
             throw new RefusalError(`attachment path inside .git is forbidden: ${filePath}`, 2);
         }
         if (overlapsPi(filePath) || variants.some((v) => overlapsPi(v))) {
