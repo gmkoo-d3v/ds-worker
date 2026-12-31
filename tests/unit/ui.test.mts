@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import type * as Ui from "../../src/ui.mts";
-import { readConfigSnapshot, resolveRoleConfig } from "../../src/config.mts";
+import { readConfigSnapshot, resolveRoleConfig, trustedConfigPath } from "../../src/config.mts";
 import { renderHtml } from "../../src/ui-html.mts";
 
 const UI_URL = new URL("../../src/ui.mjs", import.meta.url).href;
@@ -1753,8 +1753,171 @@ test("FINAL-r15 B5 (R15-L1): ui --config --no-open rejects option-like value wit
 
 test("ui html selector offers none..max and off effort options", () => {
   const html = renderHtml("test-csrf");
-  for (const lvl of ["none", "low", "medium", "high", "max", "off"]) {
+  for (const lvl of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "off"]) {
     assert.match(html, new RegExp(`<option value="${lvl}">${lvl}</option>`));
+  }
+});
+
+test("ui html offers empty platform-default options for rt-sandbox and rt-net", () => {
+  const html = renderHtml("test-csrf");
+  assert.match(html, /<select id="rt-sandbox">[\s\S]*?<option value="">\(platform default\)<\/option>[\s\S]*?<\/select>/);
+  assert.match(html, /<select id="rt-net">[\s\S]*?<option value="">\(default: none\)<\/option>[\s\S]*?<\/select>/);
+});
+
+test("ui html includes rt-dotenv selector with default, 1, and 0 options", () => {
+  const html = renderHtml("test-csrf");
+  assert.match(html, /<select id="rt-dotenv">[\s\S]*?<option value="">\(default: block remote, allow loopback\)<\/option>[\s\S]*?<option value="1">[\s\S]*?<option value="0">[\s\S]*?<\/select>/);
+});
+
+test("ui runtime save with unset sandbox and verifyNetwork does not write defaults", async () => {
+  const trustedHome = process.env.HOME!;
+  const cfgDir = join(trustedHome, ".config", "ds-worker");
+  const trustedCfg = trustedConfigPath();
+  assert.equal(trustedCfg, join(cfgDir, "config"));
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  chmodSync(trustedHome, 0o700);
+  chmodSync(join(trustedHome, ".config"), 0o700);
+  chmodSync(cfgDir, 0o700);
+  writeFileSync(trustedCfg, "DS_IDLE_TIMEOUT=1200\n", { mode: 0o600 });
+  chmodSync(trustedCfg, 0o600);
+  const skill = join(trustedHome, "ui-skill-ext4");
+  mkdirSync(skill, { recursive: true, mode: 0o700 });
+  writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: trustedCfg,
+    home: trustedHome,
+    xdgConfigHome: join(trustedHome, ".config"),
+    skillDir: skill,
+    env: {},
+    probeModels: async () => ({ ok: true, status: 200, models: [], modelContexts: {}, error: null }),
+  });
+  try {
+    const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+    const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+    const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const dom = await mountUiScript(html.body, running.port, cookie);
+    assert.equal(dom.getEl("rt-sandbox").value, "");
+    assert.equal(dom.getEl("rt-net").value, "");
+    dom.getEl("rt-idle").value = "777";
+    await dom.getEl("btn-save-rt").click();
+    await dom.flush();
+    const saved = readFileSync(trustedCfg, "utf8");
+    assert.match(saved, /^DS_IDLE_TIMEOUT=777$/m);
+    assert.doesNotMatch(saved, /^DS_WORKER_SANDBOX=/m);
+    assert.doesNotMatch(saved, /^DS_VERIFY_NETWORK=/m);
+  } finally {
+    await running.close();
+    rmSync(skill, { recursive: true, force: true });
+    rmSync(trustedCfg, { force: true });
+  }
+});
+
+test("ui runtime save deletes DS_WORKER_SANDBOX and DS_VERIFY_NETWORK when cleared to empty", async () => {
+  const trustedHome = process.env.HOME!;
+  const cfgDir = join(trustedHome, ".config", "ds-worker");
+  const trustedCfg = trustedConfigPath();
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  chmodSync(trustedHome, 0o700);
+  chmodSync(join(trustedHome, ".config"), 0o700);
+  chmodSync(cfgDir, 0o700);
+  writeFileSync(trustedCfg, "DS_WORKER_SANDBOX=on\nDS_VERIFY_NETWORK=none\n", { mode: 0o600 });
+  chmodSync(trustedCfg, 0o600);
+  const skill = join(trustedHome, "ui-skill-ext4-clear");
+  mkdirSync(skill, { recursive: true, mode: 0o700 });
+  writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: trustedCfg,
+    home: trustedHome,
+    xdgConfigHome: join(trustedHome, ".config"),
+    skillDir: skill,
+    env: {},
+    probeModels: async () => ({ ok: true, status: 200, models: [], modelContexts: {}, error: null }),
+  });
+  try {
+    const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+    const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+    const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const dom = await mountUiScript(html.body, running.port, cookie);
+    assert.equal(dom.getEl("rt-sandbox").value, "on");
+    assert.equal(dom.getEl("rt-net").value, "none");
+    dom.getEl("rt-sandbox").value = "";
+    dom.getEl("rt-net").value = "";
+    await dom.getEl("btn-save-rt").click();
+    await dom.flush();
+    const saved = readFileSync(trustedCfg, "utf8");
+    assert.doesNotMatch(saved, /^DS_WORKER_SANDBOX=/m);
+    assert.doesNotMatch(saved, /^DS_VERIFY_NETWORK=/m);
+  } finally {
+    await running.close();
+    rmSync(skill, { recursive: true, force: true });
+    rmSync(trustedCfg, { force: true });
+  }
+});
+
+test("ui API and DOM persist, clear, validate, and render DS_ALLOW_DOTENV", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-dotenv-"));
+  const home = join(root, "home");
+  const xdg = join(root, "xdg");
+  const skill = join(root, "skill");
+  const cfgDir = join(root, "cfg");
+  const cfg = join(cfgDir, "config");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(xdg, { recursive: true, mode: 0o700 });
+  mkdirSync(skill, { recursive: true, mode: 0o700 });
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+  writeFileSync(cfg, "DS_ENDPOINT=http://127.0.0.1:8000/v1\nDS_MODEL=m1\n", { mode: 0o600 });
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: cfg,
+    home,
+    xdgConfigHome: xdg,
+    skillDir: skill,
+    env: {},
+    probeModels: async () => ({ ok: true, status: 200, models: [], modelContexts: {}, error: null }),
+  });
+  try {
+    const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+    const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+    const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const csrf = /const CSRF = "([a-f0-9]+)";/.exec(html.body)![1]!;
+    const authHeaders = { Cookie: cookie, "X-DS-Token": csrf, "Content-Type": "application/json" };
+    const st0 = await rawHttp({ port: running.port, path: "/api/state", headers: authHeaders });
+    assert.equal(st0.status, 200);
+    assert.equal(JSON.parse(st0.body).runtime.allowDotenv, "");
+    const save1 = await rawHttp({ port: running.port, method: "POST", path: "/api/save", headers: authHeaders, body: JSON.stringify({ role: "default", allowDotenv: "1" }) });
+    assert.equal(save1.status, 200, save1.body);
+    assert.equal(JSON.parse(save1.body).state.runtime.allowDotenv, "1");
+    assert.match(readFileSync(cfg, "utf8"), /^DS_ALLOW_DOTENV=1$/m);
+    const save0 = await rawHttp({ port: running.port, method: "POST", path: "/api/save", headers: authHeaders, body: JSON.stringify({ role: "default", allowDotenv: "0" }) });
+    assert.equal(save0.status, 200, save0.body);
+    assert.equal(JSON.parse(save0.body).state.runtime.allowDotenv, "0");
+    assert.match(readFileSync(cfg, "utf8"), /^DS_ALLOW_DOTENV=0$/m);
+    const bad = await rawHttp({ port: running.port, method: "POST", path: "/api/save", headers: authHeaders, body: JSON.stringify({ role: "default", allowDotenv: "maybe" }) });
+    assert.equal(bad.status, 400);
+    assert.match(readFileSync(cfg, "utf8"), /^DS_ALLOW_DOTENV=0$/m);
+    const cleared = await rawHttp({ port: running.port, method: "POST", path: "/api/save", headers: authHeaders, body: JSON.stringify({ role: "default", allowDotenv: "" }) });
+    assert.equal(cleared.status, 200, cleared.body);
+    assert.equal(JSON.parse(cleared.body).state.runtime.allowDotenv, "");
+    assert.doesNotMatch(readFileSync(cfg, "utf8"), /^DS_ALLOW_DOTENV=/m);
+    writeFileSync(cfg, "DS_ENDPOINT=http://127.0.0.1:8000/v1\nDS_MODEL=m1\nDS_ALLOW_DOTENV=true\n", { mode: 0o600 });
+    const dom = await mountUiScript(html.body, running.port, cookie);
+    assert.equal(dom.getEl("rt-dotenv").value, "1");
+    dom.getEl("rt-dotenv").value = "0";
+    await dom.getEl("btn-save-rt").click();
+    await dom.flush();
+    assert.match(readFileSync(cfg, "utf8"), /^DS_ALLOW_DOTENV=0$/m);
+  } finally {
+    await running.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

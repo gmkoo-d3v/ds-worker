@@ -2803,6 +2803,71 @@ test("MCP validateDsRunArgs accepts none..max effort ladder and legacy aliases w
   }
 });
 
+test("MCP validateDsRunArgs accepts boolean allow_dotenv and rejects non-boolean within 2000-byte tool budget", () => {
+  const toolsBytes = Buffer.byteLength(JSON.stringify({ tools: MCP_TOOLS }), "utf8");
+  assert.ok(toolsBytes < 2000, `MCP_TOOLS payload too large: ${toolsBytes} bytes`);
+  const tmpDir = mkdtempSync(join(tmpdir(), "ds-mcp-dotenv-"));
+  try {
+    const workDir = join(tmpDir, "work");
+    const cfgDir = join(tmpDir, "cfg");
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config");
+    const yes = validateDsRunArgs({ role: "direct", prompt: "hi", allow_dotenv: true }, workDir, cfgPath, process.env);
+    assert.equal(yes.ok, true);
+    if (yes.ok) assert.equal(yes.value.allowDotenv, true);
+    const no = validateDsRunArgs({ role: "direct", prompt: "hi", allow_dotenv: false }, workDir, cfgPath, process.env);
+    assert.equal(no.ok, true);
+    if (no.ok) assert.equal(no.value.allowDotenv, false);
+    const omitted = validateDsRunArgs({ role: "direct", prompt: "hi" }, workDir, cfgPath, process.env);
+    assert.equal(omitted.ok, true);
+    if (omitted.ok) assert.equal(omitted.value.allowDotenv, false);
+    const bad = validateDsRunArgs({ role: "direct", prompt: "hi", allow_dotenv: "yes" }, workDir, cfgPath, process.env);
+    assert.equal(bad.ok, false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP ds_run forwards --allow-dotenv only when allow_dotenv is true", async (t) => {
+  const h = createHarness(t, "http://127.0.0.1:1/v1");
+  const spyLog = join(h.root, "dotenv-spy.jsonl");
+  const spyScript = join(h.root, "dotenv-spy.mjs");
+  writeFileSync(
+    spyScript,
+    `import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(spyLog)}, JSON.stringify({ args }) + "\\n");
+process.stdout.write(JSON.stringify({ schema_version: 2, detached: true, run: "20261228-120000-spy-direct", state: "running" }) + "\\n");
+process.exit(0);
+`,
+    { mode: 0o700 },
+  );
+  const client = new McpClient([], { cwd: h.repoDir, env: h.env, dsWorkerScript: spyScript });
+  await client.init();
+  const cases: Array<{ id: string; extra: Record<string, unknown> }> = [
+    { id: "dotenv-true", extra: { allow_dotenv: true } },
+    { id: "dotenv-false", extra: { allow_dotenv: false } },
+    { id: "dotenv-omit", extra: {} },
+  ];
+  for (const c of cases) {
+    client.send({
+      jsonrpc: "2.0",
+      id: c.id,
+      method: "tools/call",
+      params: { name: "ds_run", arguments: { role: "direct", prompt: "hi", detach: true, ...c.extra } },
+    });
+    const res = await client.waitForId(c.id);
+    assert.equal((res.result as { isError: boolean }).isError, false, JSON.stringify(res));
+  }
+  assert.equal(await client.close(), 0);
+  const rows = readFileSync(spyLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { args: string[] });
+  assert.equal(rows.length, 3);
+  assert.ok(rows[0]!.args.includes("--allow-dotenv"));
+  assert.equal(rows[1]!.args.includes("--allow-dotenv"), false);
+  assert.equal(rows[2]!.args.includes("--allow-dotenv"), false);
+});
+
 test("win32 native: MCP tools/list (<2000B), ds_run, and ds_cancel work natively on Windows", { skip: process.platform !== "win32" }, async (t) => {
   const mock = await startMockServer(t, (_req, res, body) => {
     const raw = JSON.stringify(body.messages ?? []);

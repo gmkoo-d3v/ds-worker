@@ -1,7 +1,7 @@
 # Default profile (local server example: vLLM, llama.cpp, Ollama, LM Studio — leave API key empty)
 #DS_MODEL=local
 #DS_ENDPOINT=http://127.0.0.1:8000/v1
-#DS_EFFORT=max                  # none | low | medium | high | max | off
+#DS_EFFORT=max                  # none | low | medium | high | max | off | minimal | xhigh
 #DS_WIRE=chat
 DS_CONTEXT_WINDOW=131072
 #DS_MAX_OUTPUT_TOKENS=8192
@@ -76,6 +76,7 @@ DS_CONTEXT_WINDOW=131072
 
 # Default user config (~/.config/ds-worker/config) only; refused in env, CLI,
 # or redirected DS_CONFIG / XDG_CONFIG_HOME files.
-# Note: OS Seatbelt isolation is macOS-only (Linux/WSL2 default is off — no OS sandbox).
-#DS_WORKER_SANDBOX=on           # on | off (macOS default: on; Linux default: off)
+# Note: OS sandbox uses macOS Seatbelt (default on) or Linux/WSL2 bwrap (default off; opt-in on).
+# Native Windows 11 defaults to off (no OS sandbox).
+#DS_WORKER_SANDBOX=on           # on | off (macOS default: on; Linux/WSL2 & Windows default: off)
 #DS_VERIFY_NETWORK=none         # none | loopback

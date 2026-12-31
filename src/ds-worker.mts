@@ -103,7 +103,7 @@ options:
   --model <name>             override model for this call
   --endpoint <url>           override OpenAI-compatible endpoint URL
   --api-key-env <VAR>        override env var name holding the API key
-  --effort <level>           override reasoning effort (none|low|medium|high|max|off)
+  --effort <level>           override reasoning effort (none|low|medium|high|max|off|minimal|xhigh)
   --variant <level>          alias for --effort
   --wire <chat|responses>    override wire protocol (responses only for critic/direct)
   --max-runtime <sec>        give the run up after this long

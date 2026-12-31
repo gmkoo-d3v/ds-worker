@@ -713,6 +713,7 @@ export async function runMcp(argv: string[], opts: McpServerOptions = {}): Promi
     }
     if (v.role === "worker" && v.verify !== undefined) launchArgs.push("--verify", v.verify);
     if (v.failOnVerdict) launchArgs.push("--fail-on-verdict");
+    if (v.allowDotenv) launchArgs.push("--allow-dotenv");
     // NEVER pass "--" before "-": ds-worker treats "-- -" as literal prompt "-".
     launchArgs.push("-");
 

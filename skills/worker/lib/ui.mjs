@@ -4,7 +4,7 @@ import { lstatSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { V3_ROLES, buildRedactor, canonicalPath, collectSecretValues, configPath as defaultConfigPath, isSecretLikeEnvName, maskApiKeyEnvName, normalizeEndpointForBinding, overlapsPi, readConfigSnapshot, resolveConfigPath, trustedConfigPath, validateConfigDirAncestors, } from "./config.mjs";
+import { V3_ROLES, buildRedactor, canonicalPath, collectSecretValues, configPath as defaultConfigPath, isSecretLikeEnvName, maskApiKeyEnvName, normalizeEndpointForBinding, overlapsPi, parseAllowDotenv, readConfigSnapshot, resolveConfigPath, trustedConfigPath, validateConfigDirAncestors, } from "./config.mjs";
 import { CONNECT_TOOLS, applyConnectAction, getConnectStatuses } from "./connect.mjs";
 import { FIREWORKS_MODEL_CONTEXTS } from "./fireworks-catalog.mjs";
 import { HttpClientError, probeModels } from "./http-client.mjs";
@@ -172,6 +172,7 @@ function buildState(targetConfig, home, xdgConfigHome, skillDir, env) {
             stateDir: get("DS_STATE_DIR"),
             sandbox: get("DS_WORKER_SANDBOX"),
             verifyNetwork: get("DS_VERIFY_NETWORK"),
+            allowDotenv: get("DS_ALLOW_DOTENV"),
         },
         tools: getConnectStatuses({ home, xdgConfigHome, skillDir }),
     };
@@ -537,6 +538,26 @@ export async function startUiServer(opts = {}) {
                         deletes.add("DS_VERIFY_NETWORK");
                     else
                         updates.set("DS_VERIFY_NETWORK", vn);
+                }
+                if (body.allowDotenv !== undefined) {
+                    if (typeof body.allowDotenv !== "string") {
+                        sendJson(res, 400, { error: "DS_ALLOW_DOTENV must be 1|true|yes|on|0|false|no|off or empty" });
+                        return;
+                    }
+                    const ad = body.allowDotenv.trim();
+                    if (ad === "") {
+                        deletes.add("DS_ALLOW_DOTENV");
+                    }
+                    else {
+                        try {
+                            parseAllowDotenv(ad, "DS_ALLOW_DOTENV");
+                        }
+                        catch {
+                            sendJson(res, 400, { error: "DS_ALLOW_DOTENV must be 1|true|yes|on|0|false|no|off or empty" });
+                            return;
+                        }
+                        updates.set("DS_ALLOW_DOTENV", ad);
+                    }
                 }
                 const cleared = [];
                 updateConfigFileAtomic(targetConfig, updates, {

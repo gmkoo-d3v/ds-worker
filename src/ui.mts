@@ -15,6 +15,7 @@ import {
   maskApiKeyEnvName,
   normalizeEndpointForBinding,
   overlapsPi,
+  parseAllowDotenv,
   readConfigSnapshot,
   resolveConfigPath,
   trustedConfigPath,
@@ -223,6 +224,7 @@ function buildState(
       stateDir: get("DS_STATE_DIR"),
       sandbox: get("DS_WORKER_SANDBOX"),
       verifyNetwork: get("DS_VERIFY_NETWORK"),
+      allowDotenv: get("DS_ALLOW_DOTENV"),
     },
     tools: getConnectStatuses({ home, xdgConfigHome, skillDir }),
   };
@@ -586,6 +588,24 @@ export async function startUiServer(opts: UiServerOptions = {}): Promise<Running
           }
           if (vn === "") deletes.add("DS_VERIFY_NETWORK");
           else updates.set("DS_VERIFY_NETWORK", vn);
+        }
+        if (body.allowDotenv !== undefined) {
+          if (typeof body.allowDotenv !== "string") {
+            sendJson(res, 400, { error: "DS_ALLOW_DOTENV must be 1|true|yes|on|0|false|no|off or empty" });
+            return;
+          }
+          const ad = body.allowDotenv.trim();
+          if (ad === "") {
+            deletes.add("DS_ALLOW_DOTENV");
+          } else {
+            try {
+              parseAllowDotenv(ad, "DS_ALLOW_DOTENV");
+            } catch {
+              sendJson(res, 400, { error: "DS_ALLOW_DOTENV must be 1|true|yes|on|0|false|no|off or empty" });
+              return;
+            }
+            updates.set("DS_ALLOW_DOTENV", ad);
+          }
         }
 
         const cleared: string[] = [];

@@ -160,6 +160,15 @@ async function doctorV3(args: string[], snapshot: ConfigSnapshot): Promise<numbe
   else out(`ok    DS_WORKER_SANDBOX=${sbPolicy.value} (${sbPolicy.source})`);
   if (netPolicy.error !== null) report(`verify network policy: ${netPolicy.error}`, false);
   else out(`ok    DS_VERIFY_NETWORK=${netPolicy.value} (${netPolicy.source})`);
+  if (
+    sandboxBackendForPlatform(process.platform) === "bwrap"
+    && sbPolicy.value === "on"
+    && netPolicy.value === "loopback"
+    && sbPolicy.error === null
+    && netPolicy.error === null
+  ) {
+    out("warn  DS_VERIFY_NETWORK=loopback under Linux bwrap isolates loopback to the sandbox namespace (host 127.0.0.1 remains unreachable)");
+  }
 
   const idleVal = process.env.DS_IDLE_TIMEOUT || snapshot.entries.get("DS_IDLE_TIMEOUT") || "1200";
   const maxVal = process.env.DS_MAX_RUNTIME || snapshot.entries.get("DS_MAX_RUNTIME") || "3600";

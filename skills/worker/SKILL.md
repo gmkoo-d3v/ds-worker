@@ -69,7 +69,7 @@ versioned, flash, ultrafast, and US router lineup including `deepseek-v4p1-flash
 `ds-doctor [--config|--offline|--live|--probe-effort]` to verify.
 
 Options: `--file` attach (repeatable; 4 MiB each, 8 MiB total; required for `critic`, optional for `direct`) · `--model` ·
-`--endpoint` · `--api-key-env` (never `--api-key` on argv) · `--effort` / `--variant` (`none|low|medium|high|max|off`)
+`--endpoint` · `--api-key-env` (never `--api-key` on argv) · `--effort` / `--variant` (`none|low|medium|high|max|off|minimal|xhigh`)
 · `--wire chat|responses` (`responses` supported **only** for 0-tool roles `critic`/`direct`; tool roles use `chat` and reject `responses`) · `--max-runtime <sec>`
 · `--json` (JSON v2 result object) · `--fail-on-verdict` (exit 6 on non-passing verdict)
 · `--allow-dotenv` (opt in to project secret files `.env`, private keys, and credential files on remote endpoints; default blocks them on non-loopback endpoints and allows on loopback; `DS_ALLOW_DOTENV=0` blocks on loopback too; template files like `.env.example` and `*.pub` stay allowed; `worker` `work/` still copies `.env` for `--verify` and `bash`)
@@ -121,7 +121,7 @@ exceeding typical supervisor bash timeouts (2–10 minutes). **NEVER poll `ds-wo
   (broad multi-file search, keeps raw files out of supervisor context), `reviewer`
   (long test/build logs), `critic` (first-pass doc audit), and `worker` for
   medium/large mechanical edits (`50–300+` lines, boilerplate, file splits, bulk tests)
-  or when Seatbelt isolation is needed, reviewing `change.patch` (`git diff`) along with result metadata (`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`).
+  or when OS sandbox isolation (macOS Seatbelt / Linux bwrap) is needed, reviewing `change.patch` (`git diff`) along with result metadata (`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`).
 - **Scope tightly**: Keep each `worker` call to 1 file (ideally `<= 800–1,000` lines;
   split `1,500+`-line files into 1–2 focused calls) and 1–4 surgical edits, naming the
   exact file, functions, and approximate line ranges (`~lines N–M`).
@@ -158,12 +158,15 @@ A `worker` never writes `--dir`. It copies the entire current working tree under
 into `$DS_STATE_DIR/runs/<run>/work/` using Copy-on-Write clones (`COPYFILE_FICLONE`,
 near-zero disk overhead on macOS APFS, with self-contained `work/.git` via `--no-local`),
 while excluding `.git`, nested repos, `DS_STATE_DIR`, special files, and hardlinks (`nlink > 1`).
-After the agent loop ends and process sweep succeeds (`sweep_ok: true`), `helper.sb`
+After the agent loop ends and process sweep succeeds (`sweep_ok: true`), the helper
+(`helper.sb` on macOS, `helper (bwrap)` on Linux/WSL2 with `DS_WORKER_SANDBOX=on`)
 captures patch A (`change.patch`, `patch_sha256`). If `--verify <command>` is set,
-it runs inside `worker.sb` (zero-network by default on macOS; `DS_VERIFY_NETWORK=loopback`
-is allowed only in `~/.config/ds-worker/config` and refused in env/CLI/redirected configs;
-on Linux/WSL2 there is no OS Seatbelt sandbox). After a passing `--verify`, `helper.sb`
-runs a second scan (`verify_changes`, `verify.patch`).
+it runs inside `worker.sb` (macOS) or `worker (bwrap)` (Linux/WSL2 with `DS_WORKER_SANDBOX=on`);
+zero-network by default, and `DS_VERIFY_NETWORK=loopback` is allowed only in
+`~/.config/ds-worker/config` and refused in env/CLI/redirected configs (under `bwrap`,
+loopback is sandbox-namespace-local and host `127.0.0.1` remains unreachable). Native
+Windows 11 runs via Git Bash without OS sandboxing (`DS_WORKER_SANDBOX=off` default).
+After a passing `--verify`, the helper runs a second scan (`verify_changes`, `verify.patch`).
 
 1. Run with `--json` (and `--fail-on-verdict` for automation):
 
@@ -216,7 +219,7 @@ runs a second scan (`verify_changes`, `verify.patch`).
 - `0` — completed (`CLEAN_RESULT` or `VERIFY_DIRTY`). Note: `VERIFY_DIRTY` exits `0` while `apply` refuses it by default (exit `2`) unless `--allow-verify-dirty` is passed — automation should inspect `result.json` for `.outcome == "CLEAN_RESULT"` and `.verdict == "DONE"` rather than relying solely on exit code `0`.
 - `1` — failed (`FAILED`, `MODEL_PROTOCOL_ERROR`, `TOKEN_BUDGET_EXCEEDED`, `sweep_ok: false`, capture A/B failure, HTTP error).
 - `2` — refused / not started (bad args, `--api-key` on argv, `--session`/`--continue`/`--raw`, legacy v2 keys without v3 endpoint, missing `--file` on `critic`, missing/exceeded `DS_CONTEXT_WINDOW`, unsafe path/`~/.pi` overlap, apply refusal).
-- `3` — `SANDBOX_NOT_APPLIED` (macOS Seatbelt refused, e.g. nested sandbox). Run outside any outer sandbox. Disabling `DS_WORKER_SANDBOX` is allowed only in `~/.config/ds-worker/config` (refused in env/CLI/redirected configs) and removes every boundary.
+- `3` — `SANDBOX_NOT_APPLIED` (macOS Seatbelt or Linux bwrap refused, e.g. nested sandbox or missing/unavailable bwrap). Run outside any outer sandbox. Disabling `DS_WORKER_SANDBOX` is allowed only in `~/.config/ds-worker/config` (refused in env/CLI/redirected configs) and removes every boundary.
 - `4` — `FINAL_ARTIFACT_MISSING` (missing/duplicate `### STATUS` on `worker`, line-1 `VERDICT:` mismatch on `critic`, missing headings, empty `direct` reply).
 - `5` — `VERIFY_FAILED` (`--verify` exited non-zero).
 - `6` — non-passing verdict with `--fail-on-verdict` (`worker !== DONE` or `critic !== PASS`).
@@ -225,6 +228,6 @@ runs a second scan (`verify_changes`, `verify.patch`).
 - `130` — `INTERRUPTED` (cancelled).
 
 See [references/worker-copy.md](references/worker-copy.md) for isolation, capture, `apply`,
-and Seatbelt profile details.
+and Seatbelt / bwrap sandbox details.
 
 If a worker fails the same task twice, stop delegating and do it yourself.

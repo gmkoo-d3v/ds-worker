@@ -35,7 +35,7 @@ const SETUP_USAGE = `usage: ds-worker setup [options]
   --model <model>                model identifier
   --endpoint <url>               OpenAI-compatible base URL (e.g. http://127.0.0.1:8000/v1)
   --api-key-env <VAR>            env var name holding the API key
-  --effort <level>               reasoning effort (none|low|medium|high|max|off)
+  --effort <level>               reasoning effort (none|low|medium|high|max|off|minimal|xhigh)
   --wire <chat|responses>        wire protocol (responses only for critic/direct)
   --context-window <n>           context window in tokens
   --max-output-tokens <n>        max output tokens per call
@@ -924,7 +924,7 @@ export async function runSetup(argv, opts = {}) {
         // 6. Effort, context window (auto-suggested), and wire (for critic/direct).
         if (!updates.has(effKey)) {
             const effDef = existingEntries.get(effKey) || activePreset?.defaultEffort || "max";
-            const v = await linePrompt(`${effKey} (none|low|medium|high|max|off)`, effDef);
+            const v = await linePrompt(`${effKey} (none|low|medium|high|max|off|minimal|xhigh)`, effDef);
             if (v === null) {
                 stderr.write("ds-worker setup: cancelled\n");
                 return 130;

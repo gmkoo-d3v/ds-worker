@@ -13,7 +13,7 @@ completely isolated from official `pi` (`~/.pi/`).
 flowchart LR
   A["Coding Agent (Supervisor)<br>decides and verifies"] -- one small task --> B["ds-worker Head<br>(Node.js fetch/SSE)"]
   B -- HTTP/SSE --> M["Local model / OpenAI-compatible API<br>(optional API key)"]
-  B -- "stdin/fd JSON IPC" --> H["ds-worker Hands<br>(zero-network Seatbelt)"]
+  B -- "stdin/fd JSON IPC" --> H["ds-worker Hands<br>(zero-network Seatbelt / bwrap)"]
   H --> W["Isolated copy (work/)"]
   B -- "report, JSON v2, patch, verify result" --> A
   A -- "ds-worker apply after review" --> D["Your folder"]
@@ -22,13 +22,13 @@ flowchart LR
 ## Key features
 
 - **Zero runtime dependencies (no build step for end users)**: pre-compiled `skills/worker/lib/*.mjs` files are committed in the repository, so end users only need `Node.js >= 22` and `git` — zero `npm install` or build step required (`npm install && npm run build` is only for contributors modifying TypeScript sources).
-- **Zero-network allowlist Seatbelt (macOS only)**: on macOS, `reader.sb`, `worker.sb`, and `helper.sb` deny filesystem, IPC, and network access by default (`DS_WORKER_SANDBOX` and `DS_VERIFY_NETWORK` are allowed only in the default user config `~/.config/ds-worker/config` and refused in environment variables, CLI flags, or redirected `--config` / `DS_CONFIG` / `XDG_CONFIG_HOME` files). **Note**: OS Seatbelt isolation is macOS-only — on Linux / WSL2 (where `/mnt/c` host files may be mounted), `worker` bash commands run without OS sandboxing.
+- **Zero-network allowlist OS sandbox (macOS Seatbelt / Linux & WSL2 bwrap)**: on macOS, `reader.sb`, `worker.sb`, and `helper.sb` deny filesystem, IPC, and network access by default; on Linux/WSL2, setting `DS_WORKER_SANDBOX=on` in the trusted home config (`~/.config/ds-worker/config`) enables the `bwrap` (bubblewrap) backend with the same default-deny filesystem, IPC, and network isolation. Native Windows 11 defaults to `DS_WORKER_SANDBOX=off` and runs via Git Bash without OS sandboxing. `DS_WORKER_SANDBOX` and `DS_VERIFY_NETWORK` are allowed only in the trusted home config and ignored/refused in environment variables or CLI flags. Redirected `--config` / `DS_CONFIG` / `XDG_CONFIG_HOME` files may tighten to `DS_WORKER_SANDBOX=on` but can never weaken to `off`.
 - **Uniform URL + optional API key**: leave the API key blank for local servers, or use `DS_*_API_KEY_ENV` (recommended) or a `0600` direct key for hosted APIs.
 - **Per-role overrides for all 5 roles**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` inherit from the default profile and can individually override model, endpoint, effort, and budgets. `DS_WIRE=responses` is supported **only** for 0-tool roles (`critic`, `direct`); tool-using roles (`explorer`, `reviewer`, `worker`) use `chat` and reject `responses`.
 - **Automatic `reasoning_effort` fallback**: the `local` preset defaults to `DS_EFFORT=max`, and if a local server (vLLM, SGLang, llama.cpp, etc.) rejects `reasoning_effort` with HTTP `400`/`422`, `ds-worker` automatically drops the parameter and retries (`ds-doctor --probe-effort` checks this up front).
 - **Atomic result staging & workspace integrity**: runs stage results atomically (`.result.staged.json` → `result.json`) before releasing locks; `ds-worker apply` defends against concurrent edits and symlink-swap/TOCTOU races using base-hash verification, pinned descriptors, and preserved rescue archives.
 - **Secret redaction & safe credential handling**: API keys and common credential patterns (`Bearer`, `sk-`, `fw_`, `ghp_`, etc.) are redacted across logs, errors, JSON outputs, `/models` probes, and `ds-worker ui` responses while preserving JSON structure, and secret-like `DS_*_API_KEY_ENV` names are refused.
-- **APFS CoW isolated copy (`work/`), 2-stage A/B capture & strict `apply`/`gc`**: `worker` copies the entire current working tree under `--dir` — including uncommitted dirty changes and untracked dependencies such as `node_modules` / `.venv` — into `work/` using Copy-on-Write clones (`COPYFILE_FICLONE`, near-zero disk overhead on macOS APFS), while excluding `.git`, nested repos, `DS_STATE_DIR`, special files, and hardlinks (`nlink > 1`). `helper.sb` freezes patch A (`change.patch`) and separates `--verify` side effects (`verify.patch`, `VERIFY_DIRTY`). `ds-worker apply` requires `CLEAN_RESULT` + `verdict === "DONE"` by default and verifies every target file's base hash, refusing (exit `2`) if the original workspace changed concurrently.
+- **APFS CoW isolated copy (`work/`), 2-stage A/B capture & strict `apply`/`gc`**: `worker` copies the entire current working tree under `--dir` — including uncommitted dirty changes and untracked dependencies such as `node_modules` / `.venv` — into `work/` using Copy-on-Write clones (`COPYFILE_FICLONE`, near-zero disk overhead on macOS APFS), while excluding `.git`, nested repos, `DS_STATE_DIR`, special files, and hardlinks (`nlink > 1`). the helper sandbox (macOS `helper.sb` / Linux `helper (bwrap)`) freezes patch A (`change.patch`) and separates `--verify` side effects (`verify.patch`, `VERIFY_DIRTY`). `ds-worker apply` requires `CLEAN_RESULT` + `verdict === "DONE"` by default and verifies every target file's base hash, refusing (exit `2`) if the original workspace changed concurrently.
 
 ## Roles
 
@@ -102,7 +102,7 @@ ds-worker ui [--port <n>] [--no-open] [--config <path>]
 
 `ds-doctor` modes:
 - `ds-doctor --config`: config summary only (no network; exits `0` even if models are unset)
-- `ds-doctor --offline`: 5-role routing table, security policy, `reader.sb`/`worker.sb`/`helper.sb` probes (no network)
+- `ds-doctor --offline`: 5-role routing table, security policy, `reader.sb`/`worker.sb`/`helper.sb` / Linux bwrap probes (no network)
 - `ds-doctor` (default): offline checks + deduplicated `GET /models` probe
 - `ds-doctor --live` / `--probe-effort`: minimal 0-tool inference probe (distinguishes `reasoning_effort` 400/422 rejections)
 
@@ -114,7 +114,7 @@ See `skills/worker/config.example` for every key:
 # Default profile (local server example: vLLM, llama.cpp, Ollama, LM Studio — leave API key empty)
 DS_MODEL=local
 DS_ENDPOINT=http://127.0.0.1:8000/v1
-DS_EFFORT=max
+DS_EFFORT=max                  # none | low | medium | high | max | off | minimal | xhigh
 DS_WIRE=chat
 DS_CONTEXT_WINDOW=131072
 DS_MAX_OUTPUT_TOKENS=8192
@@ -134,10 +134,11 @@ DS_STREAM_OPTIONS_USAGE=auto   # auto | on | off
 DS_IDLE_TIMEOUT=1200           # seconds (idle cap without output)
 DS_MAX_RUNTIME=3600            # seconds (total wall-clock cap)
 DS_STATE_DIR=~/.local/state/ds-worker
+# DS_ALLOW_DOTENV=               # unset: block remote, allow loopback; 1/true: allow everywhere; 0/false: block everywhere
 
 # Allowed only in the default user config (~/.config/ds-worker/config);
 # refused in env vars, CLI flags, or redirected --config / DS_CONFIG / XDG_CONFIG_HOME files
-#DS_WORKER_SANDBOX=on          # on | off (macOS default: on; Linux default: off)
+#DS_WORKER_SANDBOX=on          # on | off (macOS default: on; Linux/WSL2 default: off (opt-in bwrap); Windows default: off)
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
@@ -159,7 +160,7 @@ ds-worker gc [--older-than 7d] [--dry-run|--yes] [--include-unapplied] [--json]
 ### Operating discipline & quota break-even (local / smaller models)
 
 - **When NOT to delegate `worker`**: if the supervisor already has the file open and the fix is small (`~1–30` lines) or involves subtle concurrency/security design, edit directly rather than spending extra orchestration turns and tokens.
-- **When delegation pays off**: multi-file searches (`explorer`), long test/build logs (`reviewer`), first-pass doc audits (`critic`), and medium/large mechanical edits (`50–300+` lines, boilerplate, module splits, bulk tests) or edits needing Seatbelt isolation (`worker`). Review `change.patch` (`git diff`) plus result metadata (`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`) rather than re-reading full files.
+- **When delegation pays off**: multi-file searches (`explorer`), long test/build logs (`reviewer`), first-pass doc audits (`critic`), and medium/large mechanical edits (`50–300+` lines, boilerplate, module splits, bulk tests) or edits needing OS sandbox (Seatbelt/bwrap) isolation (`worker`). Review `change.patch` (`git diff`) plus result metadata (`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`) rather than re-reading full files.
 - **Tight scope & narrow `--verify`**: keep each `worker` call to 1 file (`<= 800–1,000` lines recommended) and 1–4 targeted edits, forbid running full repo test suites or creating temp build dirs (e.g. `.build-*`) inside `work/`, and pass a fast single-file verify command (e.g. `npx tsc -p . --noEmit --incremental false`).
 - **Serialize shared local GPU calls**: run strictly **1** `ds-worker` process at a time against a shared local model server to avoid queue contention and timeouts.
 
@@ -190,7 +191,7 @@ ds-worker connect codex --mcp [--unlink]       # (Opt-in) Register/remove Codex 
 | `0` | Completed (`CLEAN_RESULT` or `VERIFY_DIRTY`) |
 | `1` | Failed (`FAILED`, `MODEL_PROTOCOL_ERROR`, `TOKEN_BUDGET_EXCEEDED`, `sweep_ok: false`, HTTP error) |
 | `2` | Refused / not started (bad args, `--api-key` on argv, `--session`/`--continue`/`--raw`, legacy v2 keys, apply refusal) |
-| `3` | `SANDBOX_NOT_APPLIED` (e.g., nested macOS sandbox) |
+| `3` | `SANDBOX_NOT_APPLIED` (e.g., nested macOS sandbox, missing Linux bwrap / blocked userns) |
 | `4` | `FINAL_ARTIFACT_MISSING` (missing/duplicate `### STATUS`, critic line-1 `VERDICT:` mismatch, empty `direct` reply) |
 | `5` | `VERIFY_FAILED` (`--verify` exited non-zero) |
 | `6` | Non-passing verdict with `--fail-on-verdict` (`worker !== DONE` or `critic !== PASS`) |
@@ -223,8 +224,9 @@ npm install && npm run build   # contributors modifying src/*.mts only
 bash tests/test_types.sh
 bash tests/test_shellcheck.sh
 bash tests/test_v3_cli.sh
-bash tests/test_unit.sh        # 387 unit tests (tests/unit/*.test.mts)
+bash tests/test_unit.sh        # unit tests (tests/unit/*.test.mts)
 bash tests/test_sandbox_default_deny.sh   # macOS-only; run solo for Seatbelt IPC latency checks
+bash tests/test_sandbox_bwrap_linux.sh    # Linux/WSL2 bwrap sandbox probes
 bash tests/run-all.sh          # unit + 20 integration suites + Seatbelt
 DS_STRICT_TESTS=1 bash tests/run-all.sh
 ```

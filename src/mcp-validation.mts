@@ -45,6 +45,7 @@ const DS_RUN_ALLOWED_KEYS = new Set([
   "verify",
   "detach",
   "fail_on_verdict",
+  "allow_dotenv",
 ]);
 
 export const DS_STATUS_ALLOWED_KEYS = new Set(["run"]);
@@ -55,7 +56,7 @@ export const DS_CANCEL_ALLOWED_KEYS = new Set(["run"]);
 export const MCP_TOOLS = [
   {
     name: "ds_run",
-    description: "Run a ds-worker task (detach-backed; blocks unless detach=true).",
+    description: "Run a ds-worker task (blocks unless detach=true).",
     inputSchema: {
       type: "object",
       properties: {
@@ -71,6 +72,7 @@ export const MCP_TOOLS = [
         verify: { type: "string", minLength: 1 },
         detach: { type: "boolean" },
         fail_on_verdict: { type: "boolean" },
+        allow_dotenv: { type: "boolean" },
       },
       required: ["role", "prompt"],
       additionalProperties: false,
@@ -148,6 +150,7 @@ export type ValidatedRunArgs = {
   verify?: string;
   detach: boolean;
   failOnVerdict: boolean;
+  allowDotenv: boolean;
 };
 
 
@@ -537,6 +540,14 @@ export function validateDsRunArgs(
     failOnVerdict = args.fail_on_verdict;
   }
 
+  let allowDotenv = false;
+  if (args.allow_dotenv !== undefined) {
+    if (typeof args.allow_dotenv !== "boolean") {
+      return { ok: false, error: "allow_dotenv must be a boolean" };
+    }
+    allowDotenv = args.allow_dotenv;
+  }
+
   if (WORKSPACE_ROLES.has(typedRole)) {
     if (typeof args.dir !== "string" || args.dir === "") {
       return { ok: false, error: `dir is required (absolute path) for role '${typedRole}'` };
@@ -626,6 +637,7 @@ export function validateDsRunArgs(
       verify,
       detach,
       failOnVerdict,
+      allowDotenv,
     },
   };
 }

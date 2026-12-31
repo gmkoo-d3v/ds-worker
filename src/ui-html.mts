@@ -161,9 +161,11 @@ export function renderHtml(csrfToken: string): string {
           <select id="effort">
             <option value="">(inherit)</option>
             <option value="none">none</option>
+            <option value="minimal">minimal</option>
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
             <option value="max">max</option>
             <option value="off">off</option>
           </select>
@@ -228,6 +230,7 @@ export function renderHtml(csrfToken: string): string {
         <div>
           <label>DS_WORKER_SANDBOX <span id="trust-badge-sb" class="badge"></span></label>
           <select id="rt-sandbox">
+            <option value="">(platform default)</option>
             <option value="on">on</option>
             <option value="off">off (trusted home only)</option>
           </select>
@@ -235,8 +238,17 @@ export function renderHtml(csrfToken: string): string {
         <div>
           <label>DS_VERIFY_NETWORK <span id="trust-badge-net" class="badge"></span></label>
           <select id="rt-net">
+            <option value="">(default: none)</option>
             <option value="none">none</option>
             <option value="loopback">loopback (trusted home only)</option>
+          </select>
+        </div>
+        <div>
+          <label>DS_ALLOW_DOTENV</label>
+          <select id="rt-dotenv">
+            <option value="">(default: block remote, allow loopback)</option>
+            <option value="1">1 (allow everywhere)</option>
+            <option value="0">0 (block everywhere)</option>
           </select>
         </div>
       </div>
@@ -676,8 +688,10 @@ function renderRuntime() {
   $("rt-idle").value = r.idleTimeout || "";
   $("rt-max").value = r.maxRuntime || "";
   $("rt-state").value = r.stateDir || "";
-  $("rt-sandbox").value = r.sandbox || "on";
-  $("rt-net").value = r.verifyNetwork || "none";
+  $("rt-sandbox").value = r.sandbox || "";
+  $("rt-net").value = r.verifyNetwork || "";
+  const dotenvRaw = (r.allowDotenv || "").trim().toLowerCase();
+  $("rt-dotenv").value = ["1", "true", "yes", "on"].includes(dotenvRaw) ? "1" : (["0", "false", "no", "off"].includes(dotenvRaw) ? "0" : "");
   const dis = !STATE.isTrustedHome;
   $("rt-sandbox").disabled = dis;
   $("rt-net").disabled = dis;
@@ -858,6 +872,7 @@ $("btn-save-rt").addEventListener("click", async () => {
       body.sandbox = $("rt-sandbox").value;
       body.verifyNetwork = $("rt-net").value;
     }
+    body.allowDotenv = $("rt-dotenv").value;
     const res = await api("/api/save", { method: "POST", body });
     STATE = res.state;
     renderConfigError();

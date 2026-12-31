@@ -84,6 +84,11 @@ for (const kind of ["reader", "worker"]) {
 pass("reader write to work denied (EROFS)", runIn("reader", [process.execPath, "-e", writeJs(join(prepA.work, "r-esc.txt"))]).stdout.trim() === "EROFS");
 pass("worker write to / denied (EROFS via --remount-ro /)", runIn("worker", [process.execPath, "-e", writeJs("/dswork_bwrap_root_esc")]).stdout.trim() === "EROFS");
 pass("worker write to /etc denied (EROFS)", runIn("worker", [process.execPath, "-e", writeJs("/etc/dswork_bwrap_esc")]).stdout.trim() === "EROFS");
+pass("worker write to $HOME/.gitconfig denied (EROFS)", runIn("worker", [process.execPath, "-e", writeJs(join(fakeHome, ".gitconfig"))]).stdout.trim() === "EROFS");
+if (existsSync("/usr/local/etc")) {
+  const maskRead = runIn("worker", [process.execPath, "-e", 'try { console.log("COUNT=" + require("fs").readdirSync("/usr/local/etc").length); } catch (e) { console.log(e.code); }']);
+  pass("worker /usr/local/etc is masked empty and read-only", maskRead.stdout.trim() === "COUNT=0" && runIn("worker", [process.execPath, "-e", writeJs("/usr/local/etc/dswork_bwrap_esc")]).stdout.trim() === "EROFS", maskRead.stdout.trim());
+}
 runIn("worker", [process.execPath, "-e", writeJs(join(stateDir, "w-esc.txt"))]);
 pass("worker write outside work never reaches host stateDir", !existsSync(join(stateDir, "w-esc.txt")));
 pass("worker write to work allowed", runIn("worker", [process.execPath, "-e", writeJs(join(prepA.work, "w-ok.txt"))]).stdout.trim() === "WRITE_OK");

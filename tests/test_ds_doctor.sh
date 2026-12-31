@@ -94,6 +94,11 @@ elif [ "$(uname)" = Linux ]; then
     TEST_REAL_HOME="$TMP/doc-lin" NODE_OPTIONS="--require=$THOOK" "$DOC" --offline >"$TMP/out" 2>"$TMP/err"; RC=$?
     check "Linux v3 bwrap sandbox probes pass" \
       eval '[ "$RC" -eq 0 ] && grep -q "^ok    reader (bwrap) sandbox probe" "$TMP/out" && grep -q "^ok    worker (bwrap) sandbox probe" "$TMP/out" && grep -q "^ok    helper (bwrap) sandbox probe" "$TMP/out"'
+    printf 'DS_WORKER_SANDBOX=on\nDS_VERIFY_NETWORK=loopback\n' >"$TMP/doc-lin/.config/ds-worker/config"
+    RC=0
+    TEST_REAL_HOME="$TMP/doc-lin" NODE_OPTIONS="--require=$THOOK" "$DOC" --offline >"$TMP/out" 2>"$TMP/err" || RC=$?
+    check "Linux bwrap + DS_VERIFY_NETWORK=loopback warns about namespace-local loopback and exits 0" \
+      eval '[ "$RC" -eq 0 ] && grep -qF "warn  DS_VERIFY_NETWORK=loopback under Linux bwrap isolates loopback to the sandbox namespace (host 127.0.0.1 remains unreachable)" "$TMP/out"'
   else
     TEST_REAL_HOME="$TMP/doc-lin" NODE_OPTIONS="--require=$THOOK" "$DOC" --offline >"$TMP/out" 2>"$TMP/err"; RC=$?
     check "Linux DS_WORKER_SANDBOX=on reports actionable bwrap error when unavailable" \

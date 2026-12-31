@@ -17,7 +17,7 @@ Each worker run gets `$DS_STATE_DIR/runs/<stamp>-worker/` (mode 700), for exampl
   the capture.
 - `tmp/` — the run's `TMPDIR`, with the sandbox on or off.
 - `home/` — the run's isolated fake `HOME` and `XDG_CONFIG_HOME`, read-only inside
-  the Seatbelt sandbox.
+  the OS sandbox (Seatbelt / bwrap).
 - `bin/` — the `mktemp` shim (sandbox on).
 - `raw.json`, `stderr.log`, `worker.verify` — the run logs.
 - `change.patch`, `verify.patch` (for non-ignored changes made by `--verify`), `lifecycle.json`,
@@ -112,7 +112,8 @@ worker checks the process groups and sessions it started. If a sweep cannot
 confirm termination, `sweep_ok` is false and apply is blocked. A daemon that
 detaches into another session may escape enumeration.
 
-On macOS with Seatbelt enabled, `helper.sb` confines each capture to its own run.
+On macOS with Seatbelt enabled, `helper.sb` confines each capture to its own run;
+on Linux/WSL2 with bwrap enabled, `helper (bwrap)` confines each capture to its own run.
 Stage A freezes the patch and checks the post-A manifest in the same helper
 invocation. Only a successful verification proceeds to Stage B. Both stages
 keep the original runtime limit. Head sends the remaining milliseconds and
@@ -308,11 +309,12 @@ run with `verdict === "DONE"` is applied (see above).
 ## Cleanup
 
 On macOS with Seatbelt enabled, apply invokes the synchronous `remove-run`
-operation under `helper.sb` to remove only `base/` and `work/`. For an aborted
+operation under `helper.sb` (on Linux/WSL2 with `DS_WORKER_SANDBOX=on`, under
+`helper (bwrap)`) to remove only `base/` and `work/`. For an aborted
 run or GC quarantine, `RUN_DIR` names that exact container. The helper empties
 it and Head calls `rmdir` on the empty directory. A helper failure leaves a
 warning or a GC error with the quarantine path. Head never retries recursive
-cleanup outside Seatbelt. Linux and trusted sandbox-off runs use direct cleanup.
+cleanup outside the sandbox. Windows and trusted sandbox-off runs use direct cleanup.
 
 ## The sandbox profile, rule by rule (macOS)
 
@@ -400,7 +402,7 @@ after `apply`, outside the sandbox.
   parent folder with `lstat`, then opens or renames by path. A parent swapped for a link
   between the check and the write could be followed. Only a process writing the user's
   folder at that very moment can do that.
-- **Without the sandbox** (Linux, or `DS_WORKER_SANDBOX=off`) the worker can write the
+- **Without the sandbox** (Windows, Linux with default off, or `DS_WORKER_SANDBOX=off`) the worker can write the
   run folder too: `base/`, `private.git` and other runs. The checks above then guard
   against accidents, not against a hostile worker. Isolate the worker with bubblewrap
   and a separate account.
@@ -428,13 +430,15 @@ The default on Linux remains `off` unless explicitly enabled in trusted home con
 when enabled, and prints an informational hint when `bwrap` is on `PATH` while off.
 
 - **Default-deny filesystem layout**: `bwrap` mounts explicit read-only system roots
-  (`/usr`, `/etc`, and adaptive `--symlink` or `--ro-bind` for `/bin`, `/sbin`, `/lib`,
-  `/lib64`), minimal `/dev`, private `/proc`, private `--tmpfs /tmp`, derived
-  user-space toolchains (read-only), trusted runner files (read-only), and role-scoped
-  binds (`reader`: read-only `work` and `fakeHome`; `worker`: read-write `work`, `tmp`,
-  and `fakeHome`; `helper`: read-write `runDir`), followed by `--remount-ro /`. Host
-  `$HOME`, sibling runs, `base/`, and `private.git/` are hidden (`ENOENT`) and writes
-  outside allowed binds fail with `EROFS`.
+  (`/usr`, `/etc`, adaptive `--symlink` or `--ro-bind` for `/bin`, `/sbin`, `/lib`,
+  `/lib64`, plus `/lib32` and `/libx32` when present), read-only masked `/usr/local/etc`
+  and `/usr/local/var` when present (`--tmpfs` + `--remount-ro`), minimal `/dev`,
+  private `/proc`, private `--tmpfs /tmp`, derived user-space toolchains (read-only),
+  trusted runner files (read-only), and role-scoped binds (`reader`: read-only `work`
+  and `fakeHome`; `worker`: read-write `work` and `tmp`, read-only `fakeHome`; `helper`:
+  read-write `runDir`), followed by `--remount-ro /`. Host `$HOME`, sibling runs,
+  `base/`, and `private.git/` are hidden (`ENOENT`) and writes outside allowed binds
+  fail with `EROFS`.
 - **Namespace and network isolation**: Every profile runs with `--die-with-parent`,
   `--new-session`, `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`,
   `--unshare-cgroup-try`, `--unshare-net`, and `--clearenv`. Because `--unshare-net`

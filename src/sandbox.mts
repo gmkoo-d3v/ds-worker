@@ -17,6 +17,8 @@ export const FIXED_LINUX_SYSTEM_READ_ROOTS: readonly string[] = [
   "/sbin",
   "/lib",
   "/lib64",
+  "/lib32",
+  "/libx32",
   "/etc",
 ];
 
@@ -225,13 +227,29 @@ function isForbiddenBroadOrSensitiveRoot(root: string, stateDir: string, activeC
     broad.add(b);
     broad.add(safeRealpath(b));
   }
-  if (home !== "") broad.add(home);
-  if (homeCan !== "") broad.add(homeCan);
+  if (home !== "") {
+    broad.add(home);
+    broad.add(join(home, ".local"));
+    broad.add(safeRealpath(join(home, ".local")));
+  }
+  if (homeCan !== "") {
+    broad.add(homeCan);
+    broad.add(join(homeCan, ".local"));
+    broad.add(safeRealpath(join(homeCan, ".local")));
+  }
   const normRoot = safeRealpath(root);
   for (const b of broad) {
     if (normRoot === b || isStrictOrEqualAncestor(normRoot, b)) return true;
   }
   const sensitive: string[] = [...SYSTEM_DENY_ROOTS, ...userSecretDenyPaths()];
+  if (home !== "") {
+    sensitive.push(join(home, ".local", "share"));
+    sensitive.push(safeRealpath(join(home, ".local", "share")));
+  }
+  if (homeCan !== "") {
+    sensitive.push(join(homeCan, ".local", "share"));
+    sensitive.push(safeRealpath(join(homeCan, ".local", "share")));
+  }
   if (activeConfigPath && activeConfigPath !== "") sensitive.push(safeRealpath(activeConfigPath));
   if (stateDir !== "") sensitive.push(safeRealpath(stateDir));
   for (const s of sensitive) {
@@ -263,6 +281,17 @@ export function deriveToolchains(opts: {
 
   const rawRoots = new Set<string>();
   const nmMarker = `${sep}lib${sep}node_modules${sep}`;
+  const localRoots = new Set<string>();
+  const home = realHome();
+  const homeCan = home === "" ? "" : safeRealpath(home);
+  if (home !== "") {
+    localRoots.add(foldPath(join(home, ".local")));
+    localRoots.add(foldPath(safeRealpath(join(home, ".local"))));
+  }
+  if (homeCan !== "") {
+    localRoots.add(foldPath(join(homeCan, ".local")));
+    localRoots.add(foldPath(safeRealpath(join(homeCan, ".local"))));
+  }
   for (const bin of resolvedBins) {
     const realBin = safeRealpath(bin);
     if (isInsideFixedRoots(bin, platform) && isInsideFixedRoots(realBin, platform)) {
@@ -278,7 +307,9 @@ export function deriveToolchains(opts: {
         picked = startDir;
       } else if (startDir.endsWith(`${sep}bin`)) {
         const parent = dirname(startDir);
-        if (existsSync(join(parent, "lib"))) picked = parent;
+        const parentReal = safeRealpath(parent);
+        const isUserLocalRoot = localRoots.has(foldPath(parent)) || localRoots.has(foldPath(parentReal));
+        if (!isUserLocalRoot && existsSync(join(parent, "lib"))) picked = parent;
         else picked = startDir;
       } else {
         picked = startDir;
@@ -521,7 +552,20 @@ export function buildBwrapSandboxCommand(
   }
   args.push("--ro-bind", "/usr", "/usr");
 
-  for (const sysPath of ["/bin", "/sbin", "/lib", "/lib64"]) {
+  if (process.platform === "linux") {
+    for (const maskPath of ["/usr/local/etc", "/usr/local/var"]) {
+      try {
+        if (lstatSync(maskPath).isDirectory()) {
+          args.push("--tmpfs", maskPath, "--remount-ro", maskPath);
+        }
+      } catch {}
+    }
+  }
+
+  const sysPaths = process.platform === "linux"
+    ? ["/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"]
+    : ["/bin", "/sbin", "/lib", "/lib64"];
+  for (const sysPath of sysPaths) {
     if (process.platform === "linux") {
       try {
         const st = lstatSync(sysPath);
@@ -556,7 +600,7 @@ export function buildBwrapSandboxCommand(
   } else if (opts.kind === "worker") {
     args.push("--bind", workReal, workReal);
     args.push("--bind", tmpReal, tmpReal);
-    args.push("--bind", fakeHomeReal, fakeHomeReal);
+    args.push("--ro-bind", fakeHomeReal, fakeHomeReal);
   } else {
     args.push("--bind", runReal, runReal);
   }

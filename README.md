@@ -10,7 +10,7 @@ OpenCode, `curl`, `pi` 포크/SDK에 전혀 의존하지 않으며 공식 `pi`(`
 flowchart LR
   A["코딩 에이전트 (Supervisor)<br>결정하고 확인"] -- 작은 일 하나 --> B["ds-worker Head<br>(Node.js fetch/SSE)"]
   B -- HTTP/SSE --> M["로컬 모델 / OpenAI 호환 API<br>(선택적 API 키)"]
-  B -- "stdin/fd JSON IPC" --> H["ds-worker Hands<br>(무네트워크 Seatbelt)"]
+  B -- "stdin/fd JSON IPC" --> H["ds-worker Hands<br>(무네트워크 Seatbelt / bwrap)"]
   H --> W["격리된 복사본 (work/)"]
   B -- "보고서, JSON v2, 패치, verify 결과" --> A
   A -- "검토 후 ds-worker apply" --> D["내 폴더"]
@@ -19,13 +19,13 @@ flowchart LR
 ## 핵심 특징
 
 - **제로 런타임 의존성 (사용자 빌드 불필요)**: 미리 컴파일된 `skills/worker/lib/*.mjs`가 저장소에 포함되어 있어 일반 사용자는 `Node.js >= 22`와 `git`만 있으면 바로 실행할 수 있습니다(`npm install`·빌드 단계 없음; `npm install && npm run build`는 TypeScript 소스를 수정하는 기여자 전용).
-- **무네트워크 허용 목록 Seatbelt (macOS 전용)**: macOS에서는 `reader.sb`, `worker.sb`, `helper.sb` 3종 Seatbelt 프로필로 파일 읽기·쓰기·IPC·네트워크를 기본 거부합니다(`DS_WORKER_SANDBOX`·`DS_VERIFY_NETWORK`는 기본 설정 파일 `~/.config/ds-worker/config`에서만 허용되며, 환경변수·CLI·`--config` 외부 파일에서는 보안상 거부됨). **주의**: OS Seatbelt 격리는 macOS 전용이므로 Linux / WSL2(호스트 파일 `/mnt/c`가 마운트될 수 있는 환경 포함)에서는 `worker`의 bash 명령이 OS 샌드박스 없이 실행됩니다.
+- **무네트워크 허용 목록 OS 샌드박스 (macOS Seatbelt / Linux·WSL2 bwrap)**: macOS에서는 `reader.sb`, `worker.sb`, `helper.sb` 3종 Seatbelt 프로필로, Linux/WSL2에서는 신뢰 홈 설정(`~/.config/ds-worker/config`)에 `DS_WORKER_SANDBOX=on`을 설정하면 `bwrap`(bubblewrap)으로 파일 읽기·쓰기·IPC·네트워크를 기본 거부합니다. 네이티브 Windows 11은 `DS_WORKER_SANDBOX=off` 기본값으로 Git Bash에서 OS 샌드박스 없이 실행됩니다. `DS_WORKER_SANDBOX`·`DS_VERIFY_NETWORK`는 신뢰 홈 설정 파일에서만 허용되며 환경변수·CLI에서는 무시/거부됩니다. 리다이렉트된 `--config`/`DS_CONFIG`/`XDG_CONFIG_HOME` 파일은 `DS_WORKER_SANDBOX=on`으로 격리를 강화할 수 있지만 `off`로 약화할 수는 없습니다.
 - **통일된 URL + 선택적 API 키**: 로컬 모델이면 API 키를 비워두고, 외부 API면 `DS_*_API_KEY_ENV`(권장) 또는 `0600` 설정 파일의 직접 키를 사용합니다.
 - **5개 역할 개별 오버라이드**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` 전부 기본 프로필을 상속하며 역할별로 모델·엔드포인트·effort·예산을 따로 지정할 수 있습니다. `DS_WIRE=responses`는 0-도구 역할(`critic`, `direct`)에서만 지원되며, 도구를 사용하는 역할(`explorer`, `reviewer`, `worker`)은 `chat`만 허용하고 `responses`를 거부합니다.
 - **자동 `reasoning_effort` 폴백**: `local` 프리셋은 기본값으로 `DS_EFFORT=max`를 설정하며, 로컬 서버(vLLM, SGLang, llama.cpp 등)가 `reasoning_effort`를 HTTP `400`/`422`로 거부하면 해당 파라미터를 자동으로 제거해 재시도합니다(`ds-doctor --probe-effort`로 사전 확인 가능).
 - **원자적 결과 스테이징 및 워크스페이스 무결성**: 모든 실행은 잠금을 해제하기 전에 결과를 원자적으로 스테이징(`.result.staged.json` → `result.json`)하며, `ds-worker apply`는 기준 해시(base hash) 검증·고정 디스크립터·보존형 rescue 아카이브로 동시 편집 및 심볼릭 링크 교체(TOCTOU) 경합을 방어합니다.
 - **시크릿 자동 마스킹 및 안전한 자격증명 처리**: API 키와 일반 자격증명 패턴(`Bearer`, `sk-`, `fw_`, `ghp_` 등)은 JSON 구조를 보존한 채 로그·오류·JSON 출력·`/models` 프로브·`ds-worker ui` 응답에서 모두 마스킹되며, 시크릿 값처럼 보이는 `DS_*_API_KEY_ENV` 이름은 거부됩니다.
-- **APFS CoW 격리 복사본(`work/`), 2단계 A/B 캡처 및 안전한 `apply`/`gc`**: `worker`는 `--dir`의 현재 작업 트리 전체(미커밋 수정분과 `node_modules`/`.venv` 같은 미추적 의존성 포함)를 Copy-on-Write 클론(`COPYFILE_FICLONE`, macOS APFS에서 디스크 오버헤드 거의 없음)으로 `work/`에 복사하되 `.git`, 중첩 저장소, `DS_STATE_DIR`, 특수 파일, 하드링크(`nlink > 1`)는 제외합니다. 실행 후 `helper.sb`가 patch A(`change.patch`)와 `--verify` 부수 변경분(`verify.patch`, `VERIFY_DIRTY`)을 분리 기록하며, `ds-worker apply`는 `CLEAN_RESULT` + `verdict === "DONE"` 조건과 대상 파일의 원본 기준 해시(base hash)를 검증해 원본 워크스페이스가 동시에 변경되었으면 반영을 거부(종료 코드 `2`)합니다.
+- **APFS CoW 격리 복사본(`work/`), 2단계 A/B 캡처 및 안전한 `apply`/`gc`**: `worker`는 `--dir`의 현재 작업 트리 전체(미커밋 수정분과 `node_modules`/`.venv` 같은 미추적 의존성 포함)를 Copy-on-Write 클론(`COPYFILE_FICLONE`, macOS APFS에서 디스크 오버헤드 거의 없음)으로 `work/`에 복사하되 `.git`, 중첩 저장소, `DS_STATE_DIR`, 특수 파일, 하드링크(`nlink > 1`)는 제외합니다. 실행 후 helper 샌드박스(macOS helper.sb / Linux helper (bwrap))가 patch A(`change.patch`)와 `--verify` 부수 변경분(`verify.patch`, `VERIFY_DIRTY`)을 분리 기록하며, `ds-worker apply`는 `CLEAN_RESULT` + `verdict === "DONE"` 조건과 대상 파일의 원본 기준 해시(base hash)를 검증해 원본 워크스페이스가 동시에 변경되었으면 반영을 거부(종료 코드 `2`)합니다.
 
 ## 역할
 
@@ -99,7 +99,7 @@ ds-worker ui [--port <n>] [--no-open] [--config <path>]
 
 `ds-doctor`는 4가지 모드를 지원합니다:
 - `ds-doctor --config`: 설정 요약만 출력 (네트워크 없음, 모델 미설정이어도 종료 코드 `0`)
-- `ds-doctor --offline`: 5역할 라우팅 테이블, 보안 정책, `reader.sb`/`worker.sb`/`helper.sb` 프로브 (네트워크 없음)
+- `ds-doctor --offline`: 5역할 라우팅 테이블, 보안 정책, `reader.sb`/`worker.sb`/`helper.sb` / Linux bwrap 프로브 (네트워크 없음)
 - `ds-doctor` (기본): 오프라인 점검 + 중복 제거된 `GET /models` 프로브
 - `ds-doctor --live` / `--probe-effort`: 최소 0-툴 추론 프로브 (`reasoning_effort` 미지원 400/422 구분)
 
@@ -111,7 +111,7 @@ ds-worker ui [--port <n>] [--no-open] [--config <path>]
 # 기본 프로필 (로컬 서버 예시: vLLM, llama.cpp, Ollama, LM Studio — API 키 비워둠)
 DS_MODEL=local
 DS_ENDPOINT=http://127.0.0.1:8000/v1
-DS_EFFORT=max
+DS_EFFORT=max                  # none | low | medium | high | max | off | minimal | xhigh
 DS_WIRE=chat
 DS_CONTEXT_WINDOW=131072
 DS_MAX_OUTPUT_TOKENS=8192
@@ -131,10 +131,11 @@ DS_STREAM_OPTIONS_USAGE=auto   # auto | on | off
 DS_IDLE_TIMEOUT=1200           # 초 (출력 없이 대기 허용 시간)
 DS_MAX_RUNTIME=3600            # 초 (전체 최대 실행 시간)
 DS_STATE_DIR=~/.local/state/ds-worker
+# DS_ALLOW_DOTENV=               # unset: block remote, allow loopback; 1/true: allow everywhere; 0/false: block everywhere
 
 # 기본 설정 파일(~/.config/ds-worker/config)에서만 허용되며,
 # 환경변수·CLI·--config 외부 파일에서는 보안상 거부됨
-#DS_WORKER_SANDBOX=on          # on | off (macOS 기본 on; Linux/WSL2 기본 off — OS 샌드박스 없음)
+#DS_WORKER_SANDBOX=on          # on | off (macOS 기본 on; Linux/WSL2 기본 off (bwrap 옵트인); Windows 기본 off)
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
@@ -156,7 +157,7 @@ ds-worker gc [--older-than 7d] [--dry-run|--yes] [--include-unapplied] [--json]
 ### 로컬·소형 모델 위임 운용 가이드 (프론티어 쿼터 손익분기)
 
 - **`worker`를 위임하지 말아야 할 때**: 상위 에이전트가 이미 파일을 열어 두었고 수정이 작거나(`~1–30`줄) 미묘한 동시성·보안 설계 판단이 필요하면, 오케스트레이션 턴을 추가로 쓰지 말고 직접 수정하는 편이 더 빠르고 저렴합니다.
-- **위임이 유리한 작업**: 다중 파일 탐색(`explorer`), 긴 테스트·빌드 로그 분석(`reviewer`), 문서 1차 감사(`critic`), 중대형 기계적 수정(`50–300+`줄, 보일러플레이트, 모듈 분리, 대량 테스트) 또는 Seatbelt 격리가 필요한 수정(`worker`)입니다. 이때 상위 에이전트는 전체 파일을 다시 읽지 않고 `change.patch` (`git diff`)와 결과 메타데이터(`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`)를 검토합니다.
+- **위임이 유리한 작업**: 다중 파일 탐색(`explorer`), 긴 테스트·빌드 로그 분석(`reviewer`), 문서 1차 감사(`critic`), 중대형 기계적 수정(`50–300+`줄, 보일러플레이트, 모듈 분리, 대량 테스트) 또는 OS 샌드박스(Seatbelt/bwrap) 격리가 필요한 수정(`worker`)입니다. 이때 상위 에이전트는 전체 파일을 다시 읽지 않고 `change.patch` (`git diff`)와 결과 메타데이터(`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`)를 검토합니다.
 - **좁은 범위 및 가벼운 `--verify`**: 각 `worker` 호출은 파일 1개(`<= 800–1,000`줄 권장)와 1~4개의 명확한 수정으로 제한하고, 전체 테스트 스위트 실행이나 임시 빌드 디렉터리(`.build-*`) 생성을 금지하며 단일 파일에 맞는 빠른 검증 명령(예: `npx tsc -p . --noEmit --incremental false`)을 넘기세요.
 - **공유 로컬 GPU 직렬 실행**: 공유 로컬 모델 서버에는 큐 경합과 타임아웃을 피하기 위해 한 번에 **1개**의 `ds-worker` 프로세스만 실행하세요.
 
@@ -187,7 +188,7 @@ ds-worker connect codex --mcp [--unlink]       # (선택) Codex stdio MCP 브리
 | `0` | 완료 (`CLEAN_RESULT` 또는 `VERIFY_DIRTY`) |
 | `1` | 실패 (`FAILED`, `MODEL_PROTOCOL_ERROR`, `TOKEN_BUDGET_EXCEEDED`, `sweep_ok: false`, HTTP 오류) |
 | `2` | 거부/미시작 (인자 오류, argv `--api-key`, `--session`/`--continue`/`--raw`, 레거시 v2 키 미이전, `apply` 거부 등) |
-| `3` | `SANDBOX_NOT_APPLIED` (macOS 중첩 샌드박스 등) |
+| `3` | `SANDBOX_NOT_APPLIED` (macOS 중첩 샌드박스, Linux bwrap 미설치/userns 제한 등) |
 | `4` | `FINAL_ARTIFACT_MISSING` (필수 보고서/제목/`VERDICT:` 누락) |
 | `5` | `VERIFY_FAILED` (`--verify` 실패) |
 | `6` | `--fail-on-verdict` 미통과 (`worker !== DONE` 또는 `critic !== PASS`) |
@@ -220,8 +221,9 @@ npm install && npm run build   # 기여자 전용 (src/*.mts 수정 시)
 bash tests/test_types.sh
 bash tests/test_shellcheck.sh
 bash tests/test_v3_cli.sh
-bash tests/test_unit.sh        # 387개 단위 테스트 (tests/unit/*.test.mts)
+bash tests/test_unit.sh        # 단위 테스트 (tests/unit/*.test.mts)
 bash tests/test_sandbox_default_deny.sh   # macOS 전용; IPC 지연 측정을 위해 단독 실행 권장
+bash tests/test_sandbox_bwrap_linux.sh    # Linux/WSL2 bwrap 샌드박스 프로브
 bash tests/run-all.sh          # 단위 + 통합 20종 + Seatbelt 전체 실행
 DS_STRICT_TESTS=1 bash tests/run-all.sh
 ```

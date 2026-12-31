@@ -12,6 +12,7 @@ const BARE_KEY_RE = /^[A-Za-z0-9_-]+/;
 const BASE_MCP_ENV_VARS = [
     "DS_CONFIG",
     "DS_STATE_DIR",
+    "DS_ALLOW_DOTENV",
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
 ];

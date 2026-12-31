@@ -143,6 +143,13 @@ async function doctorV3(args, snapshot) {
         report(`verify network policy: ${netPolicy.error}`, false);
     else
         out(`ok    DS_VERIFY_NETWORK=${netPolicy.value} (${netPolicy.source})`);
+    if (sandboxBackendForPlatform(process.platform) === "bwrap"
+        && sbPolicy.value === "on"
+        && netPolicy.value === "loopback"
+        && sbPolicy.error === null
+        && netPolicy.error === null) {
+        out("warn  DS_VERIFY_NETWORK=loopback under Linux bwrap isolates loopback to the sandbox namespace (host 127.0.0.1 remains unreachable)");
+    }
     const idleVal = process.env.DS_IDLE_TIMEOUT || snapshot.entries.get("DS_IDLE_TIMEOUT") || "1200";
     const maxVal = process.env.DS_MAX_RUNTIME || snapshot.entries.get("DS_MAX_RUNTIME") || "3600";
     const allowDotenvRaw = (Object.hasOwn(process.env, "DS_ALLOW_DOTENV") && process.env.DS_ALLOW_DOTENV !== undefined && process.env.DS_ALLOW_DOTENV !== "")

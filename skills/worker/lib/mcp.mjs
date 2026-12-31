@@ -591,6 +591,8 @@ export async function runMcp(argv, opts = {}) {
             launchArgs.push("--verify", v.verify);
         if (v.failOnVerdict)
             launchArgs.push("--fail-on-verdict");
+        if (v.allowDotenv)
+            launchArgs.push("--allow-dotenv");
         // NEVER pass "--" before "-": ds-worker treats "-- -" as literal prompt "-".
         launchArgs.push("-");
         const startMs = performance.now();

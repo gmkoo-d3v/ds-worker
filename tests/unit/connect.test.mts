@@ -308,7 +308,7 @@ test("connect codex --mcp creates 0600 config.toml, links skill, resolves comman
       'args = ["mcp"]',
       "tool_timeout_sec = 3600",
       "startup_timeout_sec = 15",
-      'env_vars = ["DS_CONFIG", "DS_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "DS_API_KEY"]',
+      'env_vars = ["DS_CONFIG", "DS_STATE_DIR", "DS_ALLOW_DOTENV", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "DS_API_KEY"]',
       "",
     ].join("\n"));
 
@@ -738,6 +738,7 @@ test("connect codex --mcp extracts env_vars from DS_CONFIG snapshot + env withou
     assert.deepEqual(parsed, [
       "DS_CONFIG",
       "DS_STATE_DIR",
+      "DS_ALLOW_DOTENV",
       "XDG_CONFIG_HOME",
       "XDG_STATE_HOME",
       "FIREWORKS_API_KEY",

@@ -136,6 +136,7 @@ export function sandboxPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot
     }
   }
   const isRedirected = trustedCan === "" || foldPath(activeCan) !== foldPath(trustedCan);
+  let redirectedRequestedOn = false;
   if (isRedirected) {
     const active = activeSnapshot ?? readConfigSnapshot(configPath);
     if (active.error !== null) return { value: def, source: "default", error: active.error, warnings, trustedPath };
@@ -147,6 +148,7 @@ export function sandboxPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot
       if (val !== "" && val !== "on") {
         return { value: "on", source: "default", error: "DS_WORKER_SANDBOX must be on or off", warnings, trustedPath };
       }
+      if (val === "on") redirectedRequestedOn = true;
     }
   }
   if (trustedPath !== "") {
@@ -162,6 +164,9 @@ export function sandboxPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot
     const trusted = trustedSnapshot(trustedPath, ls, isRedirected ? undefined : activeSnapshot);
     if (trusted.error !== null) {
       const denied = isRedirected && /^cannot open config file .*?: (?:EPERM|EACCES)$/.test(trusted.error);
+      if (denied && redirectedRequestedOn) {
+        return { value: "on", source: "config file", error: null, warnings, trustedPath };
+      }
       return { value: def, source: "default", error: denied ? null : trusted.error, warnings, trustedPath };
     }
     if (trusted.stat !== null) {
@@ -180,9 +185,15 @@ export function sandboxPolicy(stateDir?: string, activeSnapshot?: ConfigSnapshot
             return { value: "on", source: "default", error: "trusted home config failed ownership/permission/symlink checks for DS_WORKER_SANDBOX=off", warnings, trustedPath };
           }
         }
+        if (redirectedRequestedOn && val === "off") {
+          return { value: "on", source: "config file", error: null, warnings, trustedPath };
+        }
         return { value: val, source: "config file", error: null, warnings, trustedPath };
       }
     }
+  }
+  if (redirectedRequestedOn) {
+    return { value: "on", source: "config file", error: null, warnings, trustedPath };
   }
   return { value: def, source: "default", error: null, warnings, trustedPath };
 }

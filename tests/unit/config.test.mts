@@ -159,6 +159,85 @@ test("sandboxPolicy refuses DS_WORKER_SANDBOX=off in redirected DS_CONFIG and XD
   }
 });
 
+test("sandboxPolicy tightens to on when redirected DS_CONFIG sets DS_WORKER_SANDBOX=on and trusted home config is absent", () =>
+  withConfig("DS_WORKER_SANDBOX=on\n", {}, (c) => {
+    const p = c.sandboxPolicy();
+    assert.equal(p.error, null);
+    assert.equal(p.value, "on");
+    assert.equal(p.source, "config file");
+  }));
+
+test("sandboxPolicy tightens redirected DS_WORKER_SANDBOX=on over valid trusted home off", async () => {
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  const osCjs = req("node:os") as typeof import("node:os");
+  const realInfo = osCjs.userInfo();
+  const origUserInfo = osCjs.userInfo;
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-sb-on-"));
+  const rh = join(root, "realhome");
+  const cfgDir = join(rh, ".config", "ds-worker");
+  const trustedCfg = join(cfgDir, "config");
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  chmodSync(rh, 0o700);
+  chmodSync(join(rh, ".config"), 0o700);
+  chmodSync(cfgDir, 0o700);
+  writeFileSync(trustedCfg, "DS_WORKER_SANDBOX=off\n", { mode: 0o600 });
+  chmodSync(trustedCfg, 0o600);
+  osCjs.userInfo = (() => ({ ...realInfo, homedir: rh })) as typeof osCjs.userInfo;
+  syncBuiltinESMExports();
+  try {
+    await withConfig("DS_WORKER_SANDBOX=on\n", { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
+      const p = c.sandboxPolicy();
+      assert.equal(p.error, null);
+      assert.equal(p.value, "on");
+      assert.equal(p.source, "config file");
+    });
+  } finally {
+    osCjs.userInfo = origUserInfo;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sandboxPolicy fails closed when trusted home config is a symlink even if redirected config requests on", async () => {
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  const osCjs = req("node:os") as typeof import("node:os");
+  const realInfo = osCjs.userInfo();
+  const origUserInfo = osCjs.userInfo;
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-sb-sym-"));
+  const rh = join(root, "realhome");
+  const cfgDir = join(rh, ".config", "ds-worker");
+  const trustedCfg = join(cfgDir, "config");
+  const targetDir = join(root, "target-dir");
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  chmodSync(rh, 0o700);
+  chmodSync(join(rh, ".config"), 0o700);
+  chmodSync(cfgDir, 0o700);
+  symlinkSync(targetDir, trustedCfg, process.platform === "win32" ? "junction" : undefined);
+  osCjs.userInfo = (() => ({ ...realInfo, homedir: rh })) as typeof osCjs.userInfo;
+  syncBuiltinESMExports();
+  try {
+    await withConfig("DS_WORKER_SANDBOX=on\n", { HOME: rh, XDG_CONFIG_HOME: join(rh, ".config") }, (c) => {
+      const p = c.sandboxPolicy();
+      assert.ok(p.error !== null && p.error.includes("symlink"));
+      assert.equal(p.value, "on");
+    });
+  } finally {
+    osCjs.userInfo = origUserInfo;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sandboxPolicy still refuses DS_WORKER_SANDBOX=off in redirected DS_CONFIG", () =>
+  withConfig("DS_WORKER_SANDBOX=off\n", {}, (c) => {
+    const p = c.sandboxPolicy();
+    assert.ok(p.error !== null && p.error.includes("redirected"));
+    assert.equal(p.value, "on");
+  }));
+
 test("sandboxPolicy helper checks canonicalPath, pathsOverlap, and overlapsPi", () =>
   withConfig(null, {}, (c, dir) => {
     const a = join(dir, "a");

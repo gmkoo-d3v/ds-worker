@@ -1,10 +1,11 @@
 import "./isolated-env.mts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  FIXED_LINUX_SYSTEM_READ_ROOTS,
   ToolchainRefusalError,
   buildBwrapSandboxCommand,
   buildSanitizedPath,
@@ -41,6 +42,101 @@ test("all 3 v3 Seatbelt profiles load with 6-stage order and no blanket file-rea
     const stage6Idx = text.indexOf('(deny file-read* (subpath "/usr/local/etc")');
     assert.ok(denyStateIdx > 0 && stage4Idx > denyStateIdx && stage6Idx > stage4Idx, `${kind} stage ordering`);
   }
+});
+
+type LocalHomeFixture = {
+  root: string;
+  localDir: string;
+  localBin: string;
+  localLib: string;
+  localNode: string;
+  evilNode: string;
+  optNode: string;
+  optNodeDir: string;
+  optNodeBin: string;
+};
+
+async function withLocalHomeFixture(fn: (f: LocalHomeFixture) => void): Promise<void> {
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  const osCjs = req("node:os") as typeof import("node:os");
+  const realInfo = osCjs.userInfo();
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-unit-local-root-")));
+  const fakeHome = join(root, "home");
+  const localDir = join(fakeHome, ".local");
+  const localBin = join(localDir, "bin");
+  const localLib = join(localDir, "lib");
+  const shareBin = join(localDir, "share", "evil", "bin");
+  const optNodeDir = join(localDir, "opt", "node");
+  const optNodeBin = join(optNodeDir, "bin");
+  mkdirSync(localBin, { recursive: true });
+  mkdirSync(localLib, { recursive: true });
+  mkdirSync(shareBin, { recursive: true });
+  mkdirSync(optNodeBin, { recursive: true });
+  mkdirSync(join(optNodeDir, "lib"), { recursive: true });
+  mkdirSync(join(localDir, "state", "ds-worker"), { recursive: true });
+  writeFileSync(join(localDir, "share", "secret.txt"), "secret\n");
+  const localNode = join(localBin, "node");
+  const evilNode = join(shareBin, "node");
+  const optNode = join(optNodeBin, "node");
+  for (const p of [localNode, evilNode, optNode]) {
+    writeFileSync(p, "#!/bin/sh\n");
+    chmodSync(p, 0o755);
+  }
+  const origUserInfo = osCjs.userInfo;
+  osCjs.userInfo = (() => ({ ...realInfo, homedir: fakeHome })) as typeof osCjs.userInfo;
+  syncBuiltinESMExports();
+  try {
+    fn({ root, localDir, localBin, localLib, localNode, evilNode, optNode, optNodeDir, optNodeBin });
+  } finally {
+    osCjs.userInfo = origUserInfo;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("deriveToolchains keeps ~/.local/bin narrow under default ~/.local/state stateDir", async () => {
+  await withLocalHomeFixture(({ localDir, localBin, localNode }) => {
+    const defaultState = join(localDir, "state", "ds-worker");
+    const defaultTc = deriveToolchains({ stateDir: defaultState, execPath: localNode, envPath: "/usr/bin:/bin", platform: "linux" });
+    assert.deepEqual(defaultTc.extraRoots, [localBin]);
+  });
+});
+
+test("deriveToolchains keeps ~/.local/bin narrow under external stateDir without exposing ~/.local/share", async () => {
+  await withLocalHomeFixture(({ root, localDir, localBin, localNode }) => {
+    const externalState = join(root, "external-state");
+    mkdirSync(externalState, { recursive: true });
+    const externalTc = deriveToolchains({ stateDir: externalState, execPath: localNode, envPath: "/usr/bin:/bin", platform: "linux" });
+    assert.deepEqual(externalTc.extraRoots, [localBin]);
+    assert.equal(externalTc.extraRoots.some((r) => r.includes(join(localDir, "share"))), false);
+  });
+});
+
+test("deriveToolchains follows symlinked ~/.local/bin/node to ~/.local/opt/node/bin/node", async () => {
+  await withLocalHomeFixture(({ root, localBin, optNode, optNodeDir, optNodeBin }) => {
+    const externalState = join(root, "external-state");
+    mkdirSync(externalState, { recursive: true });
+    const symlinkBin = join(localBin, "symnode");
+    if (process.platform === "win32") {
+      symlinkSync(optNodeBin, symlinkBin, "junction");
+    } else {
+      symlinkSync(optNode, symlinkBin);
+    }
+    const symlinkTc = deriveToolchains({ stateDir: externalState, execPath: symlinkBin, envPath: "/usr/bin:/bin", platform: "linux" });
+    assert.deepEqual(symlinkTc.extraRoots, [optNodeDir]);
+  });
+});
+
+test("deriveToolchains refuses a binary inside ~/.local/share/evil/bin/node", async () => {
+  await withLocalHomeFixture(({ root, evilNode }) => {
+    const externalState = join(root, "external-state");
+    mkdirSync(externalState, { recursive: true });
+    assert.throws(
+      () => deriveToolchains({ stateDir: externalState, execPath: evilNode, envPath: "/usr/bin:/bin", platform: "linux" }),
+      ToolchainRefusalError,
+    );
+  });
 });
 
 test("deriveToolchains short-circuits fixed system roots and rejects broad/sensitive ancestors", { skip: process.platform === "win32" }, () => {
@@ -179,6 +275,8 @@ test("deriveToolchains short-circuits fixed system roots and rejects broad/sensi
 });
 
 test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandboxCommand, launchRefusal, and path safety", { skip: process.platform === "win32" }, () => {
+  assert.ok(FIXED_LINUX_SYSTEM_READ_ROOTS.includes("/lib32"));
+  assert.ok(FIXED_LINUX_SYSTEM_READ_ROOTS.includes("/libx32"));
   assert.equal(sandboxBackendForPlatform("darwin"), "seatbelt");
   assert.equal(sandboxBackendForPlatform("linux"), "bwrap");
   assert.equal(sandboxBackendForPlatform("win32"), "none");
@@ -271,7 +369,7 @@ test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandbo
       assert.ok(reader.command.includes("--unshare-pid"));
       assert.ok(reader.command.includes("--unshare-net"));
       assert.ok(reader.command.includes("--clearenv"));
-      const remountIdx = reader.command.indexOf("--remount-ro");
+      const remountIdx = reader.command.lastIndexOf("--remount-ro");
       assert.ok(remountIdx > 0 && reader.command[remountIdx + 1] === "/");
       const workBindIdx = reader.command.lastIndexOf(workDir);
       assert.ok(workBindIdx > 0);
@@ -281,13 +379,21 @@ test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandbo
       assert.ok(reader.command.indexOf("--ro-bind") < remountIdx);
       assert.ok((reader.env.PATH ?? "").includes(`${optNode}/bin`));
       assert.equal((reader.env.PATH ?? "").includes(localBin), false);
+      if (process.platform === "linux") {
+        const readerStr = reader.command.join(" ");
+        for (const maskPath of ["/usr/local/etc", "/usr/local/var"]) {
+          if (lstatSync(maskPath, { throwIfNoEntry: false })?.isDirectory()) {
+            assert.ok(readerStr.includes(`--tmpfs ${maskPath} --remount-ro ${maskPath}`), maskPath);
+          }
+        }
+      }
 
       const worker = buildBwrapSandboxCommand(["/bin/bash", "/dev/fd/3"], { ...common, kind: "worker" });
       const workerStr = worker.command.join(" ");
       assert.ok(workerStr.includes(`--bind ${workDir} ${workDir}`));
       assert.ok(workerStr.includes(`--bind ${tmpDir} ${tmpDir}`));
-      assert.ok(workerStr.includes(`--bind ${fakeHome} ${fakeHome}`));
-      assert.ok(worker.command.lastIndexOf("--bind") < worker.command.indexOf("--remount-ro"));
+      assert.ok(workerStr.includes(`--ro-bind ${fakeHome} ${fakeHome}`));
+      assert.ok(worker.command.lastIndexOf("--bind") < worker.command.lastIndexOf("--remount-ro"));
 
       const helper = buildBwrapSandboxCommand(["/usr/bin/node", "/opt/h.mjs"], { ...common, kind: "helper", cwd: runDir, jsonStatusFd: 4 });
       const helperStr = helper.command.join(" ");

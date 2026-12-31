@@ -13,6 +13,8 @@ export const FIXED_LINUX_SYSTEM_READ_ROOTS = [
     "/sbin",
     "/lib",
     "/lib64",
+    "/lib32",
+    "/libx32",
     "/etc",
 ];
 export function sandboxBackendForPlatform(platform = process.platform) {
@@ -203,16 +205,30 @@ function isForbiddenBroadOrSensitiveRoot(root, stateDir, activeConfigPath) {
         broad.add(b);
         broad.add(safeRealpath(b));
     }
-    if (home !== "")
+    if (home !== "") {
         broad.add(home);
-    if (homeCan !== "")
+        broad.add(join(home, ".local"));
+        broad.add(safeRealpath(join(home, ".local")));
+    }
+    if (homeCan !== "") {
         broad.add(homeCan);
+        broad.add(join(homeCan, ".local"));
+        broad.add(safeRealpath(join(homeCan, ".local")));
+    }
     const normRoot = safeRealpath(root);
     for (const b of broad) {
         if (normRoot === b || isStrictOrEqualAncestor(normRoot, b))
             return true;
     }
     const sensitive = [...SYSTEM_DENY_ROOTS, ...userSecretDenyPaths()];
+    if (home !== "") {
+        sensitive.push(join(home, ".local", "share"));
+        sensitive.push(safeRealpath(join(home, ".local", "share")));
+    }
+    if (homeCan !== "") {
+        sensitive.push(join(homeCan, ".local", "share"));
+        sensitive.push(safeRealpath(join(homeCan, ".local", "share")));
+    }
     if (activeConfigPath && activeConfigPath !== "")
         sensitive.push(safeRealpath(activeConfigPath));
     if (stateDir !== "")
@@ -241,6 +257,17 @@ export function deriveToolchains(opts) {
     }
     const rawRoots = new Set();
     const nmMarker = `${sep}lib${sep}node_modules${sep}`;
+    const localRoots = new Set();
+    const home = realHome();
+    const homeCan = home === "" ? "" : safeRealpath(home);
+    if (home !== "") {
+        localRoots.add(foldPath(join(home, ".local")));
+        localRoots.add(foldPath(safeRealpath(join(home, ".local"))));
+    }
+    if (homeCan !== "") {
+        localRoots.add(foldPath(join(homeCan, ".local")));
+        localRoots.add(foldPath(safeRealpath(join(homeCan, ".local"))));
+    }
     for (const bin of resolvedBins) {
         const realBin = safeRealpath(bin);
         if (isInsideFixedRoots(bin, platform) && isInsideFixedRoots(realBin, platform)) {
@@ -258,7 +285,9 @@ export function deriveToolchains(opts) {
             }
             else if (startDir.endsWith(`${sep}bin`)) {
                 const parent = dirname(startDir);
-                if (existsSync(join(parent, "lib")))
+                const parentReal = safeRealpath(parent);
+                const isUserLocalRoot = localRoots.has(foldPath(parent)) || localRoots.has(foldPath(parentReal));
+                if (!isUserLocalRoot && existsSync(join(parent, "lib")))
                     picked = parent;
                 else
                     picked = startDir;
@@ -471,7 +500,20 @@ export function buildBwrapSandboxCommand(command, opts) {
         args.push("--json-status-fd", String(opts.jsonStatusFd));
     }
     args.push("--ro-bind", "/usr", "/usr");
-    for (const sysPath of ["/bin", "/sbin", "/lib", "/lib64"]) {
+    if (process.platform === "linux") {
+        for (const maskPath of ["/usr/local/etc", "/usr/local/var"]) {
+            try {
+                if (lstatSync(maskPath).isDirectory()) {
+                    args.push("--tmpfs", maskPath, "--remount-ro", maskPath);
+                }
+            }
+            catch { }
+        }
+    }
+    const sysPaths = process.platform === "linux"
+        ? ["/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32"]
+        : ["/bin", "/sbin", "/lib", "/lib64"];
+    for (const sysPath of sysPaths) {
         if (process.platform === "linux") {
             try {
                 const st = lstatSync(sysPath);
@@ -502,7 +544,7 @@ export function buildBwrapSandboxCommand(command, opts) {
     else if (opts.kind === "worker") {
         args.push("--bind", workReal, workReal);
         args.push("--bind", tmpReal, tmpReal);
-        args.push("--bind", fakeHomeReal, fakeHomeReal);
+        args.push("--ro-bind", fakeHomeReal, fakeHomeReal);
     }
     else {
         args.push("--bind", runReal, runReal);
