@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { join, sep } from "node:path";
 import { alive, inspectLock, isProcessAliveNonZombie, lock, LockHeldError, parsePid, parseTimestampedRunRole, readLifecycle } from "./apply.mjs";
 import { readProcessInfo } from "./detach-process.mjs";
@@ -583,6 +583,15 @@ function lockBusyMessage(stateDir, key, what) {
     }
     return null;
 }
+function toWin32LongPath(p) {
+    if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\"))
+        return p;
+    if (p.startsWith("\\\\"))
+        return `\\\\?\\UNC\\${p.slice(2)}`;
+    if (p.length >= 3 && p[1] === ":" && p[2] === "\\")
+        return `\\\\?\\${p}`;
+    return p;
+}
 export function runGc(stateDir, opts) {
     const result = {
         dry_run: opts.dryRun,
@@ -769,33 +778,102 @@ export function runGc(stateDir, opts) {
             }
         }
     }
-    // Clean expired dead-holder lock leftovers
     const locksDir = join(stateDir, "locks");
+    const locksDirLong = toWin32LongPath(locksDir);
     let lockEntries = [];
     try {
-        if (lstatSync(locksDir).isDirectory())
-            lockEntries = readdirSync(locksDir).sort();
+        if (lstatSync(locksDirLong).isDirectory())
+            lockEntries = readdirSync(locksDirLong).sort();
     }
     catch {
         lockEntries = [];
     }
     const lockGraceMs = Math.max(opts.olderThanMs, LOCK_MIN_GRACE_MS);
+    const newStageRe = /^\.new-([1-9]\d*)-[a-f0-9]+$/;
+    const releaseStageRe = /^(?:[a-f0-9]{64}(?:\.break)?)?\.release-([1-9]\d*)-[a-f0-9]+$/;
     for (const name of lockEntries) {
         if (!name.startsWith(".new-") && !name.startsWith(".stale-") && !name.includes(".release-") && !name.includes(".break"))
             continue;
         const full = join(locksDir, name);
+        const fullLong = toWin32LongPath(full);
         let stat;
         try {
-            stat = lstatSync(full);
+            stat = lstatSync(fullLong);
         }
         catch {
             continue;
         }
         if (stat.isSymbolicLink() || !stat.isDirectory())
             continue;
+        const newMatch = newStageRe.exec(name);
+        const relMatch = releaseStageRe.exec(name);
+        const pid = lockHolderPid(fullLong);
+        if (pid === null && (newMatch !== null || relMatch !== null)) {
+            const namePid = parsePid((newMatch ?? relMatch)[1]);
+            const ageMs = now - stat.mtimeMs;
+            const eligible = newMatch !== null
+                ? (namePid !== null && !isProcessAliveNonZombie(namePid) && ageMs >= opts.olderThanMs)
+                : ((namePid !== null && !isProcessAliveNonZombie(namePid) && ageMs >= opts.olderThanMs) || ageMs >= Math.max(opts.olderThanMs, 5_000));
+            if (!eligible) {
+                result.kept.push({ name, kind: "lock", action: "keep", reason: "lock holder still alive", path: full });
+                continue;
+            }
+            let inner;
+            try {
+                inner = readdirSync(fullLong);
+            }
+            catch {
+                result.kept.push({ name, kind: "lock", action: "keep", reason: "unreadable/invalid lock pid", path: full });
+                continue;
+            }
+            const validEmpty = inner.length === 0 || (inner.length === 1 && inner[0] === "pid");
+            let zeroPid = false;
+            if (validEmpty && inner.length === 1) {
+                try {
+                    const pSt = lstatSync(toWin32LongPath(join(full, "pid")));
+                    zeroPid = !pSt.isSymbolicLink() && pSt.isFile() && pSt.size === 0;
+                }
+                catch {
+                    zeroPid = false;
+                }
+            }
+            if (!validEmpty || (inner.length === 1 && !zeroPid)) {
+                result.kept.push({ name, kind: "lock", action: "keep", reason: "unreadable/invalid lock pid", path: full });
+                continue;
+            }
+            if (opts.dryRun) {
+                result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned empty lock artifact", path: full });
+                continue;
+            }
+            try {
+                if (inner.length === 1) {
+                    const pidLong = toWin32LongPath(join(full, "pid"));
+                    try {
+                        const pSt = lstatSync(pidLong);
+                        if (!pSt.isSymbolicLink() && pSt.isFile() && pSt.size === 0)
+                            unlinkSync(pidLong);
+                    }
+                    catch (e) {
+                        if (!absent(e))
+                            throw e;
+                    }
+                }
+                rmdirSync(fullLong);
+                result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned empty lock artifact", path: full });
+            }
+            catch (error) {
+                const code = error?.code;
+                if (code === "ENOTEMPTY") {
+                    result.kept.push({ name, kind: "lock", action: "keep", reason: "unreadable/invalid lock pid", path: full });
+                }
+                else if (!absent(error)) {
+                    result.errors.push({ name, kind: "lock", action: "error", reason: `could not remove ${full}: ${error instanceof Error ? error.message : String(error)}`, path: full });
+                }
+            }
+            continue;
+        }
         if (now - stat.mtimeMs < lockGraceMs)
             continue;
-        const pid = lockHolderPid(full);
         if (pid === null || isProcessAliveNonZombie(pid)) {
             result.kept.push({
                 name,
@@ -816,6 +894,108 @@ export function runGc(stateDir, opts) {
         }
         else {
             result.deleted.push({ name, kind: "lock", action: "delete", reason: "expired dead-holder lock leftover", path: full });
+        }
+    }
+    const epochInitRe = /^\.lock-epochs-init-([1-9]\d*)-[a-f0-9]+$/;
+    const stateDirLong = toWin32LongPath(stateDir);
+    let stateEntries = [];
+    try {
+        if (lstatSync(stateDirLong).isDirectory())
+            stateEntries = readdirSync(stateDirLong).sort();
+    }
+    catch {
+        stateEntries = [];
+    }
+    for (const name of stateEntries) {
+        const m = epochInitRe.exec(name);
+        if (m === null)
+            continue;
+        const namePid = parsePid(m[1]);
+        const full = join(stateDir, name);
+        const fullLong = toWin32LongPath(full);
+        let stat;
+        try {
+            stat = lstatSync(fullLong);
+        }
+        catch {
+            continue;
+        }
+        if (stat.isSymbolicLink())
+            continue;
+        const ageMs = now - stat.mtimeMs;
+        const eligible = (namePid !== null && !isProcessAliveNonZombie(namePid) && ageMs >= opts.olderThanMs)
+            || ageMs >= Math.max(opts.olderThanMs, 60_000);
+        if (!eligible)
+            continue;
+        if (stat.isFile()) {
+            if (opts.dryRun) {
+                result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned lock-epochs init artifact", path: full });
+                continue;
+            }
+            try {
+                unlinkSync(fullLong);
+                result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned lock-epochs init artifact", path: full });
+            }
+            catch (error) {
+                if (!absent(error)) {
+                    result.errors.push({ name, kind: "lock", action: "error", reason: `could not remove ${full}: ${error instanceof Error ? error.message : String(error)}`, path: full });
+                }
+            }
+            continue;
+        }
+        if (!stat.isDirectory())
+            continue;
+        let inner;
+        try {
+            inner = readdirSync(fullLong);
+        }
+        catch {
+            result.kept.push({ name, kind: "lock", action: "keep", reason: "unexpected entries in lock-epochs init dir", path: full });
+            continue;
+        }
+        const validShape = inner.length === 0 || (inner.length === 1 && inner[0] === "table.bin");
+        let validTable = false;
+        if (validShape && inner.length === 1) {
+            try {
+                const tSt = lstatSync(toWin32LongPath(join(full, "table.bin")));
+                validTable = !tSt.isSymbolicLink() && tSt.isFile() && tSt.size <= 32_768;
+            }
+            catch {
+                validTable = false;
+            }
+        }
+        if (!validShape || (inner.length === 1 && !validTable)) {
+            result.kept.push({ name, kind: "lock", action: "keep", reason: "unexpected entries in lock-epochs init dir", path: full });
+            continue;
+        }
+        if (opts.dryRun) {
+            result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned lock-epochs init artifact", path: full });
+            continue;
+        }
+        try {
+            if (inner.length === 1) {
+                const tableLong = toWin32LongPath(join(full, "table.bin"));
+                try {
+                    const tSt = lstatSync(tableLong);
+                    if (!tSt.isSymbolicLink() && tSt.isFile() && tSt.size <= 32_768)
+                        unlinkSync(tableLong);
+                }
+                catch (e) {
+                    if (!absent(e))
+                        throw e;
+                }
+            }
+            rmdirSync(fullLong);
+            result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned lock-epochs init artifact", path: full });
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code === "ENOTEMPTY") {
+                result.kept.push({ name, kind: "lock", action: "keep", reason: "unexpected entries in lock-epochs init dir", path: full });
+            }
+            else if (!absent(error)) {
+                result.errors.push({ name, kind: "lock", action: "error", reason: `could not remove ${full}: ${error instanceof Error ? error.message : String(error)}`, path: full });
+            }
         }
     }
     return result;

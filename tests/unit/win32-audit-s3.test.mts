@@ -1,6 +1,7 @@
 import "./isolated-env.mts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -786,7 +787,8 @@ test("R9 (win32): 1-step renameSync lock with 8KB lock-epochs.bin enforces mutua
       mkdirSync(stateDir, { recursive: true });
       const key = `key-${targetLen}`;
       const locksDir = join(stateDir, "locks");
-      const epochPath = join(stateDir, "lock-epochs.bin");
+      const epochDir = join(stateDir, "lock-epochs.d");
+      const epochPath = join(epochDir, "table.bin");
       const probeUnlock = lock(stateDir, key, "probe", [], "worker");
       const [lockName] = readdirSync(locksDir);
       assert.ok(lockName);
@@ -795,7 +797,7 @@ test("R9 (win32): 1-step renameSync lock with 8KB lock-epochs.bin enforces mutua
       const assertNoResidue = () => {
         assert.deepEqual(readdirSync(locksDir), []);
         assert.equal(existsSync(join(stateDir, "lock-epochs")), false);
-        assert.equal(statSync(epochPath).size, 8192);
+        assert.equal(statSync(epochPath).size, 32768);
         const stateEntries = readdirSync(stateDir).filter((n) => n.startsWith(".lock-epochs-init-") || n.endsWith(".epoch"));
         assert.deepEqual(stateEntries, []);
       };
@@ -813,7 +815,7 @@ test("R9 (win32): 1-step renameSync lock with 8KB lock-epochs.bin enforces mutua
         assert.throws(() => lock(stateDir, key, "dir-epoch", [], "worker"));
         assert.deepEqual(readdirSync(locksDir), []);
       } finally {
-        rmSync(epochPath, { recursive: true, force: true });
+        rmSync(epochDir, { recursive: true, force: true });
       }
       const uReinit = lock(stateDir, key, "reinit", [], "worker");
       uReinit();
@@ -947,7 +949,7 @@ test("R9 (win32): 1-step renameSync lock with 8KB lock-epochs.bin enforces mutua
         let succPid = "";
         let rmdirHits = 0;
         fsCjs.writeSync = ((...wsArgs: unknown[]) => {
-          if (wsArgs[3] === 8) throw primaryErr;
+          if (wsArgs[3] === 16) throw primaryErr;
           return Reflect.apply(origWriteSync, fsCjs, wsArgs);
         }) as typeof origWriteSync;
         fsCjs.rmdirSync = ((...rmArgs: Parameters<typeof origRmdir>) => {
@@ -1124,6 +1126,298 @@ test("R9 (win32): 1-step renameSync lock with 8KB lock-epochs.bin enforces mutua
         }
         runGc(stateDir, { olderThanMs: 0, dryRun: false, includeUnapplied: true });
         assertNoResidue();
+      }
+    }
+  } finally {
+    restoreFs();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R10 (win32): owner-read rollback retries, validated 32KB lock-epochs.d/table.bin, 4-way keyed buckets, and conservative GC", { skip: process.platform !== "win32" }, () => {
+  const req = createRequire(import.meta.url);
+  const fsCjs = req("node:fs") as typeof import("node:fs");
+  const origWrite = fsCjs.writeFileSync;
+  const origWriteSync = fsCjs.writeSync;
+  const origRename = fsCjs.renameSync;
+  const origLstat = fsCjs.lstatSync;
+  const origRmdir = fsCjs.rmdirSync;
+  const base = mkdtempSync(join(tmpdir(), "ds-r10-lock-"));
+  const restoreFs = () => {
+    fsCjs.writeFileSync = origWrite;
+    fsCjs.writeSync = origWriteSync;
+    fsCjs.renameSync = origRename;
+    (fsCjs as unknown as { lstatSync: typeof origLstat }).lstatSync = origLstat;
+    fsCjs.rmdirSync = origRmdir;
+    syncBuiltinESMExports();
+  };
+  const bucketOf = (k: string): number => {
+    const h = createHash("sha256").update(k).digest("hex");
+    return createHash("sha256").update(h).digest().readUInt16BE(0) & 511;
+  };
+  const keyA = "r10-key-0";
+  const bucketA = bucketOf(keyA);
+  let keyB = "";
+  for (let i = 1; i < 5000; i += 1) {
+    const cand = `r10-key-${i}`;
+    if (bucketOf(cand) === bucketA) {
+      keyB = cand;
+      break;
+    }
+  }
+  assert.ok(keyB !== "");
+  try {
+    for (const targetLen of [120, 260]) {
+      let stateDir = join(base, `st-${targetLen}`);
+      while (stateDir.length < targetLen) {
+        const rem = targetLen - stateDir.length - 1;
+        stateDir = join(stateDir, "k".repeat(Math.min(20, Math.max(1, rem))));
+      }
+      mkdirSync(stateDir, { recursive: true });
+      const locksDir = join(stateDir, "locks");
+      const epochDir = join(stateDir, "lock-epochs.d");
+      const tablePath = join(epochDir, "table.bin");
+      const key = `k-${targetLen}`;
+      const lockName = createHash("sha256").update(key).digest("hex");
+      const lockDir = join(locksDir, lockName);
+
+      {
+        const enospc = Object.assign(new Error("init-enospc"), { code: "ENOSPC" }) as NodeJS.ErrnoException;
+        let injected = false;
+        fsCjs.writeFileSync = ((...wArgs: Parameters<typeof origWrite>) => {
+          if (!injected && String(wArgs[0]).includes(".lock-epochs-init-") && String(wArgs[0]).endsWith("table.bin")) {
+            injected = true;
+            throw enospc;
+          }
+          return Reflect.apply(origWrite, fsCjs, wArgs);
+        }) as typeof origWrite;
+        syncBuiltinESMExports();
+        try {
+          assert.throws(() => lock(stateDir, key, "init-fail", [], "worker"), (e) => e === enospc);
+        } finally {
+          restoreFs();
+        }
+        assert.equal(injected, true);
+        assert.equal(existsSync(epochDir), false);
+        assert.deepEqual(readdirSync(stateDir).filter((n) => n.startsWith(".lock-epochs-init-")), []);
+        const u = lock(stateDir, key, "init-ok", [], "worker");
+        u();
+        assert.equal(statSync(tablePath).size, 32768);
+      }
+
+      {
+        const invalidCases: Array<{ label: string; setup: () => void; cleanup: () => void; checkSize?: number }> = [
+          {
+            label: "readonly-table",
+            setup: () => chmodSync(tablePath, 0o444),
+            cleanup: () => chmodSync(tablePath, 0o600),
+          },
+          {
+            label: "dir-at-table",
+            setup: () => { rmSync(tablePath, { force: true }); mkdirSync(tablePath); },
+            cleanup: () => { rmSync(tablePath, { recursive: true, force: true }); writeFileSync(tablePath, Buffer.alloc(32768)); },
+          },
+          {
+            label: "size-0",
+            setup: () => writeFileSync(tablePath, Buffer.alloc(0)),
+            cleanup: () => writeFileSync(tablePath, Buffer.alloc(32768)),
+            checkSize: 0,
+          },
+          {
+            label: "size-4096",
+            setup: () => writeFileSync(tablePath, Buffer.alloc(4096)),
+            cleanup: () => writeFileSync(tablePath, Buffer.alloc(32768)),
+            checkSize: 4096,
+          },
+          {
+            label: "size-32769",
+            setup: () => writeFileSync(tablePath, Buffer.alloc(32769)),
+            cleanup: () => writeFileSync(tablePath, Buffer.alloc(32768)),
+            checkSize: 32769,
+          },
+          {
+            label: "empty-epoch-dir",
+            setup: () => rmSync(tablePath, { force: true }),
+            cleanup: () => writeFileSync(tablePath, Buffer.alloc(32768)),
+          },
+          {
+            label: "file-at-epoch-dir",
+            setup: () => { rmSync(epochDir, { recursive: true, force: true }); writeFileSync(epochDir, "x"); },
+            cleanup: () => { rmSync(epochDir, { force: true }); mkdirSync(epochDir); writeFileSync(tablePath, Buffer.alloc(32768)); },
+          },
+        ];
+        for (const ic of invalidCases) {
+          ic.setup();
+          let publishedCount = 0;
+          fsCjs.renameSync = ((...rArgs: Parameters<typeof origRename>) => {
+            if (String(rArgs[1]).endsWith(lockName)) publishedCount += 1;
+            return Reflect.apply(origRename, fsCjs, rArgs);
+          }) as typeof origRename;
+          syncBuiltinESMExports();
+          try {
+            assert.throws(() => lock(stateDir, key, ic.label, [], "worker"));
+            assert.equal(publishedCount, 0, ic.label);
+            assert.deepEqual(readdirSync(locksDir), [], ic.label);
+            if (ic.checkSize !== undefined) assert.equal(statSync(tablePath).size, ic.checkSize, ic.label);
+          } finally {
+            restoreFs();
+            ic.cleanup();
+          }
+        }
+      }
+
+      {
+        const primaryErr = Object.assign(new Error("r1001-epoch"), { code: "ENOSPC" }) as NodeJS.ErrnoException;
+        const statErr = Object.assign(new Error("r1001-lstat"), { code: "EIO" }) as NodeJS.ErrnoException;
+        let lstatFailsLeft = 1;
+        const warnings: string[] = [];
+        let writeHit = false;
+        fsCjs.writeSync = ((...wsArgs: unknown[]) => {
+          if (!writeHit && wsArgs[3] === 16) {
+            writeHit = true;
+            throw primaryErr;
+          }
+          return Reflect.apply(origWriteSync, fsCjs, wsArgs);
+        }) as typeof origWriteSync;
+        (fsCjs as unknown as { lstatSync: typeof origLstat }).lstatSync = ((...lArgs: Parameters<typeof origLstat>) => {
+          if (writeHit && lstatFailsLeft > 0 && String(lArgs[0]).endsWith(lockName)) {
+            lstatFailsLeft -= 1;
+            throw statErr;
+          }
+          return Reflect.apply(origLstat, fsCjs, lArgs);
+        }) as typeof origLstat;
+        syncBuiltinESMExports();
+        let seen: unknown;
+        try {
+          lock(stateDir, key, "r1001-transient", warnings, "worker");
+        } catch (e) {
+          seen = e;
+        } finally {
+          restoreFs();
+        }
+        assert.strictEqual(seen, primaryErr);
+        assert.equal((seen as { rollbackError?: unknown }).rollbackError, undefined);
+        assert.deepEqual(warnings, []);
+        assert.deepEqual(readdirSync(locksDir), []);
+      }
+
+      {
+        const primaryErr = Object.assign(new Error("r1001-persist"), { code: "ENOSPC" }) as NodeJS.ErrnoException;
+        const statErr = Object.assign(new Error("r1001-lstat-persist"), { code: "EIO" }) as NodeJS.ErrnoException;
+        const warnings: string[] = [];
+        let writeHit = false;
+        let detachCalls = 0;
+        fsCjs.writeSync = ((...wsArgs: unknown[]) => {
+          if (!writeHit && wsArgs[3] === 16) {
+            writeHit = true;
+            throw primaryErr;
+          }
+          return Reflect.apply(origWriteSync, fsCjs, wsArgs);
+        }) as typeof origWriteSync;
+        (fsCjs as unknown as { lstatSync: typeof origLstat }).lstatSync = ((...lArgs: Parameters<typeof origLstat>) => {
+          if (writeHit && String(lArgs[0]).endsWith(lockName)) throw statErr;
+          return Reflect.apply(origLstat, fsCjs, lArgs);
+        }) as typeof origLstat;
+        fsCjs.renameSync = ((...rArgs: Parameters<typeof origRename>) => {
+          if (writeHit && String(rArgs[1]).includes(".release-")) detachCalls += 1;
+          return Reflect.apply(origRename, fsCjs, rArgs);
+        }) as typeof origRename;
+        syncBuiltinESMExports();
+        let seen: unknown;
+        try {
+          lock(stateDir, key, "r1001-persistent", warnings, "worker");
+        } catch (e) {
+          seen = e;
+        } finally {
+          restoreFs();
+        }
+        assert.strictEqual(seen, primaryErr);
+        assert.strictEqual((seen as { rollbackError?: unknown }).rollbackError, statErr);
+        assert.equal(detachCalls, 0);
+        assert.ok(warnings.length > 0);
+        rmSync(lockDir, { recursive: true, force: true });
+        assert.deepEqual(readdirSync(locksDir), []);
+      }
+
+      {
+        const lockA = createHash("sha256").update(keyA).digest("hex");
+        for (const code of ["EPERM", "EBUSY", "EACCES", "EIO"]) {
+          const fault = Object.assign(new Error(`r1004-${code}`), { code }) as NodeJS.ErrnoException;
+          let bumpedB = false;
+          fsCjs.renameSync = ((...rArgs: Parameters<typeof origRename>) => {
+            if (String(rArgs[1]).endsWith(lockA)) {
+              if (!bumpedB) {
+                bumpedB = true;
+                const saved = fsCjs.renameSync;
+                fsCjs.renameSync = origRename;
+                syncBuiltinESMExports();
+                const uB = lock(stateDir, keyB, "same-bucket-other", [], "worker");
+                uB();
+                fsCjs.renameSync = saved;
+                syncBuiltinESMExports();
+              }
+              throw fault;
+            }
+            return Reflect.apply(origRename, fsCjs, rArgs);
+          }) as typeof origRename;
+          syncBuiltinESMExports();
+          let seen: unknown;
+          try {
+            lock(stateDir, keyA, "r1004-a", [], "worker");
+          } catch (e) {
+            seen = e;
+          } finally {
+            restoreFs();
+          }
+          assert.strictEqual(seen, fault, `same-bucket ${code}`);
+        }
+      }
+
+      {
+        const old = new Date(Date.now() - 120_000);
+        const deadNewEmpty = join(locksDir, ".new-99999999-aabbcc");
+        const deadNewZero = join(locksDir, ".new-99999999-ddeeff");
+        const deadRelEmpty = join(locksDir, `${lockName}.release-99999999-112233`);
+        const keepNew = join(locksDir, ".new-99999999-445566");
+        const liveNew = join(locksDir, `.new-${process.pid}-778899`);
+        for (const d of [deadNewEmpty, deadNewZero, deadRelEmpty, keepNew, liveNew]) mkdirSync(d, { recursive: true });
+        writeFileSync(join(deadNewZero, "pid"), "");
+        writeFileSync(join(keepNew, "keep.txt"), "stay");
+        for (const d of [deadNewEmpty, deadNewZero, deadRelEmpty, keepNew]) utimesSync(d, old, old);
+        const dry = runGc(stateDir, { olderThanMs: 0, dryRun: true, includeUnapplied: true });
+        const dryDel = new Set(dry.deleted.map((e) => e.name));
+        assert.equal(dryDel.has(".new-99999999-aabbcc"), true);
+        assert.equal(dryDel.has(".new-99999999-ddeeff"), true);
+        assert.equal(dryDel.has(`${lockName}.release-99999999-112233`), true);
+        const real = runGc(stateDir, { olderThanMs: 0, dryRun: false, includeUnapplied: true });
+        assert.equal(real.errors.length, 0);
+        assert.equal(existsSync(deadNewEmpty), false);
+        assert.equal(existsSync(deadNewZero), false);
+        assert.equal(existsSync(deadRelEmpty), false);
+        assert.equal(existsSync(join(keepNew, "keep.txt")), true);
+        assert.equal(existsSync(liveNew), true);
+        rmSync(keepNew, { recursive: true, force: true });
+        rmSync(liveNew, { recursive: true, force: true });
+      }
+
+      {
+        const old = new Date(Date.now() - 120_000);
+        const deadInit = join(stateDir, ".lock-epochs-init-99999999-aa11bb22");
+        const keepInit = join(stateDir, ".lock-epochs-init-99999999-cc33dd44");
+        mkdirSync(deadInit, { recursive: true });
+        writeFileSync(join(deadInit, "table.bin"), Buffer.alloc(32768));
+        mkdirSync(keepInit, { recursive: true });
+        writeFileSync(join(keepInit, "keep.txt"), "stay");
+        utimesSync(deadInit, old, old);
+        utimesSync(keepInit, old, old);
+        const dry = runGc(stateDir, { olderThanMs: 0, dryRun: true, includeUnapplied: true });
+        assert.equal(dry.deleted.some((e) => e.name === ".lock-epochs-init-99999999-aa11bb22"), true);
+        const real = runGc(stateDir, { olderThanMs: 0, dryRun: false, includeUnapplied: true });
+        assert.equal(real.errors.length, 0);
+        assert.equal(existsSync(deadInit), false);
+        assert.equal(existsSync(join(keepInit, "keep.txt")), true);
+        assert.equal(statSync(tablePath).size, 32768);
+        rmSync(keepInit, { recursive: true, force: true });
       }
     }
   } finally {

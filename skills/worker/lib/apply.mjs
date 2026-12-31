@@ -1802,100 +1802,194 @@ function toWin32LongPath(p) {
         return `\\\\?\\${p}`;
     return p;
 }
-const WIN32_EPOCH_SLOTS = 1024;
-const WIN32_EPOCH_SLOT_BYTES = 8;
-const WIN32_EPOCH_FILE_BYTES = WIN32_EPOCH_SLOTS * WIN32_EPOCH_SLOT_BYTES;
-function win32EpochSlot(at) {
-    return createHash("sha256").update(basename(at)).digest().readUInt16BE(0) & (WIN32_EPOCH_SLOTS - 1);
+const WIN32_EPOCH_BUCKETS = 512;
+const WIN32_EPOCH_WAYS = 4;
+const WIN32_EPOCH_ENTRY_BYTES = 16;
+const WIN32_EPOCH_BUCKET_BYTES = WIN32_EPOCH_WAYS * WIN32_EPOCH_ENTRY_BYTES;
+const WIN32_EPOCH_FILE_BYTES = WIN32_EPOCH_BUCKETS * WIN32_EPOCH_BUCKET_BYTES;
+function win32EpochDirPath(at) {
+    return join(dirname(dirname(at)), "lock-epochs.d");
 }
-function win32EpochFilePath(at) {
-    return join(dirname(dirname(at)), "lock-epochs.bin");
+function win32EpochKeyIdentity(at) {
+    const digest = createHash("sha256").update(basename(at)).digest();
+    const bucket = digest.readUInt16BE(0) & (WIN32_EPOCH_BUCKETS - 1);
+    const keyTag = Buffer.from(digest.subarray(2, 10));
+    if (keyTag.every((b) => b === 0))
+        keyTag[0] = 1;
+    const preferredWay = digest[10] & (WIN32_EPOCH_WAYS - 1);
+    return { bucket, keyTag, preferredWay };
 }
-function openWin32EpochFd(epochPath) {
-    const longPath = toWin32LongPath(epochPath);
+function cleanWin32EpochInitDir(tmpDir, warnings) {
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const tableLong = toWin32LongPath(join(tmpDir, "table.bin"));
+    const dirLong = toWin32LongPath(tmpDir);
+    let lastErr = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
         try {
-            return openSync(longPath, "r+");
+            try {
+                unlinkSync(tableLong);
+            }
+            catch (e) {
+                if (!absent(e))
+                    throw e;
+            }
+            try {
+                rmdirSync(dirLong);
+            }
+            catch (e) {
+                if (!absent(e))
+                    throw e;
+            }
+            return;
         }
         catch (error) {
-            if (error?.code !== "ENOENT")
-                throw error;
+            lastErr = error;
         }
-        const tmpPath = join(dirname(epochPath), `.lock-epochs-init-${process.pid}-${randomBytes(4).toString("hex")}`);
-        const tmpLong = toWin32LongPath(tmpPath);
+        if (attempt + 1 < 5)
+            Atomics.wait(sleepBuf, 0, 0, 20);
+    }
+    const detail = text(lastErr);
+    if (warnings !== undefined)
+        warnings.push(`could not clean up lock-epochs init dir ${tmpDir}: ${detail}`);
+    try {
+        process.stderr.write(`ds-worker: warning: could not clean up lock-epochs init dir ${tmpDir}: ${detail}\n`);
+    }
+    catch { }
+}
+function openWin32EpochFd(epochDir, warnings) {
+    const epochDirLong = toWin32LongPath(epochDir);
+    const tablePath = join(epochDir, "table.bin");
+    const tableLong = toWin32LongPath(tablePath);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        let dirStat;
         try {
-            writeFileSync(tmpLong, Buffer.alloc(WIN32_EPOCH_FILE_BYTES), { mode: 0o600 });
+            dirStat = lstatSync(epochDirLong);
+        }
+        catch (error) {
+            if (!absent(error))
+                throw error;
+            dirStat = null;
+        }
+        if (dirStat !== null) {
+            if (dirStat.isSymbolicLink())
+                throw Object.assign(new Error(`ELOOP: symlink at ${epochDir}`), { code: "ELOOP" });
+            if (!dirStat.isDirectory())
+                throw Object.assign(new Error(`ENOTDIR: not a directory ${epochDir}`), { code: "ENOTDIR" });
+            const tableStat = lstatSync(tableLong);
+            if (tableStat.isSymbolicLink())
+                throw Object.assign(new Error(`ELOOP: symlink at ${tablePath}`), { code: "ELOOP" });
+            if (!tableStat.isFile())
+                throw Object.assign(new Error(`EISDIR: not a regular file ${tablePath}`), { code: "EISDIR" });
+            const fd = openSync(tableLong, "r+");
             try {
-                linkSync(tmpLong, longPath);
+                const fdStat = fstatSync(fd);
+                if (!fdStat.isFile())
+                    throw Object.assign(new Error(`EISDIR: not a regular file ${tablePath}`), { code: "EISDIR" });
+                if (fdStat.size !== WIN32_EPOCH_FILE_BYTES) {
+                    throw Object.assign(new Error(`invalid lock-epochs table size: ${fdStat.size}`), { code: "EINVAL" });
+                }
+                return fd;
             }
-            catch (linkErr) {
-                const code = linkErr?.code;
-                if (code === "EEXIST")
+            catch (error) {
+                try {
+                    closeSync(fd);
+                }
+                catch { }
+                throw error;
+            }
+        }
+        const tmpDir = join(dirname(epochDir), `.lock-epochs-init-${process.pid}-${randomBytes(4).toString("hex")}`);
+        const tmpDirLong = toWin32LongPath(tmpDir);
+        let moved = false;
+        try {
+            mkdirSync(tmpDirLong, { mode: 0o700 });
+            writeFileSync(toWin32LongPath(join(tmpDir, "table.bin")), Buffer.alloc(WIN32_EPOCH_FILE_BYTES), { mode: 0o600 });
+            try {
+                renameSync(tmpDirLong, epochDirLong);
+                moved = true;
+            }
+            catch (rnErr) {
+                const code = rnErr?.code;
+                if ((code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+                    lstatSync(epochDirLong, { throwIfNoEntry: false }) !== undefined) {
                     continue;
-                if (code === "ENOTSUP" || code === "ENOSYS" || code === "EXDEV" || code === "EPERM") {
-                    let wxFd = null;
-                    try {
-                        wxFd = openSync(longPath, "wx", 0o600);
-                        const zero = Buffer.alloc(WIN32_EPOCH_FILE_BYTES);
-                        let off = 0;
-                        while (off < zero.length) {
-                            const n = writeSync(wxFd, zero, off, zero.length - off);
-                            if (n <= 0)
-                                throw new Error("short write initializing lock-epochs.bin");
-                            off += n;
-                        }
-                    }
-                    catch (wxErr) {
-                        if (wxErr?.code !== "EEXIST")
-                            throw wxErr;
-                    }
-                    finally {
-                        if (wxFd !== null)
-                            try {
-                                closeSync(wxFd);
-                            }
-                            catch { }
-                    }
                 }
-                else {
-                    throw linkErr;
-                }
+                throw rnErr;
             }
         }
         finally {
-            try {
-                unlinkSync(tmpLong);
-            }
-            catch { }
+            if (!moved)
+                cleanWin32EpochInitDir(tmpDir, warnings);
         }
     }
-    return openSync(longPath, "r+");
+    throw new Error(`could not initialize lock-epochs table in ${epochDir}`);
 }
-function safeReadWin32EpochSlot(fd, slot) {
+function readWin32EpochNonce(fd, bucket, keyTag) {
+    const buf = Buffer.alloc(WIN32_EPOCH_BUCKET_BYTES);
+    const n = readSync(fd, buf, 0, WIN32_EPOCH_BUCKET_BYTES, bucket * WIN32_EPOCH_BUCKET_BYTES);
+    if (n !== WIN32_EPOCH_BUCKET_BYTES)
+        throw new Error("short read from lock-epochs table");
+    for (let w = 0; w < WIN32_EPOCH_WAYS; w += 1) {
+        const off = w * WIN32_EPOCH_ENTRY_BYTES;
+        if (buf.subarray(off, off + 8).equals(keyTag)) {
+            return buf.subarray(off + 8, off + 16).toString("hex");
+        }
+    }
+    return null;
+}
+function safeReadWin32EpochNonce(fd, bucket, keyTag) {
     try {
-        const buf = Buffer.alloc(WIN32_EPOCH_SLOT_BYTES);
-        const n = readSync(fd, buf, 0, WIN32_EPOCH_SLOT_BYTES, slot * WIN32_EPOCH_SLOT_BYTES);
-        if (n !== WIN32_EPOCH_SLOT_BYTES)
-            return undefined;
-        return buf.toString("hex");
+        return readWin32EpochNonce(fd, bucket, keyTag);
     }
     catch {
         return undefined;
     }
 }
-function bumpWin32EpochSlot(fd, slot) {
-    const nonce = randomBytes(WIN32_EPOCH_SLOT_BYTES);
-    const written = writeSync(fd, nonce, 0, WIN32_EPOCH_SLOT_BYTES, slot * WIN32_EPOCH_SLOT_BYTES);
-    if (written !== WIN32_EPOCH_SLOT_BYTES)
-        throw new Error("short write updating lock-epochs.bin");
+function bumpWin32EpochNonce(fd, bucket, keyTag, preferredWay) {
+    const buf = Buffer.alloc(WIN32_EPOCH_BUCKET_BYTES);
+    const n = readSync(fd, buf, 0, WIN32_EPOCH_BUCKET_BYTES, bucket * WIN32_EPOCH_BUCKET_BYTES);
+    if (n !== WIN32_EPOCH_BUCKET_BYTES)
+        throw new Error("short read from lock-epochs table");
+    let targetWay = -1;
+    let prevNonce = null;
+    for (let w = 0; w < WIN32_EPOCH_WAYS; w += 1) {
+        const off = w * WIN32_EPOCH_ENTRY_BYTES;
+        if (buf.subarray(off, off + 8).equals(keyTag)) {
+            targetWay = w;
+            prevNonce = Buffer.from(buf.subarray(off + 8, off + 16));
+            break;
+        }
+    }
+    if (targetWay < 0) {
+        for (let step = 0; step < WIN32_EPOCH_WAYS; step += 1) {
+            const w = (preferredWay + step) & (WIN32_EPOCH_WAYS - 1);
+            const off = w * WIN32_EPOCH_ENTRY_BYTES;
+            if (buf.subarray(off, off + 8).every((b) => b === 0)) {
+                targetWay = w;
+                break;
+            }
+        }
+    }
+    if (targetWay < 0)
+        targetWay = preferredWay;
+    const nonce = randomBytes(8);
+    if (nonce.every((b) => b === 0))
+        nonce[0] = 1;
+    if (prevNonce !== null && nonce.equals(prevNonce))
+        nonce[0] = nonce[0] ^ 1;
+    const entry = Buffer.concat([keyTag, nonce]);
+    const written = writeSync(fd, entry, 0, WIN32_EPOCH_ENTRY_BYTES, bucket * WIN32_EPOCH_BUCKET_BYTES + targetWay * WIN32_EPOCH_ENTRY_BYTES);
+    if (written !== WIN32_EPOCH_ENTRY_BYTES)
+        throw new Error("short write updating lock-epochs table");
 }
 function bumpWin32EpochBestEffort(at, warnings) {
     if (!IS_WIN32)
         return;
     let fd = null;
     try {
-        fd = openSync(toWin32LongPath(win32EpochFilePath(at)), "r+");
-        bumpWin32EpochSlot(fd, win32EpochSlot(at));
+        fd = openWin32EpochFd(win32EpochDirPath(at), warnings);
+        const { bucket, keyTag, preferredWay } = win32EpochKeyIdentity(at);
+        bumpWin32EpochNonce(fd, bucket, keyTag, preferredWay);
     }
     catch (error) {
         if (warnings !== undefined)
@@ -1918,13 +2012,43 @@ function safeOccupancy(at) {
         return absent(error) ? "absent" : "unknown";
     }
 }
+function verifyLockOwner(at, expectedToken) {
+    const atLong = toWin32LongPath(at);
+    let st;
+    try {
+        st = lstatSync(atLong);
+    }
+    catch (error) {
+        if (absent(error))
+            return { status: "absent" };
+        return { status: "error", error };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory())
+        return { status: "mismatch" };
+    try {
+        const raw = readFileSync(toWin32LongPath(join(at, "pid")), "utf8");
+        return { status: raw.trim() === expectedToken.trim() ? "match" : "mismatch" };
+    }
+    catch (error) {
+        if (absent(error))
+            return { status: "mismatch" };
+        return { status: "error", error };
+    }
+}
 function rollbackPublishedLock(at, expectedToken, warnings, primaryErr) {
     const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
     let detached = "";
     let lastErr = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
-        if (holder(at) !== expectedToken)
+        const check = verifyLockOwner(at, expectedToken);
+        if (check.status === "absent" || check.status === "mismatch")
             return;
+        if (check.status === "error") {
+            lastErr = check.error;
+            if (attempt + 1 < 5)
+                Atomics.wait(sleepBuf, 0, 0, 20);
+            continue;
+        }
         const cand = `${at}.release-${process.pid}-${randomBytes(4).toString("hex")}`;
         try {
             renameSync(toWin32LongPath(at), toWin32LongPath(cand));
@@ -1933,7 +2057,7 @@ function rollbackPublishedLock(at, expectedToken, warnings, primaryErr) {
         }
         catch (error) {
             if (absent(error))
-                return;
+                continue;
             lastErr = error;
         }
         if (attempt + 1 < 5)
@@ -1995,16 +2119,16 @@ function rollbackPublishedLock(at, expectedToken, warnings, primaryErr) {
 }
 function claim(locks, at, token, warnings, state) {
     let epochFd = null;
-    let slot = 0;
+    let epochId = null;
     let fresh = "";
     let renamed = false;
     try {
         if (IS_WIN32) {
-            epochFd = openWin32EpochFd(win32EpochFilePath(at));
-            slot = win32EpochSlot(at);
+            epochFd = openWin32EpochFd(win32EpochDirPath(at), warnings);
+            epochId = win32EpochKeyIdentity(at);
         }
         for (let i = 0; i < 8; i += 1) {
-            const cand = join(locks, `.new-${randomBytes(6).toString("hex")}`);
+            const cand = join(locks, `.new-${process.pid}-${randomBytes(6).toString("hex")}`);
             try {
                 mkdirSync(toWin32LongPath(cand), { mode: 0o700 });
                 fresh = cand;
@@ -2023,7 +2147,9 @@ function claim(locks, at, token, warnings, state) {
         chmodSync(freshLong, 0o700);
         writeFileSync(pidLong, `${token}\n`, { mode: 0o600 });
         chmodSync(pidLong, 0o600);
-        const preSlot = IS_WIN32 && epochFd !== null ? safeReadWin32EpochSlot(epochFd, slot) : undefined;
+        const preNonce = IS_WIN32 && epochFd !== null && epochId !== null
+            ? safeReadWin32EpochNonce(epochFd, epochId.bucket, epochId.keyTag)
+            : undefined;
         const preOccupied = IS_WIN32 ? safeOccupancy(at) : "absent";
         try {
             renameSync(freshLong, toWin32LongPath(at));
@@ -2037,8 +2163,10 @@ function claim(locks, at, token, warnings, state) {
             }
             if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
                 const postOccupied = safeOccupancy(at);
-                const postSlot = epochFd !== null ? safeReadWin32EpochSlot(epochFd, slot) : undefined;
-                const epochChanged = preSlot !== undefined && postSlot !== undefined && preSlot !== postSlot;
+                const postNonce = epochFd !== null && epochId !== null
+                    ? safeReadWin32EpochNonce(epochFd, epochId.bucket, epochId.keyTag)
+                    : undefined;
+                const epochChanged = preNonce !== undefined && postNonce !== undefined && postNonce !== null && postNonce !== preNonce;
                 if (preOccupied === "present" || postOccupied === "present" || epochChanged) {
                     state.observedContention = true;
                     return false;
@@ -2048,9 +2176,9 @@ function claim(locks, at, token, warnings, state) {
             }
             throw error;
         }
-        if (IS_WIN32 && epochFd !== null) {
+        if (IS_WIN32 && epochFd !== null && epochId !== null) {
             try {
-                bumpWin32EpochSlot(epochFd, slot);
+                bumpWin32EpochNonce(epochFd, epochId.bucket, epochId.keyTag, epochId.preferredWay);
             }
             catch (epochErr) {
                 rollbackPublishedLock(at, token, warnings, epochErr);
@@ -2120,7 +2248,7 @@ function holder(path) {
     return seen;
 }
 function atomicReleaseLockDir(path) {
-    const releasing = `${path}.release-${randomBytes(8).toString("hex")}`;
+    const releasing = `${path}.release-${process.pid}-${randomBytes(6).toString("hex")}`;
     const maxAttempts = IS_WIN32 ? 25 : 1;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
