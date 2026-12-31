@@ -385,10 +385,10 @@ export function jqString(value: unknown): string {
 }
 
 export function findWindowsExecutable(tool: string, rawPath: string, cwd: string, extensions = [".com", ".exe"]): string | null {
-  if (!tool || /(?:^|[\\/])\.\.?$|[\\/]$/.test(tool)) return null;
+  if (!tool || /(?:^|[\\/:])\.\.?$|[\\/:]$/.test(tool)) return null;
   const explicit = /[\\/:]/.test(tool);
   const folders = explicit ? ["."] : (rawPath.match(/(?:[^;"]|"[^"]*")+/g) ?? [])
-    .map(dir => dir.trim().replaceAll('"', "")).filter(Boolean);
+    .map(dir => dir.replaceAll('"', "")).filter(Boolean);
   const bases = folders.map(dir => resolve(cwd, dir, tool));
   if (explicit && parse(tool).base.includes(".") && statSync(bases[0]!, { throwIfNoEntry: false })?.isFile()) return bases[0]!;
   if (!extensions.some(ext => tool.toLowerCase().endsWith(ext.toLowerCase()))) {

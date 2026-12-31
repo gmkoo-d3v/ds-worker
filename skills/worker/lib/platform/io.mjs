@@ -452,11 +452,11 @@ export function jqString(value) {
     return JSON.stringify(value) ?? "null";
 }
 export function findWindowsExecutable(tool, rawPath, cwd, extensions = [".com", ".exe"]) {
-    if (!tool || /(?:^|[\\/])\.\.?$|[\\/]$/.test(tool))
+    if (!tool || /(?:^|[\\/:])\.\.?$|[\\/:]$/.test(tool))
         return null;
     const explicit = /[\\/:]/.test(tool);
     const folders = explicit ? ["."] : (rawPath.match(/(?:[^;"]|"[^"]*")+/g) ?? [])
-        .map(dir => dir.trim().replaceAll('"', "")).filter(Boolean);
+        .map(dir => dir.replaceAll('"', "")).filter(Boolean);
     const bases = folders.map(dir => resolve(cwd, dir, tool));
     if (explicit && parse(tool).base.includes(".") && statSync(bases[0], { throwIfNoEntry: false })?.isFile())
         return bases[0];

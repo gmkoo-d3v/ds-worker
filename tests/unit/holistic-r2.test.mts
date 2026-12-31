@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { readConfigSnapshot, resolveRoleConfig } from "../../src/config/config.mts";
@@ -35,9 +35,9 @@ test("remote HEAD survives a conflicting branch namespace", windows, t => {
   assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), git(src, "rev-parse", "HEAD"));
 });
 
-async function watch(cwd: string, argv: string[], env: Record<string, string>, exactEnv?: boolean) {
+async function watch(cwd: string, argv: string[], env: Record<string, string>, exactEnv?: boolean, logDir = cwd) {
   const result = await runWithWatchdog(argv, {
-    cwd, stdout: join(cwd, "out"), stderr: join(cwd, "err"), env, exactEnv,
+    cwd, stdout: join(logDir, "out"), stderr: join(logDir, "err"), env, exactEnv,
   }, { idle: 0, max: 10, progress: 0 }, new AbortController().signal);
   assert.equal(result.sweepOk, true);
   return result.code;
@@ -165,23 +165,67 @@ test("directory arguments cannot select adjacent executables", windows, async t 
   assert.equal(await watch(cwd, ["sub\\", "-e", "process.exit(0)"], { SystemRoot: process.env.SystemRoot! }, true), 127);
 });
 
-for (const prefix of ["HEAD", "head", "Head"]) {
+test("drive-relative directories cannot select adjacent executables", windows, async t => {
+  const sub = join(temp(t), "sub");
+  const inner = join(sub, "inner");
+  fs.mkdirSync(inner, { recursive: true });
+  fs.copyFileSync(process.execPath, sub + ".exe");
+  const drive = parse(sub).root.slice(0, 2);
+  for (const suffix of ["", ".", ".."]) {
+    const cwd = suffix === ".." ? inner : sub;
+    assert.equal(await watch(cwd, [drive + suffix, "-e", "process.exit(0)"], { SystemRoot: process.env.SystemRoot! }, true, temp(t)), 127);
+  }
+});
+
+test("PATH entry whitespace matches native Windows lookup", windows, async t => {
+  const cwd = temp(t);
+  for (const dir of [" bin", "bin"]) {
+    fs.mkdirSync(join(cwd, dir));
+    fs.copyFileSync(process.execPath, join(cwd, dir, "q.exe"));
+  }
+  const args = ["-e", "console.log(process.execPath)"];
+  for (const PATH of ['" bin"', '" bin" ;bin', ' " bin"', " bin", join(cwd, "bin") + " "]) {
+    const env = { PATH, SystemRoot: process.env.SystemRoot! };
+    const native = spawnSync("q", args, { cwd, env, windowsHide: true, encoding: "utf8" });
+    const logs = temp(t);
+    assert.equal(await watch(cwd, ["q", ...args], env, true, logs), native.error ? 127 : 0, PATH);
+    if (native.error) assert.equal((native.error as NodeJS.ErrnoException).code, "ENOENT");
+    else assert.equal(fs.readFileSync(join(logs, "out"), "utf8"), native.stdout, PATH);
+  }
+});
+
+test("isolated fetch respects uploadpack.hideRefs", windows, t => {
+  const src = temp(t);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git(src, "init", "-q", "-b", "main");
+  git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
+  git(src, "branch", "private/wip");
+  git(src, "config", "uploadpack.hideRefs", "refs/heads/private/");
+  const { work } = prepareRun(temp(t), src);
+  assert.equal(git(work, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
+  assert.equal(git(work, "for-each-ref", "refs/remotes/origin/private/"), "");
+});
+
+for (const branch of ["HEAD/hidden", "head/hidden", "Head/hidden", "head", "Head"]) {
   for (const active of [false, true]) {
-    test(`remote history survives ${prefix}/hidden with active=${active}`, windows, t => {
+    test(`remote history survives ${branch} with active=${active}`, windows, t => {
       const src = temp(t);
       const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
       const commit = () => git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
       git(src, "init", "-q", "-b", "main");
       commit();
-      git(src, "switch", "-qc", prefix + "/hidden");
+      git(src, "switch", "-qc", branch);
       commit();
       const tip = git(src, "rev-parse", "HEAD");
       if (!active) git(src, "switch", "-q", "main");
       const { work } = prepareRun(temp(t), src);
       assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), git(src, "rev-parse", "HEAD"));
       assert.equal(git(work, "rev-list", "--count", "--all"), "2");
+      assert.equal(git(work, "rev-parse", "--verify", "@{upstream}"), git(src, "rev-parse", "HEAD"));
+      assert.doesNotMatch(git(work, "status", "-sb"), /\[gone\]/);
+      git(work, "fetch", "--quiet", "origin");
       git(work, "cat-file", "-e", tip);
-      assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + prefix + "/hidden"), tip);
+      assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + branch), tip);
     });
   }
 }

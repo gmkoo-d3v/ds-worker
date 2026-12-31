@@ -240,8 +240,9 @@ export function mustGit(gitDir, args, deadlineMs) {
         throw new Error(`git ${args.find((arg) => !arg.startsWith("-")) ?? ""} failed: ${r.stderr.trim()}`);
     }
 }
+const conflictsWithRemoteHead = (branch) => /^head(?:\/|$)/i.test(branch);
 function remoteBranchRef(branch) {
-    return /^head\//i.test(branch) ? `refs/dswork/origin/${branch}` : `refs/remotes/origin/${branch}`;
+    return conflictsWithRemoteHead(branch) ? `refs/dswork/origin/${branch}` : `refs/remotes/origin/${branch}`;
 }
 function gitAt(cwd, args, deadlineMs, input) {
     return withWin32ShortSource(cwd, (shortCwd) => {
@@ -275,17 +276,21 @@ function initializeWin32Clone(clone, source, effSource, symRef, deadlineMs) {
         throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
     }
     const fileUrl = pathToFileURL(effSource).href;
-    const forEachRes = gitAt(effSource, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"], deadlineMs);
-    if (forEachRes.status !== 0) {
-        throw new Error(`git for-each-ref failed: ${`${forEachRes.stderr ?? ""}${forEachRes.error?.message ?? ""}`.trim() || `exit ${forEachRes.status ?? "?"}`}`);
+    const advertised = gitAt(clone, ["ls-remote", "--heads", "--tags", "--refs", fileUrl], deadlineMs);
+    if (advertised.status !== 0) {
+        throw new Error(`git ls-remote failed: ${`${advertised.stderr ?? ""}${advertised.error?.message ?? ""}`.trim()}`);
     }
-    const branches = (forEachRes.stdout ?? "").split(/\r?\n/).filter(Boolean);
-    const tagRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/tags/"], deadlineMs);
-    if (tagRes.status !== 0) {
-        throw new Error(`git for-each-ref tags failed: ${`${tagRes.stderr ?? ""}${tagRes.error?.message ?? ""}`.trim() || `exit ${tagRes.status ?? "?"}`}`);
-    }
-    const hasTags = (tagRes.stdout ?? "").trim() !== "";
+    const refs = advertised.stdout.split(/\r?\n/).map(line => line.split("\t")[1] ?? "");
+    const branches = refs.filter(ref => ref.startsWith("refs/heads/")).map(ref => ref.slice("refs/heads/".length));
+    const hasTags = refs.some(ref => ref.startsWith("refs/tags/"));
     const refspecs = branches.map(name => `+refs/heads/${name}:${remoteBranchRef(name)}`);
+    if (branches.some(conflictsWithRemoteHead)) {
+        for (const [index, spec] of refspecs.entries()) {
+            const config = gitAt(clone, ["config", index === 0 ? "--replace-all" : "--add", "remote.origin.fetch", spec], deadlineMs);
+            if (config.status !== 0)
+                throw new Error(`git config failed: ${(config.stderr ?? "").trim()}`);
+        }
+    }
     if (hasTags)
         refspecs.push("+refs/tags/*:refs/tags/*");
     if (refspecs.length > 0) {
