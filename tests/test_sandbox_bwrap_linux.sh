@@ -8,7 +8,7 @@ bwrap --unshare-user --unshare-pid --unshare-net --ro-bind /usr /usr --symlink u
 cat >"$TMP/bwrap_probes.mjs" <<'NODE'
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -85,7 +85,7 @@ pass("reader write to work denied (EROFS)", runIn("reader", [process.execPath, "
 pass("worker write to / denied (EROFS via --remount-ro /)", runIn("worker", [process.execPath, "-e", writeJs("/dswork_bwrap_root_esc")]).stdout.trim() === "EROFS");
 pass("worker write to /etc denied (EROFS)", runIn("worker", [process.execPath, "-e", writeJs("/etc/dswork_bwrap_esc")]).stdout.trim() === "EROFS");
 pass("worker write to $HOME/.gitconfig denied (EROFS)", runIn("worker", [process.execPath, "-e", writeJs(join(fakeHome, ".gitconfig"))]).stdout.trim() === "EROFS");
-if (existsSync("/usr/local/etc")) {
+if (lstatSync("/usr/local/etc", { throwIfNoEntry: false })?.isDirectory() === true) {
   const maskRead = runIn("worker", [process.execPath, "-e", 'try { console.log("COUNT=" + require("fs").readdirSync("/usr/local/etc").length); } catch (e) { console.log(e.code); }']);
   pass("worker /usr/local/etc is masked empty and read-only", maskRead.stdout.trim() === "COUNT=0" && runIn("worker", [process.execPath, "-e", writeJs("/usr/local/etc/dswork_bwrap_esc")]).stdout.trim() === "EROFS", maskRead.stdout.trim());
 }

@@ -250,6 +250,7 @@ export function renderHtml(csrfToken: string): string {
             <option value="1">1 (allow everywhere)</option>
             <option value="0">0 (block everywhere)</option>
           </select>
+          <div id="rt-dotenv-warn" class="muted" style="margin-top:4px;"></div>
         </div>
       </div>
       <div class="row mt" style="justify-content:flex-end;">
@@ -690,8 +691,29 @@ function renderRuntime() {
   $("rt-state").value = r.stateDir || "";
   $("rt-sandbox").value = r.sandbox || "";
   $("rt-net").value = r.verifyNetwork || "";
-  const dotenvRaw = (r.allowDotenv || "").trim().toLowerCase();
-  $("rt-dotenv").value = ["1", "true", "yes", "on"].includes(dotenvRaw) ? "1" : (["0", "false", "no", "off"].includes(dotenvRaw) ? "0" : "");
+  const rawDotenv = r.allowDotenv == null ? "" : String(r.allowDotenv);
+  const dotenvRaw = rawDotenv.trim().toLowerCase();
+  const dotenvSel = $("rt-dotenv");
+  const dotenvWarn = $("rt-dotenv-warn");
+  const staleInvalid = dotenvSel.querySelector('option[value="__invalid__"]');
+  if (staleInvalid) staleInvalid.remove();
+  if (rawDotenv === "") {
+    dotenvSel.value = "";
+    if (dotenvWarn) dotenvWarn.textContent = "";
+  } else if (["1", "true", "yes", "on"].includes(dotenvRaw)) {
+    dotenvSel.value = "1";
+    if (dotenvWarn) dotenvWarn.textContent = "";
+  } else if (["0", "false", "no", "off"].includes(dotenvRaw)) {
+    dotenvSel.value = "0";
+    if (dotenvWarn) dotenvWarn.textContent = "";
+  } else {
+    const invalidOpt = document.createElement("option");
+    invalidOpt.value = "__invalid__";
+    invalidOpt.textContent = "(invalid: " + rawDotenv + " — unchanged)";
+    dotenvSel.appendChild(invalidOpt);
+    dotenvSel.value = "__invalid__";
+    if (dotenvWarn) dotenvWarn.textContent = "Invalid DS_ALLOW_DOTENV value is preserved unless you explicitly change it.";
+  }
   const dis = !STATE.isTrustedHome;
   $("rt-sandbox").disabled = dis;
   $("rt-net").disabled = dis;
@@ -872,7 +894,8 @@ $("btn-save-rt").addEventListener("click", async () => {
       body.sandbox = $("rt-sandbox").value;
       body.verifyNetwork = $("rt-net").value;
     }
-    body.allowDotenv = $("rt-dotenv").value;
+    const dotenvVal = $("rt-dotenv").value;
+    if (dotenvVal !== "__invalid__") body.allowDotenv = dotenvVal;
     const res = await api("/api/save", { method: "POST", body });
     STATE = res.state;
     renderConfigError();

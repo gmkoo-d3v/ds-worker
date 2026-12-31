@@ -139,6 +139,71 @@ test("deriveToolchains refuses a binary inside ~/.local/share/evil/bin/node", as
   });
 });
 
+test("deriveToolchains narrows npm-global prefix under ~/.local for default and external stateDir", async () => {
+  await withLocalHomeFixture(({ root, localDir, localBin, localLib, localNode }) => {
+    const nmRoot = join(localLib, "node_modules");
+    const tsBinDir = join(nmRoot, "typescript", "bin");
+    const tsBin = join(tsBinDir, "tsc");
+    const scopedPkg = join(nmRoot, "@typescript", "typescript-linux-x64");
+    mkdirSync(tsBinDir, { recursive: true });
+    mkdirSync(scopedPkg, { recursive: true });
+    writeFileSync(tsBin, "#!/bin/sh\n");
+    chmodSync(tsBin, 0o755);
+    writeFileSync(join(scopedPkg, "package.json"), "{}\n");
+    const tscLink = join(localBin, "tsc");
+    if (process.platform === "win32") {
+      symlinkSync(tsBinDir, tscLink, "junction");
+    } else {
+      symlinkSync("../lib/node_modules/typescript/bin/tsc", tscLink);
+    }
+    const defaultState = join(localDir, "state", "ds-worker");
+    const externalState = join(root, "external-state");
+    mkdirSync(externalState, { recursive: true });
+    for (const stateDir of [defaultState, externalState]) {
+      const tc = deriveToolchains({
+        stateDir,
+        execPath: process.platform === "win32" ? tscLink : localNode,
+        envPath: `${localBin}:/usr/bin:/bin`,
+        platform: "linux",
+      });
+      assert.ok(tc.extraRoots.includes(nmRoot), JSON.stringify(tc.extraRoots));
+      assert.ok(tc.extraRoots.includes(localBin), JSON.stringify(tc.extraRoots));
+      assert.equal(tc.extraRoots.includes(localDir), false);
+      assert.equal(tc.extraRoots.includes(localLib), false);
+      assert.equal(tc.extraRoots.includes(join(localDir, "share")), false);
+      assert.equal(tc.resolvedBins.includes(tscLink), true);
+    }
+  });
+});
+
+test("deriveToolchains refuses ~/.local/lib/node_modules symlinked into ~/.local/share", async () => {
+  await withLocalHomeFixture(({ root, localDir, localBin, localLib, localNode }) => {
+    const shareTarget = join(localDir, "share", "evil-nm");
+    const tsBinDir = join(shareTarget, "lib", "node_modules", "typescript", "bin");
+    mkdirSync(tsBinDir, { recursive: true });
+    const tsBin = join(tsBinDir, "tsc");
+    writeFileSync(tsBin, "#!/bin/sh\n");
+    chmodSync(tsBin, 0o755);
+    if (process.platform === "win32") {
+      symlinkSync(join(shareTarget, "lib", "node_modules"), join(localLib, "node_modules"), "junction");
+    } else {
+      symlinkSync(join(shareTarget, "lib", "node_modules"), join(localLib, "node_modules"));
+    }
+    const tscLink = join(localBin, "tsc");
+    if (process.platform === "win32") {
+      symlinkSync(tsBinDir, tscLink, "junction");
+    } else {
+      symlinkSync("../lib/node_modules/typescript/bin/tsc", tscLink);
+    }
+    const externalState = join(root, "external-state");
+    mkdirSync(externalState, { recursive: true });
+    assert.throws(
+      () => deriveToolchains({ stateDir: externalState, execPath: process.platform === "win32" ? tscLink : localNode, envPath: `${localBin}:/usr/bin:/bin`, platform: "linux" }),
+      ToolchainRefusalError,
+    );
+  });
+});
+
 test("deriveToolchains short-circuits fixed system roots and rejects broad/sensitive ancestors", { skip: process.platform === "win32" }, () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-sb-tc-")));
   const stateDir = join(root, "state");

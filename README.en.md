@@ -22,7 +22,7 @@ flowchart LR
 ## Key features
 
 - **Zero runtime dependencies (no build step for end users)**: pre-compiled `skills/worker/lib/*.mjs` files are committed in the repository, so end users only need `Node.js >= 22` and `git` — zero `npm install` or build step required (`npm install && npm run build` is only for contributors modifying TypeScript sources).
-- **Zero-network allowlist OS sandbox (macOS Seatbelt / Linux & WSL2 bwrap)**: on macOS, `reader.sb`, `worker.sb`, and `helper.sb` deny filesystem, IPC, and network access by default; on Linux/WSL2, setting `DS_WORKER_SANDBOX=on` in the trusted home config (`~/.config/ds-worker/config`) enables the `bwrap` (bubblewrap) backend with the same default-deny filesystem, IPC, and network isolation. Native Windows 11 defaults to `DS_WORKER_SANDBOX=off` and runs via Git Bash without OS sandboxing. `DS_WORKER_SANDBOX` and `DS_VERIFY_NETWORK` are allowed only in the trusted home config and ignored/refused in environment variables or CLI flags. Redirected `--config` / `DS_CONFIG` / `XDG_CONFIG_HOME` files may tighten to `DS_WORKER_SANDBOX=on` but can never weaken to `off`.
+- **Zero-network allowlist OS sandbox (macOS Seatbelt / Linux & WSL2 bwrap)**: on macOS, `reader.sb`, `worker.sb`, and `helper.sb` deny filesystem, IPC, and network access by default; on Linux/WSL2, setting `DS_WORKER_SANDBOX=on` enables the `bwrap` (bubblewrap) backend with the same default-deny filesystem, IPC, and network isolation. `DS_WORKER_SANDBOX=on` is allowed in both the trusted home config (`~/.config/ds-worker/config`) and redirected `--config` / `DS_CONFIG` / `XDG_CONFIG_HOME` config files (redirected `on` tightens even if trusted home sets `off`); explicit `on` is unsupported on native Windows. `DS_WORKER_SANDBOX=off` and `DS_VERIFY_NETWORK=loopback` are trusted home config only and are rejected in redirected configs. Environment variables `DS_WORKER_SANDBOX` and `DS_VERIFY_NETWORK` are ignored. Native Windows 11 defaults to `DS_WORKER_SANDBOX=off` and runs via Git Bash without OS sandboxing.
 - **Uniform URL + optional API key**: leave the API key blank for local servers, or use `DS_*_API_KEY_ENV` (recommended) or a `0600` direct key for hosted APIs.
 - **Per-role overrides for all 5 roles**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` inherit from the default profile and can individually override model, endpoint, effort, and budgets. `DS_WIRE=responses` is supported **only** for 0-tool roles (`critic`, `direct`); tool-using roles (`explorer`, `reviewer`, `worker`) use `chat` and reject `responses`.
 - **Automatic `reasoning_effort` fallback**: the `local` preset defaults to `DS_EFFORT=max`, and if a local server (vLLM, SGLang, llama.cpp, etc.) rejects `reasoning_effort` with HTTP `400`/`422`, `ds-worker` automatically drops the parameter and retries (`ds-doctor --probe-effort` checks this up front).
@@ -136,8 +136,10 @@ DS_MAX_RUNTIME=3600            # seconds (total wall-clock cap)
 DS_STATE_DIR=~/.local/state/ds-worker
 # DS_ALLOW_DOTENV=               # unset: block remote, allow loopback; 1/true: allow everywhere; 0/false: block everywhere
 
-# Allowed only in the default user config (~/.config/ds-worker/config);
-# refused in env vars, CLI flags, or redirected --config / DS_CONFIG / XDG_CONFIG_HOME files
+# DS_WORKER_SANDBOX=on is allowed in trusted home and redirected config files
+# (redirected on tightens even if trusted home sets off); explicit on is unsupported on native Windows.
+# DS_WORKER_SANDBOX=off and DS_VERIFY_NETWORK=loopback are trusted home config only (rejected in redirected configs).
+# Environment DS_WORKER_SANDBOX / DS_VERIFY_NETWORK are ignored.
 #DS_WORKER_SANDBOX=on          # on | off (macOS default: on; Linux/WSL2 default: off (opt-in bwrap); Windows default: off)
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```

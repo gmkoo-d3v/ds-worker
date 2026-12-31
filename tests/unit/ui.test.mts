@@ -830,7 +830,9 @@ type MockEl = {
   listeners: Map<string, Array<() => unknown>>;
   innerHTML: string;
   className: string;
+  parentNode?: MockEl;
   appendChild: (c: MockEl) => MockEl;
+  remove: () => void;
   addEventListener: (ev: string, fn: () => unknown) => void;
   click: () => Promise<void>;
   querySelector: (sel: string) => MockEl | null;
@@ -865,7 +867,13 @@ function makeMockEl(id = ""): MockEl {
     get innerHTML() { return ""; },
     set innerHTML(_v: string) { children.length = 0; },
     className: "",
-    appendChild(c: MockEl) { children.push(c); return c; },
+    appendChild(c: MockEl) { c.parentNode = el; children.push(c); return c; },
+    remove() {
+      const p = el.parentNode;
+      if (!p) return;
+      const idx = p.children.indexOf(el);
+      if (idx >= 0) p.children.splice(idx, 1);
+    },
     addEventListener(ev: string, fn: () => unknown) {
       const list = listeners.get(ev) ?? [];
       list.push(fn);
@@ -1917,6 +1925,86 @@ test("ui API and DOM persist, clear, validate, and render DS_ALLOW_DOTENV", asyn
     assert.match(readFileSync(cfg, "utf8"), /^DS_ALLOW_DOTENV=0$/m);
   } finally {
     await running.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ui runtime preserves invalid DS_ALLOW_DOTENV when saving unrelated settings on trusted and redirected configs", async () => {
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const runScenario = async (opts: { trusted: boolean; root: string }) => {
+    let cfg: string;
+    let home: string;
+    let xdg: string;
+    const skill = join(opts.root, opts.trusted ? "skill-trusted-m2" : "skill-redirected-m2");
+    mkdirSync(skill, { recursive: true, mode: 0o700 });
+    writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+    if (opts.trusted) {
+      home = process.env.HOME!;
+      const cfgDir = join(home, ".config", "ds-worker");
+      cfg = trustedConfigPath();
+      mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+      chmodSync(home, 0o700);
+      chmodSync(join(home, ".config"), 0o700);
+      chmodSync(cfgDir, 0o700);
+      xdg = join(home, ".config");
+    } else {
+      home = join(opts.root, "home");
+      xdg = join(opts.root, "xdg");
+      const cfgDir = join(opts.root, "cfg");
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      mkdirSync(xdg, { recursive: true, mode: 0o700 });
+      mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+      cfg = join(cfgDir, "config");
+    }
+    writeFileSync(cfg, "DS_ENDPOINT=http://127.0.0.1:8000/v1\nDS_MODEL=m1\nDS_IDLE_TIMEOUT=1200\nDS_ALLOW_DOTENV=maybe\n", { mode: 0o600 });
+    chmodSync(cfg, 0o600);
+    const running = await ui.startUiServer({
+      port: 0,
+      configPath: cfg,
+      home,
+      xdgConfigHome: xdg,
+      skillDir: skill,
+      env: {},
+      probeModels: async () => ({ ok: true, status: 200, models: [], modelContexts: {}, error: null }),
+    });
+    try {
+      const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+      const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+      const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+      const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+      const dom = await mountUiScript(html.body, running.port, cookie);
+      assert.equal(dom.getEl("rt-dotenv").value, "__invalid__");
+      const invalidOpt = dom.getEl("rt-dotenv").querySelector('option[value="__invalid__"]');
+      assert.ok(invalidOpt);
+      assert.equal(invalidOpt.textContent, "(invalid: maybe — unchanged)");
+      assert.match(dom.getEl("rt-dotenv-warn").textContent, /preserved/);
+      dom.getEl("rt-idle").value = "731";
+      await dom.getEl("btn-save-rt").click();
+      await dom.flush();
+      const saved1 = readFileSync(cfg, "utf8");
+      assert.match(saved1, /^DS_IDLE_TIMEOUT=731$/m);
+      assert.match(saved1, /^DS_ALLOW_DOTENV=maybe$/m);
+      assert.equal(dom.getEl("rt-dotenv").value, "__invalid__");
+      dom.getEl("rt-dotenv").value = "";
+      await dom.getEl("btn-save-rt").click();
+      await dom.flush();
+      const saved2 = readFileSync(cfg, "utf8");
+      assert.doesNotMatch(saved2, /^DS_ALLOW_DOTENV=/m);
+      assert.match(saved2, /^DS_IDLE_TIMEOUT=731$/m);
+      assert.equal(dom.getEl("rt-dotenv").value, "");
+      assert.equal(dom.getEl("rt-dotenv").querySelector('option[value="__invalid__"]'), null);
+      assert.equal(dom.getEl("rt-dotenv-warn").textContent, "");
+    } finally {
+      await running.close();
+      if (opts.trusted) rmSync(cfg, { force: true });
+      rmSync(skill, { recursive: true, force: true });
+    }
+  };
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-m2-"));
+  try {
+    await runScenario({ trusted: true, root });
+    await runScenario({ trusted: false, root });
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

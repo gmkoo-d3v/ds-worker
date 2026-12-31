@@ -423,16 +423,22 @@ after `apply`, outside the sandbox.
 
 ## Linux and WSL2 sandbox (`bwrap`)
 
-On Linux and WSL2, setting `DS_WORKER_SANDBOX=on` in `~/.config/ds-worker/config`
-enables the bubblewrap (`bwrap`) OS sandbox backend (`result.sandbox = "v3-bwrap"`).
-The default on Linux remains `off` unless explicitly enabled in trusted home config;
-`ds-doctor --offline` probes `reader (bwrap)`, `worker (bwrap)`, and `helper (bwrap)`
-when enabled, and prints an informational hint when `bwrap` is on `PATH` while off.
+On Linux and WSL2, setting `DS_WORKER_SANDBOX=on` enables the bubblewrap (`bwrap`) OS
+sandbox backend (`result.sandbox = "v3-bwrap"`). `DS_WORKER_SANDBOX=on` is allowed in
+both the trusted home config (`~/.config/ds-worker/config`) and redirected
+`--config` / `DS_CONFIG` / `XDG_CONFIG_HOME` config files; a redirected `on` keeps
+sandboxing on even if the trusted home config sets `off`. `DS_WORKER_SANDBOX=off` and
+`DS_VERIFY_NETWORK=loopback` are trusted home config only and are rejected in redirected
+configs. On native Windows 11, OS sandboxing is unavailable and explicit
+`DS_WORKER_SANDBOX=on` is unsupported. The default on Linux remains `off` unless
+explicitly enabled in config; `ds-doctor --offline` probes `reader (bwrap)`,
+`worker (bwrap)`, and `helper (bwrap)` when enabled, and prints an informational hint
+when `bwrap` is on `PATH` while off.
 
 - **Default-deny filesystem layout**: `bwrap` mounts explicit read-only system roots
   (`/usr`, `/etc`, adaptive `--symlink` or `--ro-bind` for `/bin`, `/sbin`, `/lib`,
   `/lib64`, plus `/lib32` and `/libx32` when present), read-only masked `/usr/local/etc`
-  and `/usr/local/var` when present (`--tmpfs` + `--remount-ro`), minimal `/dev`,
+  and `/usr/local/var` when present as real directories (`--tmpfs` + `--remount-ro`), minimal `/dev`,
   private `/proc`, private `--tmpfs /tmp`, derived user-space toolchains (read-only),
   trusted runner files (read-only), and role-scoped binds (`reader`: read-only `work`
   and `fakeHome`; `worker`: read-write `work` and `tmp`, read-only `fakeHome`; `helper`:
@@ -449,4 +455,6 @@ when enabled, and prints an informational hint when `bwrap` is on `PATH` while o
   `sudo apt install bubblewrap`). On Ubuntu 24.04+ hosts where
   `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged user namespaces,
   install or enable the `bubblewrap` AppArmor profile, or set `DS_WORKER_SANDBOX=off`
-  in `~/.config/ds-worker/config`.
+  in `~/.config/ds-worker/config`. Note that a redirected config's
+  `DS_WORKER_SANDBOX=on` still keeps sandboxing on even if the trusted home config sets
+  `off`; clear or remove that redirected setting as well when disabling the sandbox.

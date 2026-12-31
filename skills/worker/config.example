@@ -74,8 +74,10 @@ DS_CONTEXT_WINDOW=131072
 #DS_STATE_DIR=~/.local/state/ds-worker
 #DS_ALLOW_DOTENV=               # unset: block project secret files on remote endpoints, allow on loopback; 1/true: allow everywhere; 0/false: block everywhere (including loopback)
 
-# Default user config (~/.config/ds-worker/config) only; refused in env, CLI,
-# or redirected DS_CONFIG / XDG_CONFIG_HOME files.
+# DS_WORKER_SANDBOX=on is allowed in trusted home and redirected config files
+# (redirected on tightens even if trusted home sets off); explicit on is unsupported on native Windows.
+# DS_WORKER_SANDBOX=off and DS_VERIFY_NETWORK=loopback are trusted home config only (rejected in redirected configs).
+# Environment DS_WORKER_SANDBOX / DS_VERIFY_NETWORK are ignored.
 # Note: OS sandbox uses macOS Seatbelt (default on) or Linux/WSL2 bwrap (default off; opt-in on).
 # Native Windows 11 defaults to off (no OS sandbox).
 #DS_WORKER_SANDBOX=on           # on | off (macOS default: on; Linux/WSL2 & Windows default: off)

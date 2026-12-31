@@ -274,12 +274,24 @@ export function deriveToolchains(opts) {
             continue;
         }
         const nmIdx = realBin.indexOf(nmMarker);
-        let picked = null;
+        const rootsToAdd = [];
         if (nmIdx > 0) {
-            picked = realBin.slice(0, nmIdx);
+            const prefix = realBin.slice(0, nmIdx);
+            const prefixReal = safeRealpath(prefix);
+            const isUserLocalRoot = localRoots.has(foldPath(prefix)) || localRoots.has(foldPath(prefixReal));
+            if (isUserLocalRoot) {
+                rootsToAdd.push(safeRealpath(join(prefix, "lib", "node_modules")));
+                const binDir = dirname(bin);
+                if (!isInsideFixedRoots(binDir, platform))
+                    rootsToAdd.push(binDir);
+            }
+            else {
+                rootsToAdd.push(prefix);
+            }
         }
         else {
             const startDir = dirname(realBin);
+            let picked;
             if (existsSync(join(startDir, "lib"))) {
                 picked = startDir;
             }
@@ -295,13 +307,16 @@ export function deriveToolchains(opts) {
             else {
                 picked = startDir;
             }
+            rootsToAdd.push(picked);
         }
-        if (picked === null || isInsideFixedRoots(picked, platform))
-            continue;
-        if (isForbiddenBroadOrSensitiveRoot(picked, opts.stateDir, opts.activeConfigPath)) {
-            throw new ToolchainRefusalError(`refusing derived TOOLCHAIN root '${picked}' for '${bin}': overlaps broad or sensitive directory`);
+        for (const root of rootsToAdd) {
+            if (root === "" || isInsideFixedRoots(root, platform))
+                continue;
+            if (isForbiddenBroadOrSensitiveRoot(root, opts.stateDir, opts.activeConfigPath)) {
+                throw new ToolchainRefusalError(`refusing derived TOOLCHAIN root '${root}' for '${bin}': overlaps broad or sensitive directory`);
+            }
+            rawRoots.add(root);
         }
-        rawRoots.add(picked);
     }
     const deduped = [...rawRoots].filter((root) => ![...rawRoots].some((other) => foldPath(other) !== foldPath(root) && isInsideOrEqual(root, other)));
     return { extraRoots: deduped, resolvedBins };

@@ -19,7 +19,7 @@ flowchart LR
 ## 핵심 특징
 
 - **제로 런타임 의존성 (사용자 빌드 불필요)**: 미리 컴파일된 `skills/worker/lib/*.mjs`가 저장소에 포함되어 있어 일반 사용자는 `Node.js >= 22`와 `git`만 있으면 바로 실행할 수 있습니다(`npm install`·빌드 단계 없음; `npm install && npm run build`는 TypeScript 소스를 수정하는 기여자 전용).
-- **무네트워크 허용 목록 OS 샌드박스 (macOS Seatbelt / Linux·WSL2 bwrap)**: macOS에서는 `reader.sb`, `worker.sb`, `helper.sb` 3종 Seatbelt 프로필로, Linux/WSL2에서는 신뢰 홈 설정(`~/.config/ds-worker/config`)에 `DS_WORKER_SANDBOX=on`을 설정하면 `bwrap`(bubblewrap)으로 파일 읽기·쓰기·IPC·네트워크를 기본 거부합니다. 네이티브 Windows 11은 `DS_WORKER_SANDBOX=off` 기본값으로 Git Bash에서 OS 샌드박스 없이 실행됩니다. `DS_WORKER_SANDBOX`·`DS_VERIFY_NETWORK`는 신뢰 홈 설정 파일에서만 허용되며 환경변수·CLI에서는 무시/거부됩니다. 리다이렉트된 `--config`/`DS_CONFIG`/`XDG_CONFIG_HOME` 파일은 `DS_WORKER_SANDBOX=on`으로 격리를 강화할 수 있지만 `off`로 약화할 수는 없습니다.
+- **무네트워크 허용 목록 OS 샌드박스 (macOS Seatbelt / Linux·WSL2 bwrap)**: macOS에서는 `reader.sb`, `worker.sb`, `helper.sb` 3종 Seatbelt 프로필로, Linux/WSL2에서는 `DS_WORKER_SANDBOX=on`을 설정하면 `bwrap`(bubblewrap)으로 파일 읽기·쓰기·IPC·네트워크를 기본 거부합니다. `DS_WORKER_SANDBOX=on`은 신뢰 홈 설정(`~/.config/ds-worker/config`)과 리다이렉트된 `--config`/`DS_CONFIG`/`XDG_CONFIG_HOME` 설정 파일 모두에서 허용되며, 리다이렉트 설정의 `on`은 신뢰 홈이 `off`여도 샌드박스를 강제합니다. 반면 `DS_WORKER_SANDBOX=off`와 `DS_VERIFY_NETWORK=loopback`은 신뢰 홈 설정 파일 전용으로 리다이렉트 설정에서는 거부됩니다. 환경변수의 `DS_WORKER_SANDBOX`·`DS_VERIFY_NETWORK`는 무시됩니다. 네이티브 Windows 11은 `DS_WORKER_SANDBOX=off` 기본값으로 Git Bash에서 OS 샌드박스 없이 실행되며 명시적 `on`은 지원되지 않습니다.
 - **통일된 URL + 선택적 API 키**: 로컬 모델이면 API 키를 비워두고, 외부 API면 `DS_*_API_KEY_ENV`(권장) 또는 `0600` 설정 파일의 직접 키를 사용합니다.
 - **5개 역할 개별 오버라이드**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` 전부 기본 프로필을 상속하며 역할별로 모델·엔드포인트·effort·예산을 따로 지정할 수 있습니다. `DS_WIRE=responses`는 0-도구 역할(`critic`, `direct`)에서만 지원되며, 도구를 사용하는 역할(`explorer`, `reviewer`, `worker`)은 `chat`만 허용하고 `responses`를 거부합니다.
 - **자동 `reasoning_effort` 폴백**: `local` 프리셋은 기본값으로 `DS_EFFORT=max`를 설정하며, 로컬 서버(vLLM, SGLang, llama.cpp 등)가 `reasoning_effort`를 HTTP `400`/`422`로 거부하면 해당 파라미터를 자동으로 제거해 재시도합니다(`ds-doctor --probe-effort`로 사전 확인 가능).
@@ -133,8 +133,9 @@ DS_MAX_RUNTIME=3600            # 초 (전체 최대 실행 시간)
 DS_STATE_DIR=~/.local/state/ds-worker
 # DS_ALLOW_DOTENV=               # unset: block remote, allow loopback; 1/true: allow everywhere; 0/false: block everywhere
 
-# 기본 설정 파일(~/.config/ds-worker/config)에서만 허용되며,
-# 환경변수·CLI·--config 외부 파일에서는 보안상 거부됨
+# DS_WORKER_SANDBOX=on은 신뢰 홈 및 리다이렉트 설정 파일 모두에서 허용(리다이렉트 on은 신뢰 홈 off도 강제),
+# DS_WORKER_SANDBOX=off와 DS_VERIFY_NETWORK=loopback은 신뢰 홈 설정 파일 전용(리다이렉트 설정에서 거부)
+# 환경변수의 DS_WORKER_SANDBOX·DS_VERIFY_NETWORK는 무시됨; 네이티브 Windows는 명시적 on 미지원
 #DS_WORKER_SANDBOX=on          # on | off (macOS 기본 on; Linux/WSL2 기본 off (bwrap 옵트인); Windows 기본 off)
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
