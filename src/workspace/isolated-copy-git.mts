@@ -234,12 +234,17 @@ export function mustGit(gitDir: string, args: string[], deadlineMs?: number): vo
   }
 }
 
-function gitAt(cwd: string, args: string[], deadlineMs?: number) {
+function remoteBranchRef(branch: string): string {
+  return /^head\//i.test(branch) ? `refs/dswork/origin/${branch}` : `refs/remotes/origin/${branch}`;
+}
+
+function gitAt(cwd: string, args: string[], deadlineMs?: number, input?: string) {
   return withWin32ShortSource(cwd, (shortCwd) => {
     const timeout = remainingMs(deadlineMs);
     const call = win32GitCwdArgs(shortCwd, args);
     const r = spawnSync("git", ["-c", `core.hooksPath=${DEV_NULL}`, "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...(IS_WIN32 ? ["-c", "core.longpaths=true"] : []), ...call.args], {
       cwd: call.cwd,
+      input,
       env: cleanGitEnv(),
       encoding: "utf8",
       maxBuffer: Infinity,
@@ -271,23 +276,20 @@ function initializeWin32Clone(
     throw new Error(`git remote add failed: ${`${remRes.stderr ?? ""}${remRes.error?.message ?? ""}`.trim()}`);
   }
   const fileUrl = pathToFileURL(effSource).href;
-  const forEachRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/heads/"], deadlineMs);
+  const forEachRes = gitAt(effSource, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"], deadlineMs);
   if (forEachRes.status !== 0) {
     throw new Error(`git for-each-ref failed: ${`${forEachRes.stderr ?? ""}${forEachRes.error?.message ?? ""}`.trim() || `exit ${forEachRes.status ?? "?"}`}`);
   }
-  const hasBranches = (forEachRes.stdout ?? "").trim() !== "";
+  const branches = (forEachRes.stdout ?? "").split(/\r?\n/).filter(Boolean);
   const tagRes = gitAt(effSource, ["for-each-ref", "--count=1", "refs/tags/"], deadlineMs);
   if (tagRes.status !== 0) {
     throw new Error(`git for-each-ref tags failed: ${`${tagRes.stderr ?? ""}${tagRes.error?.message ?? ""}`.trim() || `exit ${tagRes.status ?? "?"}`}`);
   }
   const hasTags = (tagRes.stdout ?? "").trim() !== "";
-  const refspecs: string[] = [];
-  if (hasBranches) refspecs.push("+refs/heads/*:refs/remotes/origin/*");
-  const trackHead = symRef !== "" && !symRef.startsWith("refs/heads/HEAD/");
-  if (hasBranches && trackHead) refspecs.push("^refs/heads/HEAD/*");
+  const refspecs = branches.map(name => `+refs/heads/${name}:${remoteBranchRef(name)}`);
   if (hasTags) refspecs.push("+refs/tags/*:refs/tags/*");
   if (refspecs.length > 0) {
-    const fetchRes = gitAt(clone, ["fetch", "--quiet", "--update-shallow", fileUrl, ...refspecs], deadlineMs);
+    const fetchRes = gitAt(clone, ["fetch", "--quiet", "--update-shallow", "--stdin", fileUrl], deadlineMs, refspecs.join("\n") + "\n");
     if (fetchRes.status !== 0) {
       const errMsg = `${fetchRes.stderr ?? ""}${fetchRes.error?.message ?? ""}`.trim();
       if (/promisor|partial|missing|could not read|unable to access/i.test(errMsg)) {
@@ -298,11 +300,11 @@ function initializeWin32Clone(
   }
   if (symRef !== "") {
     const branchName = symRef.replace(/^refs\/heads\//, "");
-    const remoteRef = `refs/remotes/origin/${branchName}`;
+    const remoteRef = remoteBranchRef(branchName);
     if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
       for (const args of [
         ["update-ref", symRef, remoteRef],
-        ...(trackHead ? [["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef]] : []),
+        ["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef],
         ["config", `branch.${branchName}.remote`, "origin"],
         ["config", `branch.${branchName}.merge`, symRef],
       ]) {

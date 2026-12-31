@@ -1,3 +1,4 @@
+import { envValue } from "../platform/io.mjs";
 import { normalizeEndpointForBinding } from "../config/config.mjs";
 import { FIREWORKS_FALLBACK_MODELS, FIREWORKS_US_FALLBACK_MODELS, } from "../http/fireworks-catalog.mjs";
 import { validateV3Endpoint } from "../http/http-client.mjs";
@@ -135,10 +136,7 @@ export function detectPresetFromEndpoint(endpoint) {
     return null;
 }
 export function readEnv(env, name) {
-    if (name === "" || !Object.hasOwn(env, name))
-        return "";
-    const val = env[name];
-    return typeof val === "string" ? val : "";
+    return name === "" ? "" : envValue(env, name) ?? "";
 }
 export function firstDetectedEnv(preset, env) {
     for (const name of preset?.envVars ?? []) {

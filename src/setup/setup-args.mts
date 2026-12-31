@@ -195,8 +195,8 @@ export function applyNonInteractivePreset(
       }
       const baseHasAuth = (existingEntries.get("DS_API_KEY") ?? "") !== ""
         || (existingEntries.get("DS_API_KEY_ENV") ?? "") !== ""
-        || (env.DS_API_KEY ?? "") !== ""
-        || (env.DS_API_KEY_ENV ?? "") !== "";
+        || (envValue(env, "DS_API_KEY") ?? "") !== ""
+        || (envValue(env, "DS_API_KEY_ENV") ?? "") !== "";
       if (!(endpointSameOrigin && roleHasAuth) && baseHasAuth) {
         updates.set(envKey, "");
         updates.set(directKey, "");

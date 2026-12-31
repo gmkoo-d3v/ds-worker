@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { readConfigSnapshot, resolveRoleConfig } from "../../src/config/config.mts";
 import { withCodexConfigLock } from "../../src/connect/connect-toml-fs.mts";
@@ -135,4 +136,77 @@ test("failure reading a newly created lock permits immediate retry", t => {
 
 test("apply preflight refuses every NTFS control character", windows, () => {
   for (let i = 0; i < 32; i++) assert.equal(unsafeGitPathSegment("b" + String.fromCharCode(i) + ".txt"), true);
+});
+
+
+for (const tool of ["p", "tool.bin"]) {
+  test(`watchdog preserves the requested image for ${tool}`, windows, async t => {
+    const cwd = temp(t);
+    const explicit = tool === "tool.bin";
+    const expected = explicit ? join(cwd, tool) : join(cwd, " bin", "p.exe");
+    const shadow = explicit ? expected + ".exe" : join(cwd, "bin", "p.exe");
+    for (const dir of [" bin", "bin"]) fs.mkdirSync(join(cwd, dir));
+    for (const path of [expected, shadow]) fs.copyFileSync(process.execPath, path);
+    const argv = [explicit ? expected : tool, "-e", "console.log(process.execPath)"];
+    assert.equal(await watch(cwd, argv, { PATH: '" bin"', SystemRoot: process.env.SystemRoot! }, true), 0);
+    assert.equal(fs.readFileSync(join(cwd, "out"), "utf8").trim(), expected);
+  });
+}
+
+test("directory arguments cannot select adjacent executables", windows, async t => {
+  const cwd = temp(t);
+  const dir = join(cwd, "sub");
+  const inner = join(dir, "inner");
+  fs.mkdirSync(inner, { recursive: true });
+  fs.copyFileSync(process.execPath, dir + ".exe");
+  for (const tool of ["", ".", "..", dir + "\\", dir + "/", dir + "\\.", inner + "\\.."]) {
+    assert.equal(findOnPath(tool, tool === ".." ? inner : dir), null);
+  }
+  assert.equal(await watch(cwd, ["sub\\", "-e", "process.exit(0)"], { SystemRoot: process.env.SystemRoot! }, true), 127);
+});
+
+for (const prefix of ["HEAD", "head", "Head"]) {
+  for (const active of [false, true]) {
+    test(`remote history survives ${prefix}/hidden with active=${active}`, windows, t => {
+      const src = temp(t);
+      const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+      const commit = () => git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
+      git(src, "init", "-q", "-b", "main");
+      commit();
+      git(src, "switch", "-qc", prefix + "/hidden");
+      commit();
+      const tip = git(src, "rev-parse", "HEAD");
+      if (!active) git(src, "switch", "-q", "main");
+      const { work } = prepareRun(temp(t), src);
+      assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), git(src, "rev-parse", "HEAD"));
+      assert.equal(git(work, "rev-list", "--count", "--all"), "2");
+      git(work, "cat-file", "-e", tip);
+      assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + prefix + "/hidden"), tip);
+    });
+  }
+}
+
+for (const key of ["Ds_Api_Key", "Ds_Api_Key_Env"]) {
+  test(`keyless role clears inherited ${key}`, windows, async t => {
+    const HOME = temp(t);
+    const env = { HOME, DS_CONFIG: join(HOME, "config"), [key]: "BASE_TOKEN", BASE_TOKEN: "test-value" };
+    fs.writeFileSync(env.DS_CONFIG, 'DS_ENDPOINT="http://127.0.0.1:8000/v1"\n');
+    assert.equal(await runSetup(["--non-interactive", "--no-doctor", "--preset", "local", "--role", "direct", "--model", "m"], { env }), 0);
+    assert.equal(resolveRoleConfig("direct", readConfigSnapshot(env.DS_CONFIG), {}, env).apiKey, "");
+  });
+}
+
+test("hosted setup detects mixed-case alternate key", windows, async t => {
+  const HOME = temp(t);
+  const env = { HOME, DS_CONFIG: join(HOME, "config"), Commandcode_Api_Key: "test-value" };
+  assert.equal(await runSetup(["--non-interactive", "--no-doctor", "--preset", "commandcode", "--model", "m"], { env }), 0);
+  assert.equal(readConfigSnapshot(env.DS_CONFIG).entries.get("DS_API_KEY_ENV"), "COMMANDCODE_API_KEY");
+});
+
+test("mixed-case dummy key still warns", windows, async t => {
+  const HOME = temp(t);
+  const env = { HOME, DS_CONFIG: join(HOME, "config"), Openai_Api_Key: "dummy" };
+  const stderr = new PassThrough();
+  assert.equal(await runSetup(["--non-interactive", "--no-doctor", "--api-key-env", "OPENAI_API_KEY"], { env, stderr }), 0);
+  assert.match(String(stderr.read()), /warning: DS_API_KEY_ENV/);
 });

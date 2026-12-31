@@ -1,3 +1,4 @@
+import { envValue } from "../platform/io.mts";
 import { normalizeEndpointForBinding } from "../config/config.mts";
 import {
   FIREWORKS_FALLBACK_MODELS,
@@ -163,9 +164,7 @@ export function detectPresetFromEndpoint(endpoint: string): SetupPreset | null {
 }
 
 export function readEnv(env: NodeJS.ProcessEnv, name: string): string {
-  if (name === "" || !Object.hasOwn(env, name)) return "";
-  const val = env[name];
-  return typeof val === "string" ? val : "";
+  return name === "" ? "" : envValue(env, name) ?? "";
 }
 
 export function firstDetectedEnv(preset: SetupPreset | null, env: NodeJS.ProcessEnv): string | null {

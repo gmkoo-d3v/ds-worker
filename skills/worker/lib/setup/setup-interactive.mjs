@@ -1,4 +1,5 @@
 import { V3_ROLES, buildRedactor, collectSecretValues, isSecretLikeEnvName, normalizeEndpointForBinding, readConfigSnapshot, } from "../config/config.mjs";
+import { envValue } from "../platform/io.mjs";
 import { FIREWORKS_MODEL_CONTEXTS } from "../http/fireworks-catalog.mjs";
 import { SETUP_PRESETS, buildLocalEndpoint, detectPresetFromEndpoint, firstDetectedEnv, parseLocalEndpointDefaults, readEnv, } from "./setup-presets.mjs";
 import { describeV3Endpoint, probeModels, validateV3Endpoint } from "../http/http-client.mjs";
@@ -218,8 +219,8 @@ class SetupWizard {
                 const roleHasAuth = (existingEntries.get(apiKeyName) ?? "") !== "" || (existingEntries.get(apiKeyEnvName) ?? "") !== "";
                 const baseHasAuth = role !== null && ((existingEntries.get("DS_API_KEY") ?? "") !== ""
                     || (existingEntries.get("DS_API_KEY_ENV") ?? "") !== ""
-                    || (env.DS_API_KEY ?? "") !== ""
-                    || (env.DS_API_KEY_ENV ?? "") !== "");
+                    || (envValue(env, "DS_API_KEY") ?? "") !== ""
+                    || (envValue(env, "DS_API_KEY_ENV") ?? "") !== "");
                 if (endpointSameOrigin && roleHasAuth) {
                 }
                 else {

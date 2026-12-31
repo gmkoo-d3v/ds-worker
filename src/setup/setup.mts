@@ -21,7 +21,7 @@ import {
   validateSetupEntry,
 } from "./setup-storage.mts";
 import type { ExistingSnapshot } from "./setup-storage.mts";
-import { callerDir, foldPath } from "../platform/io.mts";
+import { callerDir, envValue, foldPath } from "../platform/io.mts";
 import { API_KEY_ENV_RE, roleKey, effectiveRuntimeContextWindow, applyNonInteractivePreset, parseSetupArgs } from "./setup-args.mts";
 import type { SetupOptions } from "./setup-args.mts";
 import { runInteractiveSetup } from "./setup-interactive.mts";
@@ -226,7 +226,7 @@ export async function runSetup(argv: string[], opts: SetupOptions = {}): Promise
     if (isDirectKeyName(k)) {
       candidate = v;
     } else if ((k === "DS_API_KEY_ENV" || k.endsWith("_API_KEY_ENV")) && API_KEY_ENV_RE.test(v)) {
-      candidate = typeof env[v] === "string" ? env[v]! : "";
+      candidate = envValue(env, v) ?? "";
     }
     const reason = findDummyOrShortApiKeyReason(candidate);
     if (reason !== null) {

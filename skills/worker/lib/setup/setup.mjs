@@ -6,7 +6,7 @@ import { canonicalPath, findDummyOrShortApiKeyReason, overlapsPi, trustedConfigP
 import { SETUP_PRESETS } from "./setup-presets.mjs";
 import { probeModels, validateV3Endpoint } from "../http/http-client.mjs";
 import { SetupError, checkParentDirSafe, clearStaleAuth, isDirectKeyName, parseExistingEntries, readExistingForUpdate, updateConfigFileAtomic, validateConfigUpdate, validateMergedAuthAndTransport, validateMergedWireConfig, validateSetupEntry, } from "./setup-storage.mjs";
-import { callerDir, foldPath } from "../platform/io.mjs";
+import { callerDir, envValue, foldPath } from "../platform/io.mjs";
 import { API_KEY_ENV_RE, roleKey, effectiveRuntimeContextWindow, applyNonInteractivePreset, parseSetupArgs } from "./setup-args.mjs";
 import { runInteractiveSetup } from "./setup-interactive.mjs";
 export { SETUP_PRESETS };
@@ -195,7 +195,7 @@ export async function runSetup(argv, opts = {}) {
             candidate = v;
         }
         else if ((k === "DS_API_KEY_ENV" || k.endsWith("_API_KEY_ENV")) && API_KEY_ENV_RE.test(v)) {
-            candidate = typeof env[v] === "string" ? env[v] : "";
+            candidate = envValue(env, v) ?? "";
         }
         const reason = findDummyOrShortApiKeyReason(candidate);
         if (reason !== null) {

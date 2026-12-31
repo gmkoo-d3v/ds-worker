@@ -1,12 +1,12 @@
 import {
-  V3_ROLES,
+  V3_ROLES, type V3Role,
   buildRedactor,
   collectSecretValues,
   isSecretLikeEnvName,
   normalizeEndpointForBinding,
   readConfigSnapshot,
 } from "../config/config.mts";
-import type { V3Role } from "../config/config.mts";
+import { envValue } from "../platform/io.mts";
 import { FIREWORKS_MODEL_CONTEXTS } from "../http/fireworks-catalog.mts";
 import {
   SETUP_PRESETS,
@@ -232,8 +232,8 @@ class SetupWizard {
         const baseHasAuth = role !== null && (
           (existingEntries.get("DS_API_KEY") ?? "") !== ""
           || (existingEntries.get("DS_API_KEY_ENV") ?? "") !== ""
-          || (env.DS_API_KEY ?? "") !== ""
-          || (env.DS_API_KEY_ENV ?? "") !== ""
+          || (envValue(env, "DS_API_KEY") ?? "") !== ""
+          || (envValue(env, "DS_API_KEY_ENV") ?? "") !== ""
         );
         if (endpointSameOrigin && roleHasAuth) {
         } else {
