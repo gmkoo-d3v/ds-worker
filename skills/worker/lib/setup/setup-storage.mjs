@@ -2,6 +2,7 @@ import { writeAllSync } from "../platform/fs-retry.mjs";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, readSync, renameSync, rmdirSync, unlinkSync, } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { exactSnapshotStat } from "../config/config-paths.mjs";
 import { ConfigError, overlapsPi, serializeConfigValue } from "../config/config.mjs";
 import { IS_WIN32, absent, callerDir, openNoFollowSync } from "../platform/io.mjs";
 import { SetupError, isDirectKeyName, validateMergedWireConfig, validateMergedAuthAndTransport, validateSetupEntry, checkParentDirSafe, parseExistingEntries, clearStaleAuth, } from "./setup-storage-validate.mjs";
@@ -57,13 +58,19 @@ export function readExistingForUpdate(file) {
         closeSync(fd);
     }
 }
+function numericMs(ns) {
+    const seconds = ns / 1000000000n;
+    return Number(seconds) * 1000 + Number(ns % 1000000000n) / 1e6;
+}
 function sameStat(a, b) {
     if (!a || !b)
         return a === b;
+    if (!("mtimeNs" in b))
+        b = exactSnapshotStat(b) ?? b;
     if (!("mtimeNs" in b)) {
         return Number.isSafeInteger(b.ino) && Number.isSafeInteger(b.dev)
             && a.dev === BigInt(b.dev) && a.ino === BigInt(b.ino) && a.size === BigInt(b.size)
-            && a.mtimeMs === BigInt(Math.trunc(b.mtimeMs)) && a.ctimeMs === BigInt(Math.trunc(b.ctimeMs));
+            && numericMs(a.mtimeNs) === b.mtimeMs && numericMs(a.ctimeNs) === b.ctimeMs;
     }
     return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }

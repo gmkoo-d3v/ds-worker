@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { resolve } from "node:path";
 import { buildRedactor, collectSecretValues, configPath as defaultConfigPath, overlapsPi, readConfigSnapshot, resolveConfigPath, resolveStateDirFromSnapshot, } from "../config/config.mjs";
 import { MAX_LINE_BYTES, decodeBoundedBuffer } from "./mcp-protocol.mjs";
-import { IS_WIN32, callerDir, envValue, envValues } from "../platform/io.mjs";
+import { IS_WIN32, callerDir, envValue, envValues, windowsEnv } from "../platform/io.mjs";
 import { launchWin32Job } from "../platform/win32-job.mjs";
 import { CTRL_CHAR_RE, expandTildePath } from "./mcp-validation.mjs";
 export const DEFAULT_MAX_CHILD_STDOUT_BYTES = 256 * 1024;
@@ -203,7 +203,7 @@ export class McpProcessSupervisor {
             try {
                 if (IS_WIN32 && cliArgs[1] !== "--detach") {
                     owner = launchWin32Job([process.execPath, dsWorkerScript, ...cliArgs], {
-                        cwd: spawnOpts.cwd, env: { ...childEnv, PWD: spawnOpts.cwd }, input: spawnOpts.stdinText ?? "",
+                        cwd: spawnOpts.cwd, env: [childEnv, { PWD: spawnOpts.cwd }], input: spawnOpts.stdinText ?? "",
                     });
                     if (!owner)
                         throw new Error("Win32 job did not start");
@@ -212,7 +212,7 @@ export class McpProcessSupervisor {
                 else
                     child = spawn(process.execPath, [dsWorkerScript, ...cliArgs], {
                         cwd: spawnOpts.cwd,
-                        env: { ...childEnv, PWD: spawnOpts.cwd },
+                        env: IS_WIN32 ? windowsEnv([childEnv, { PWD: spawnOpts.cwd }]) : { ...childEnv, PWD: spawnOpts.cwd },
                         stdio: ["pipe", "pipe", "pipe"],
                         shell: false,
                         detached: true,

@@ -12,7 +12,7 @@ import {
   resolveStateDirFromSnapshot,
 } from "../config/config.mts";
 import { MAX_LINE_BYTES, decodeBoundedBuffer } from "./mcp-protocol.mts";
-import { IS_WIN32, callerDir, envValue, envValues } from "../platform/io.mts";
+import { IS_WIN32, callerDir, envValue, envValues, windowsEnv } from "../platform/io.mts";
 import { launchWin32Job, type Win32Job } from "../platform/win32-job.mts";
 import { CTRL_CHAR_RE, expandTildePath } from "./mcp-validation.mts";
 
@@ -297,13 +297,13 @@ export class McpProcessSupervisor {
       try {
         if (IS_WIN32 && cliArgs[1] !== "--detach") {
           owner = launchWin32Job([process.execPath, dsWorkerScript, ...cliArgs], {
-            cwd: spawnOpts.cwd, env: { ...childEnv, PWD: spawnOpts.cwd }, input: spawnOpts.stdinText ?? "",
+            cwd: spawnOpts.cwd, env: [childEnv, { PWD: spawnOpts.cwd }], input: spawnOpts.stdinText ?? "",
           });
           if (!owner) throw new Error("Win32 job did not start");
           child = owner.child;
         } else child = spawn(process.execPath, [dsWorkerScript, ...cliArgs], {
           cwd: spawnOpts.cwd,
-          env: { ...childEnv, PWD: spawnOpts.cwd },
+          env: IS_WIN32 ? windowsEnv([childEnv, { PWD: spawnOpts.cwd }]) : { ...childEnv, PWD: spawnOpts.cwd },
           stdio: ["pipe", "pipe", "pipe"],
           shell: false,
           detached: true,

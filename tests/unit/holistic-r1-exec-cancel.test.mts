@@ -94,7 +94,7 @@ test("F-02 search only PATH files and ignore directories", windows, async t => {
 test("F-02 exact environment without PATH", windows, async t => {
   const { run } = fixture(t);
   assert.equal(await run(["whoami"], { SystemRoot: process.env.SystemRoot! }, true), 127);
-  assert.equal(await run(["whoami"], {}), 127);
+  assert.equal(await run(["whoami"], {}, true), 127);
 });
 
 test("F-02 dotted stem and quoted PATH containing semicolon", windows, async t => {

@@ -72,7 +72,7 @@ export async function runWithWatchdog(command: string[], at: At, limits: Limits,
         try {
           owner = launchWin32Job(command, {
             cwd: at.cwd,
-            env: [inherited, ...(at.env ? [{ PATH: undefined }, at.env] : []), { PWD: at.cwd }],
+            env: [inherited, at.env ?? {}, { PWD: at.cwd }],
             input: at.input, stdout: outFd, stderr: errFd, cancel, deadlineMs: limits.deadlineMs,
           });
         } catch (error) {

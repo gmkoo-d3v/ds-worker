@@ -284,6 +284,9 @@ function initializeWin32Clone(clone, source, effSource, symRef, deadlineMs) {
     const refspecs = [];
     if (hasBranches)
         refspecs.push("+refs/heads/*:refs/remotes/origin/*");
+    const trackHead = symRef !== "" && !symRef.startsWith("refs/heads/HEAD/");
+    if (hasBranches && trackHead)
+        refspecs.push("^refs/heads/HEAD/*");
     if (hasTags)
         refspecs.push("+refs/tags/*:refs/tags/*");
     if (refspecs.length > 0) {
@@ -302,7 +305,7 @@ function initializeWin32Clone(clone, source, effSource, symRef, deadlineMs) {
         if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
             for (const args of [
                 ["update-ref", symRef, remoteRef],
-                ["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef],
+                ...(trackHead ? [["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef]] : []),
                 ["config", `branch.${branchName}.remote`, "origin"],
                 ["config", `branch.${branchName}.merge`, symRef],
             ]) {

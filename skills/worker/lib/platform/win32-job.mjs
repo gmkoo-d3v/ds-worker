@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readSync, statSync, unlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { envValue, findWindowsExecutable, windowsEnv } from "./io.mjs";
 import { ensureWin32JobRunnerExe } from "./win32-job-runner.mjs";
 export { ensureWin32JobRunnerExe };
 export function creationTime(ft) {
@@ -70,32 +71,6 @@ export function verifyReceipt(bytes, token, pid, exit, verifiedLive = false, flo
         + " (" + (r.win32Error || r.spawnError) + ", " + r.elapsedMs + " ms)";
     return { ...identity, ok, survivors: ok ? [] : live.length ? live : [pid], code: r.payloadExit, reason };
 }
-function windowsEnv(sources) {
-    const env = Object.create(null);
-    for (const source of Array.isArray(sources) ? sources : [sources]) {
-        for (const [key, value] of Object.entries(source))
-            env[key.toUpperCase()] = value;
-    }
-    return env;
-}
-function executable(name, cwd, env) {
-    if (!name)
-        throw new Error("Empty executable");
-    const dirs = /[\\/:]/.test(name) ? [cwd] : env.PATH?.match(/(?:[^;"]|"[^"]*")+/g) ?? [];
-    const suffixes = /\.(exe|com)$/i.test(name) ? [""] : ["", ".com", ".exe"];
-    for (const dir of dirs) {
-        const directory = dir.replaceAll('"', "");
-        if (!directory)
-            continue;
-        const base = resolve(cwd, directory, name);
-        for (const suffix of suffixes) {
-            const file = base + suffix;
-            if (statSync(file, { throwIfNoEntry: false })?.isFile())
-                return file;
-        }
-    }
-    throw new Error("Executable not found");
-}
 function readReceipt(path) {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536n || stat.nlink !== 1n)
@@ -123,7 +98,11 @@ function readReceipt(path) {
 }
 export function launchWin32Job(command, at) {
     const env = windowsEnv(at.env);
-    const exe = executable(command[0] ?? "", at.cwd, env);
+    if (!command[0])
+        throw new Error("Empty executable");
+    const exe = findWindowsExecutable(command[0], envValue(env, "PATH") ?? "", at.cwd);
+    if (!exe)
+        throw new Error("Executable not found");
     const runner = ensureWin32JobRunnerExe();
     const path = join(runner.dir, randomBytes(16).toString("hex") + ".json");
     const token = randomBytes(32);

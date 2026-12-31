@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { readConfigSnapshot, resolveRoleConfig } from "../../src/config/config.mts";
+import { withCodexConfigLock } from "../../src/connect/connect-toml-fs.mts";
+import { runBashInHands } from "../../src/hands/hands-bash.mts";
+import { McpProcessSupervisor, resolveMcpStartupConfig } from "../../src/mcp/mcp-process.mts";
+import { envValue, envValues, findOnPath } from "../../src/platform/io.mts";
+import { unsafeGitPathSegment } from "../../src/platform/path-match.mts";
+import { runWithWatchdog } from "../../src/platform/process-watchdog.mts";
+import { runSetup, updateConfigFileAtomic } from "../../src/setup/setup.mts";
+import { prepareRun } from "../../src/workspace/isolated-copy.mts";
+
+const windows = { skip: process.platform !== "win32" };
+
+function temp(t: TestContext) {
+  const root = fs.mkdtempSync(join(tmpdir(), "ds-hr2-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  return root;
+}
+
+test("remote HEAD survives a conflicting branch namespace", windows, t => {
+  const src = temp(t);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git(src, "init", "-q", "-b", "main");
+  git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
+  git(src, "branch", "HEAD/hidden");
+  const { work } = prepareRun(temp(t), src);
+  assert.equal(git(work, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/main");
+  assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), git(src, "rev-parse", "HEAD"));
+});
+
+async function watch(cwd: string, argv: string[], env: Record<string, string>, exactEnv?: boolean) {
+  const result = await runWithWatchdog(argv, {
+    cwd, stdout: join(cwd, "out"), stderr: join(cwd, "err"), env, exactEnv,
+  }, { idle: 0, max: 10, progress: 0 }, new AbortController().signal);
+  assert.equal(result.sweepOk, true);
+  return result.code;
+}
+
+test("non-exact overlays inherit PATH", windows, async t => {
+  for (const exact of [undefined, false]) assert.equal(await watch(temp(t), ["whoami"], { EXTRA: "1" }, exact), 0);
+});
+
+test("native programs take precedence over same-stem scripts", windows, async t => {
+  const bin = temp(t);
+  const exe = join(bin, "my.tool.exe");
+  fs.writeFileSync(join(bin, "my.tool"), "#!/bin/sh\n");
+  fs.copyFileSync(process.execPath, exe);
+  assert.equal(findOnPath("my.tool", bin)?.toLowerCase(), exe.toLowerCase());
+  assert.equal(await watch(bin, ["my.tool", "-e", "process.exit(9)"], { PATH: bin, SystemRoot: process.env.SystemRoot! }, true), 9);
+});
+
+test("snapshot Stats retain exact identity and reject a same-size edit", t => {
+  const path = join(temp(t), "config");
+  fs.writeFileSync(path, "DS_MODEL=old\n");
+  fs.utimesSync(path, 1, 1e9 + .0001);
+  const updates = new Map([["DS_MODEL", "abc"]]);
+  updateConfigFileAtomic(path, updates, { expectedStat: readConfigSnapshot(path).stat });
+  fs.writeFileSync(path, "DS_MODEL=abc\n");
+  fs.utimesSync(path, 1, 1e9 + .0001);
+  const previous = fs.statSync(path);
+  fs.writeFileSync(path, "DS_MODEL=new\n");
+  fs.utimesSync(path, 1, 1e9 + .0006);
+  const original = fs.fstatSync;
+  Object.assign(previous, { ino: 42, ctimeMs: 1000 });
+  fs.fstatSync = ((fd: number, opts: { bigint: true }) =>
+    Object.assign(original(fd, opts), { ino: 42n, ctimeMs: 1000n, ctimeNs: 1000000000n })) as typeof original;
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => updateConfigFileAtomic(path, updates, { expectedStat: previous }), /modified concurrently/);
+  } finally {
+    fs.fstatSync = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.readFileSync(path, "utf8"), "DS_MODEL=new\n");
+});
+
+test("worker Git Bash sees lowercase npm_config_cache", windows, async t => {
+  const cwd = temp(t);
+  const result = await runBashInHands({
+    role: "worker", rootDir: cwd, cwd, runDir: cwd, tmpDir: temp(t), fakeHome: temp(t), stateDir: temp(t),
+    sandbox: "off", cancel: new AbortController().signal, redact: x => x,
+  }, 'test -n "$npm_config_cache"', { isVerify: true });
+  assert.equal(result.exitCode, 0);
+});
+
+test("role, detached MCP and job agree on the final alias including unset", windows, async t => {
+  const cwd = temp(t);
+  const dsWorkerScript = join(cwd, "echo.cjs");
+  fs.writeFileSync(dsWorkerScript, "console.log(process.env.DS_MODEL)");
+  for (const Ds_Model of ["last", undefined]) {
+    const env = { HOME: cwd, DS_CONFIG: join(cwd, "config"), SystemRoot: process.env.SystemRoot, DS_MODEL: "first", Ds_Model };
+    assert.equal(envValue(env, "DS_MODEL"), Ds_Model);
+    assert.deepEqual(envValues(env, "DS_MODEL"), Ds_Model ? ["first", "last"] : ["first"]);
+    const config = resolveMcpStartupConfig([], { env, cwd, dsWorkerScript }, "");
+    assert.ok(typeof config !== "number");
+    const role = (source: NodeJS.ProcessEnv) => resolveRoleConfig("direct", readConfigSnapshot(config.cfgPath), {}, source);
+    assert.equal(role(config.baseEnv).model, role({ DS_MODEL: Ds_Model }).model);
+    const sup = new McpProcessSupervisor({ ...config, buildChildEnv: () => ({ ok: true, env: config.baseEnv }) });
+    for (const args of [["direct", "--detach"], ["status", "run"]]) {
+      assert.equal((await sup.spawn(args, { cwd })).stdout.trim(), String(Ds_Model));
+    }
+  }
+});
+
+test("setup preserves mixed-case context windows", windows, async t => {
+  for (const key of ["Ds_Context_Window", "Ds_Direct_Context_Window"]) {
+    const home = temp(t);
+    const env = { HOME: home, DS_CONFIG: join(home, "config"), [key]: "32768" };
+    assert.equal(await runSetup(["--non-interactive", "--no-doctor", "--role", "direct", "--model", "m"], { env }), 0);
+    assert.equal(resolveRoleConfig("direct", readConfigSnapshot(env.DS_CONFIG), {}, env).contextWindow, 32768);
+    assert.equal(readConfigSnapshot(env.DS_CONFIG).entries.has("DS_DIRECT_CONTEXT_WINDOW"), false);
+  }
+});
+
+test("failure reading a newly created lock permits immediate retry", t => {
+  const cfg = join(temp(t), "config.toml");
+  const original = fs.fstatSync;
+  fs.fstatSync = () => { throw new Error("EIO"); };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => withCodexConfigLock(cfg, () => {}), /EIO/);
+  } finally {
+    fs.fstatSync = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.existsSync(cfg + ".lock"), false);
+  assert.equal(withCodexConfigLock(cfg, () => 1), 1);
+});
+
+test("apply preflight refuses every NTFS control character", windows, () => {
+  for (let i = 0; i < 32; i++) assert.equal(unsafeGitPathSegment("b" + String.fromCharCode(i) + ".txt"), true);
+});

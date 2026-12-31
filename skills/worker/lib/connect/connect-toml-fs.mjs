@@ -1,7 +1,7 @@
 import { fsyncDir, writeAllSync } from "../platform/fs-retry.mjs";
 import { StaleLockRecovery } from "../platform/lock-file.mjs";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, readSync, renameSync, unlinkSync, utimesSync, writeFileSync, } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, readFileSync, readSync, renameSync, unlinkSync, utimesSync, writeFileSync, } from "node:fs";
 import { dirname, join, parse, resolve, sep } from "node:path";
 import { overlapsPi, validateConfigDirAncestors } from "../config/config.mjs";
 import { IS_WIN32, absent, openNoFollowSync } from "../platform/io.mjs";
@@ -67,6 +67,21 @@ function tryRecoverStaleCodexLock(lockPath, dir) {
         staleAsidePrefix: ".config.toml.lock.stale-",
     });
 }
+function recoverLockIdentity(fd, path) {
+    try {
+        return fstatSync(fd, { bigint: true });
+    }
+    catch { }
+    try {
+        const marker = randomBytes(32);
+        writeAllSync(fd, marker);
+        const stat = lstatSync(path, { bigint: true });
+        if (stat.isFile() && stat.size === BigInt(marker.length) && readFileSync(path).equals(marker))
+            return stat;
+    }
+    catch { }
+    return null;
+}
 export function withCodexConfigLock(codexConfig, fn) {
     const absConfig = resolve(codexConfig);
     const dir = dirname(absConfig);
@@ -117,6 +132,7 @@ export function withCodexConfigLock(codexConfig, fn) {
     }
     catch (error) {
         if (lockFd >= 0) {
+            lockStat ??= recoverLockIdentity(lockFd, lockPath);
             try {
                 closeSync(lockFd);
             }

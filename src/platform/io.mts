@@ -19,14 +19,36 @@ export function hasWin32Stream(path: string): boolean {
   return withoutWin32Stream(path) !== path;
 }
 
+function* envEntries(env: NodeJS.ProcessEnv, key?: string): Generator<[string, string | undefined]> {
+  if (!IS_WIN32 && key !== undefined) {
+    if (Object.hasOwn(env, key)) yield [key, env[key]];
+    return;
+  }
+  const upper = key?.toUpperCase();
+  for (const name of Object.keys(env)) {
+    if (upper === undefined || name.toUpperCase() === upper) yield [name, env[name]];
+  }
+}
+
+function selectedEntries(sources: NodeJS.ProcessEnv[], key?: string) {
+  const entries = new Map<string, [string, string | undefined]>();
+  for (const source of sources) {
+    for (const entry of envEntries(source, key)) entries.set(entry[0].toUpperCase(), entry);
+  }
+  return entries;
+}
+
+export function windowsEnv(sources: NodeJS.ProcessEnv | NodeJS.ProcessEnv[]): NodeJS.ProcessEnv {
+  return Object.fromEntries(selectedEntries(Array.isArray(sources) ? sources : [sources]).values());
+}
+
 export function envValues(env: NodeJS.ProcessEnv, key: string): string[] {
-  const upper = key.toUpperCase();
-  const names = IS_WIN32 ? Object.keys(env).filter(k => k.toUpperCase() === upper) : [key];
-  return names.map(k => Object.hasOwn(env, k) ? env[k] : undefined).filter((v): v is string => typeof v === "string");
+  return Array.from(envEntries(env, key), entry => entry[1]).filter((v): v is string => typeof v === "string");
 }
 
 export function envValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
-  return envValues(env, key).at(-1);
+  const value = selectedEntries([env], key).get(key.toUpperCase())?.[1];
+  return typeof value === "string" ? value : undefined;
 }
 
 export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -41,7 +63,7 @@ export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
 
 export function isInvalidWin32Segment(seg: string): boolean {
   if (seg === "." || seg === "..") return false;
-  if (/[<>:"|?*]/.test(seg)) return true;
+  if (/[\x00-\x1f<>:"|?*]/.test(seg)) return true;
   if (/[. ]$/.test(seg)) return true;
   if (/^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i.test(seg)) return true;
   return false;
@@ -362,23 +384,19 @@ export function jqString(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-function splitWin32PathEnv(rawPath: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let inQuotes = false;
-  for (let i = 0; i < rawPath.length; i += 1) {
-    const ch = rawPath[i]!;
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-    } else if (ch === ";" && !inQuotes) {
-      out.push(cur);
-      cur = "";
-    } else {
-      cur += ch;
+export function findWindowsExecutable(tool: string, rawPath: string, cwd: string, extensions = [".com", ".exe"]): string | null {
+  const explicit = /[\\/:]/.test(tool);
+  const folders = explicit ? ["."] : (rawPath.match(/(?:[^;"]|"[^"]*")+/g) ?? [])
+    .map(dir => dir.replaceAll('"', "").trim()).filter(Boolean);
+  const bases = folders.map(dir => resolve(cwd, dir, tool));
+  if (!extensions.some(ext => tool.toLowerCase().endsWith(ext.toLowerCase()))) {
+    for (const base of bases) {
+      for (const ext of extensions) {
+        if (statSync(base + ext, { throwIfNoEntry: false })?.isFile()) return base + ext;
+      }
     }
   }
-  out.push(cur);
-  return out;
+  return bases.find(file => statSync(file, { throwIfNoEntry: false })?.isFile()) ?? null;
 }
 
 export function findOnPath(tool: string, pathEnv?: string): string | null {
@@ -386,35 +404,15 @@ export function findOnPath(tool: string, pathEnv?: string): string | null {
     ? pathEnv
     : (process.env.PATH === undefined ? (IS_WIN32 ? "" : "/usr/bin:/bin") : process.env.PATH);
   if (rawPath === "") return null;
-  if (!IS_WIN32) {
-    for (const folder of rawPath.split(delimiter)) {
-      if (folder === "") continue;
-      const file = join(folder, tool);
-      if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-      try { accessSync(file, constants.X_OK); return file; } catch {}
-    }
-    return null;
+  if (IS_WIN32) {
+    const extensions = (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").map(e => e.trim()).filter(Boolean);
+    return findWindowsExecutable(tool, rawPath, process.cwd(), extensions);
   }
-  const rawExt = process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD";
-  const exts = rawExt.split(";").map((e) => e.trim()).filter((e) => e !== "");
-  const hasExt = /\.[A-Za-z0-9]+$/.test(tool);
-  const folders = splitWin32PathEnv(rawPath).map((f) => f.trim()).filter((f) => f !== "");
-  if (hasExt) {
-    for (const folder of folders) {
-      const file = join(folder, tool);
-      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-    }
-    return null;
-  }
-  for (const folder of folders) {
-    for (const e of exts) {
-      const file = join(folder, `${tool}${e}`);
-      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-    }
-  }
-  for (const folder of folders) {
+  for (const folder of rawPath.split(delimiter)) {
+    if (folder === "") continue;
     const file = join(folder, tool);
-    if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    try { accessSync(file, constants.X_OK); return file; } catch {}
   }
   return null;
 }

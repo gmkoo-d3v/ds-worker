@@ -298,8 +298,8 @@ function checkDirectKeySecurity(file: string, stat: Stats): string | null {
 const identityFields = ["dev", "ino", "uid", "mode", "size", "mtimeMs", "ctimeMs"] as const;
 const snapshotStats = new WeakMap<Stats, { exact: BigIntStats; original: Pick<Stats, typeof identityFields[number]> }>();
 
-export function exactSnapshotStat(snapshot: ConfigSnapshot): BigIntStats | undefined {
-  const stat = snapshot.stat;
+export function exactSnapshotStat(snapshot: ConfigSnapshot | Stats): BigIntStats | undefined {
+  const stat = "stat" in snapshot ? snapshot.stat : snapshot;
   if (!stat) return undefined;
   const saved = snapshotStats.get(stat);
   return saved && identityFields.every(key => stat[key] === saved.original[key]) ? saved.exact : undefined;

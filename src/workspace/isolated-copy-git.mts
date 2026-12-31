@@ -283,6 +283,8 @@ function initializeWin32Clone(
   const hasTags = (tagRes.stdout ?? "").trim() !== "";
   const refspecs: string[] = [];
   if (hasBranches) refspecs.push("+refs/heads/*:refs/remotes/origin/*");
+  const trackHead = symRef !== "" && !symRef.startsWith("refs/heads/HEAD/");
+  if (hasBranches && trackHead) refspecs.push("^refs/heads/HEAD/*");
   if (hasTags) refspecs.push("+refs/tags/*:refs/tags/*");
   if (refspecs.length > 0) {
     const fetchRes = gitAt(clone, ["fetch", "--quiet", "--update-shallow", fileUrl, ...refspecs], deadlineMs);
@@ -300,7 +302,7 @@ function initializeWin32Clone(
     if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
       for (const args of [
         ["update-ref", symRef, remoteRef],
-        ["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef],
+        ...(trackHead ? [["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef]] : []),
         ["config", `branch.${branchName}.remote`, "origin"],
         ["config", `branch.${branchName}.merge`, symRef],
       ]) {

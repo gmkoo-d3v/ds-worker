@@ -5,7 +5,7 @@ import { SETUP_PRESETS, firstDetectedEnv, isValidLocalEndpoint } from "./setup-p
 import type { SetupPreset } from "./setup-presets.mts";
 import { probeModels } from "../http/http-client.mts";
 import { SetupError, isDirectKeyName } from "./setup-storage.mts";
-import { callerDir } from "../platform/io.mts";
+import { callerDir, envValue } from "../platform/io.mts";
 
 export const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -132,7 +132,7 @@ export function effectiveRuntimeContextWindow(
   const baseFileCw = updates.has("DS_CONTEXT_WINDOW")
     ? updates.get("DS_CONTEXT_WINDOW")!
     : (existingEntries.get("DS_CONTEXT_WINDOW") ?? "");
-  const baseEnvCw = typeof env.DS_CONTEXT_WINDOW === "string" ? env.DS_CONTEXT_WINDOW : "";
+  const baseEnvCw = envValue(env, "DS_CONTEXT_WINDOW") ?? "";
   if (targetRole === null) {
     return baseEnvCw || baseFileCw;
   }
@@ -140,7 +140,7 @@ export function effectiveRuntimeContextWindow(
   const roleFileCw = updates.has(roleCwKey)
     ? updates.get(roleCwKey)!
     : (existingEntries.get(roleCwKey) ?? "");
-  const roleEnvCw = typeof env[roleCwKey] === "string" ? env[roleCwKey]! : "";
+  const roleEnvCw = envValue(env, roleCwKey) ?? "";
   return roleEnvCw || roleFileCw || baseEnvCw || baseFileCw;
 }
 

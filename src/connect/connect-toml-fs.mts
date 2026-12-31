@@ -11,6 +11,7 @@ import {
   fsyncSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   readSync,
   renameSync,
   unlinkSync,
@@ -88,6 +89,17 @@ function tryRecoverStaleCodexLock(lockPath: string, dir: string): boolean {
   });
 }
 
+function recoverLockIdentity(fd: number, path: string): BigIntStats | null {
+  try { return fstatSync(fd, { bigint: true }); } catch {}
+  try {
+    const marker = randomBytes(32);
+    writeAllSync(fd, marker);
+    const stat = lstatSync(path, { bigint: true });
+    if (stat.isFile() && stat.size === BigInt(marker.length) && readFileSync(path).equals(marker)) return stat;
+  } catch {}
+  return null;
+}
+
 export function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
   const absConfig = resolve(codexConfig);
   const dir = dirname(absConfig);
@@ -136,6 +148,7 @@ export function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
     lockFd = -1;
   } catch (error) {
     if (lockFd >= 0) {
+      lockStat ??= recoverLockIdentity(lockFd, lockPath);
       try { closeSync(lockFd); } catch {}
       lockFd = -1;
     }

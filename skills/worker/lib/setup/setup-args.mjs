@@ -3,7 +3,7 @@ import { V3_ROLES, configPath, normalizeEndpointForBinding, resolveConfigPath } 
 import { SETUP_PRESETS, firstDetectedEnv, isValidLocalEndpoint } from "./setup-presets.mjs";
 import { probeModels } from "../http/http-client.mjs";
 import { SetupError, isDirectKeyName } from "./setup-storage.mjs";
-import { callerDir } from "../platform/io.mjs";
+import { callerDir, envValue } from "../platform/io.mjs";
 export const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -104,7 +104,7 @@ export function effectiveRuntimeContextWindow(targetRole, existingEntries, updat
     const baseFileCw = updates.has("DS_CONTEXT_WINDOW")
         ? updates.get("DS_CONTEXT_WINDOW")
         : (existingEntries.get("DS_CONTEXT_WINDOW") ?? "");
-    const baseEnvCw = typeof env.DS_CONTEXT_WINDOW === "string" ? env.DS_CONTEXT_WINDOW : "";
+    const baseEnvCw = envValue(env, "DS_CONTEXT_WINDOW") ?? "";
     if (targetRole === null) {
         return baseEnvCw || baseFileCw;
     }
@@ -112,7 +112,7 @@ export function effectiveRuntimeContextWindow(targetRole, existingEntries, updat
     const roleFileCw = updates.has(roleCwKey)
         ? updates.get(roleCwKey)
         : (existingEntries.get(roleCwKey) ?? "");
-    const roleEnvCw = typeof env[roleCwKey] === "string" ? env[roleCwKey] : "";
+    const roleEnvCw = envValue(env, roleCwKey) ?? "";
     return roleEnvCw || roleFileCw || baseEnvCw || baseFileCw;
 }
 export function applyNonInteractivePreset(preset, role, existingEntries, updates, env) {

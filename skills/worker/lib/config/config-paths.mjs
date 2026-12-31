@@ -311,7 +311,7 @@ function checkDirectKeySecurity(file, stat) {
 const identityFields = ["dev", "ino", "uid", "mode", "size", "mtimeMs", "ctimeMs"];
 const snapshotStats = new WeakMap();
 export function exactSnapshotStat(snapshot) {
-    const stat = snapshot.stat;
+    const stat = "stat" in snapshot ? snapshot.stat : snapshot;
     if (!stat)
         return undefined;
     const saved = snapshotStats.get(stat);
