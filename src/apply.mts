@@ -1791,18 +1791,22 @@ function claim(locks: string, at: string, token: string, warnings: string[]): bo
     }
   }
   if (fresh === "") throw new Error(`could not create unique lock staging folder in ${locks}`);
-  chmodSync(fresh, 0o700);
-  writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
-  chmodSync(join(fresh, "pid"), 0o600);
+  let renaming = false;
   try {
+    chmodSync(fresh, 0o700);
+    writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
+    chmodSync(join(fresh, "pid"), 0o600);
+    renaming = true;
     renameSync(fresh, at);
     return true;
   } catch (error) {
     const left = removeRun(fresh);
     if (left.length > 0) warnings.push(`could not remove ${left.join(", ")}`);
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST" || code === "ENOTEMPTY") return false;
-    if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) return false;
+    if (renaming) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "ENOTEMPTY") return false;
+      if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) return false;
+    }
     throw error;
   }
 }

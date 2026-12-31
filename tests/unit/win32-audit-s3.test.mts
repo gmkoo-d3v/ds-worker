@@ -1,12 +1,13 @@
 import "./isolated-env.mts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { applyNamed, readLifecycle, writeLifecycle } from "../../src/apply.mts";
+import { applyNamed, lock, readLifecycle, writeLifecycle } from "../../src/apply.mts";
 import { capture } from "../../src/capture.mts";
 import { pathsOverlap } from "../../src/config.mts";
 import { classifyDetachedRunPsArgs, matchesDetachedRunArgs } from "../../src/detach-process.mts";
@@ -481,6 +482,209 @@ test("R2-06 (win32): capture enforces expired deadlineMs inside long-path ignore
       removeRun(prep.run);
     }
   } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R3-01 (win32): end-to-end loopback write-tool worker and public apply succeed at DS_STATE_DIR lengths 225, 248, and 260", { skip: process.platform !== "win32" }, async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r301-"));
+  const runCliAsync = (args: string[], env: NodeJS.ProcessEnv): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolveProc) => {
+      const child = spawn(process.execPath, [WORKER_CLI, ...args], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      child.stdout?.on("data", (c: Buffer) => outChunks.push(c));
+      child.stderr?.on("data", (c: Buffer) => errChunks.push(c));
+      child.once("close", (code) => {
+        resolveProc({ status: code, stdout: Buffer.concat(outChunks).toString("utf8"), stderr: Buffer.concat(errChunks).toString("utf8") });
+      });
+    });
+  let callNum = 0;
+  let lastToolMsg = "";
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      callNum += 1;
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { messages?: Array<{ role?: string; content?: string }> };
+      const toolMsg = (body.messages ?? []).find((m) => m.role === "tool");
+      if (toolMsg && typeof toolMsg.content === "string") lastToolMsg = toolMsg.content;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (callNum % 2 === 1) {
+        const tc = {
+          choices: [{
+            index: 0,
+            delta: {
+              role: "assistant",
+              tool_calls: [{
+                index: 0,
+                id: `tc_${callNum}`,
+                type: "function",
+                function: { name: "write", arguments: JSON.stringify({ path: "note.txt", content: "updated\n" }) },
+              }],
+            },
+            finish_reason: null,
+          }],
+        };
+        res.write(`data: ${JSON.stringify(tc)}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n`);
+      } else {
+        const doneText = "### STATUS\nDONE\nUpdated note.txt.\n\n### CHANGES\n- note.txt: updated\n\n### VERIFICATION\nverified\n\n### NOT DONE\nnone\n\n### RISKS\nnone\n";
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: doneText }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } })}\n\n`);
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  try {
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const endpoint = `http://127.0.0.1:${addr.port}/v1`;
+    const beforeHcwd = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-hcwd-")));
+
+    for (const targetLen of [225, 248, 260]) {
+      lastToolMsg = "";
+      const repo = join(base, `repo-${targetLen}`);
+      initGitRepo(repo);
+      writeFileSync(join(repo, "note.txt"), "one\n");
+      execFileSync("git", ["add", "note.txt"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["commit", "-q", "-m", "note"], { cwd: repo, stdio: "ignore" });
+
+      let stateDir = join(base, `st-${targetLen}`);
+      while (stateDir.length < targetLen) {
+        const rem = targetLen - stateDir.length - 1;
+        stateDir = join(stateDir, "w".repeat(Math.min(20, Math.max(1, rem))));
+      }
+      mkdirSync(stateDir, { recursive: true });
+      assert.ok(stateDir.length >= targetLen);
+
+      const env = { ...process.env, DS_STATE_DIR: stateDir, DS_CONTEXT_WINDOW: "131072", DS_MAX_OUTPUT_TOKENS: "4096" };
+      const wRes = await runCliAsync(["worker", "--dir", repo, "--endpoint", endpoint, "--model", "m", "--json", "update note"], env);
+      assert.equal(wRes.status, 0, `len=${targetLen}: ${wRes.stderr || wRes.stdout}`);
+      const wJson = JSON.parse(wRes.stdout) as { outcome: string; run: string; changed_files: string[] };
+      assert.equal(wJson.outcome, "CLEAN_RESULT");
+      assert.match(lastToolMsg, /wrote note\.txt/);
+      assert.deepEqual(wJson.changed_files, ["note.txt"]);
+
+      const aRes = await runCliAsync(["apply", wJson.run], env);
+      assert.equal(aRes.status, 0, `apply len=${targetLen}: ${aRes.stderr || aRes.stdout}`);
+      assert.equal(readFileSync(join(repo, "note.txt"), "utf8"), "updated\n");
+      const locksLeft = existsSync(join(stateDir, "locks")) ? readdirSync(join(stateDir, "locks")) : [];
+      assert.deepEqual(locksLeft, []);
+    }
+    const afterHcwd = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-hcwd-") && !beforeHcwd.has(n));
+    assert.deepEqual(afterHcwd, []);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R3-02 (win32): claim cleans up staging .new-* dir on ENOSPC during pid write at 120 and 260 and allows immediate reacquisition", { skip: process.platform !== "win32" }, () => {
+  const req = createRequire(import.meta.url);
+  const fsCjs = req("node:fs") as typeof import("node:fs");
+  const origWrite = fsCjs.writeFileSync;
+  const base = mkdtempSync(join(tmpdir(), "ds-r302-"));
+  try {
+    for (const targetLen of [120, 260]) {
+      let stateDir = join(base, `st-${targetLen}`);
+      while (stateDir.length < targetLen) {
+        const rem = targetLen - stateDir.length - 1;
+        stateDir = join(stateDir, "k".repeat(Math.min(20, Math.max(1, rem))));
+      }
+      mkdirSync(stateDir, { recursive: true });
+      let injected = false;
+      fsCjs.writeFileSync = ((...wArgs: Parameters<typeof origWrite>) => {
+        const p = String(wArgs[0]);
+        if (!injected && p.includes(".new-") && p.endsWith("pid")) {
+          injected = true;
+          const err = new Error("ENOSPC: no space left on device") as NodeJS.ErrnoException;
+          err.code = "ENOSPC";
+          throw err;
+        }
+        return Reflect.apply(origWrite, fsCjs, wArgs);
+      }) as typeof origWrite;
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => lock(stateDir, `key-${targetLen}`, "test", [], "worker"), /ENOSPC/);
+      } finally {
+        fsCjs.writeFileSync = origWrite;
+        syncBuiltinESMExports();
+      }
+      assert.equal(injected, true);
+      const orphans = readdirSync(join(stateDir, "locks")).filter((n) => n.startsWith(".new-"));
+      assert.deepEqual(orphans, []);
+      const unlock = lock(stateDir, `key-${targetLen}`, "test", [], "worker");
+      unlock();
+    }
+  } finally {
+    fsCjs.writeFileSync = origWrite;
+    syncBuiltinESMExports();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R3-03 (win32): long-path ignoredBy recomputes remaining timeout between git init and git check-ignore and cleans up ds-ign-*", { skip: process.platform !== "win32" }, () => {
+  const req = createRequire(import.meta.url);
+  const cpCjs = req("node:child_process") as typeof import("node:child_process");
+  const origSpawnSync = cpCjs.spawnSync;
+  const base = mkdtempSync(join(tmpdir(), "ds-r303-"));
+  const beforeIgn = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-ign-")));
+  try {
+    const repo = join(base, "repo");
+    initGitRepo(repo);
+    writeFileSync(join(repo, ".gitignore"), "*.tmp\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "ig"], { cwd: repo, stdio: "ignore" });
+    let stateDir = join(base, "st");
+    while (stateDir.length < 230) {
+      stateDir = join(stateDir, "abcdefghij1234567890");
+    }
+    mkdirSync(stateDir, { recursive: true });
+    const prep = prepareRun(stateDir, repo);
+    writeFileSync(join(prep.work, "a.txt"), "v2\n");
+
+    let initTimeout = -1;
+    let checkIgnoreTimeout = -1;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    cpCjs.spawnSync = ((...sArgs: Parameters<typeof origSpawnSync>) => {
+      const cmd = String(sArgs[0]);
+      const argv = Array.isArray(sArgs[1]) ? sArgs[1].map(String) : [];
+      const opts = (sArgs[2] ?? {}) as { cwd?: string; timeout?: number };
+      const inIgn = typeof opts.cwd === "string" && opts.cwd.includes("ds-ign-");
+      if (cmd === "git" && inIgn) {
+        if (argv.includes("init")) {
+          initTimeout = typeof opts.timeout === "number" ? opts.timeout : -1;
+          Atomics.wait(sleepBuf, 0, 0, 1250);
+        } else if (argv.includes("check-ignore")) {
+          checkIgnoreTimeout = typeof opts.timeout === "number" ? opts.timeout : -1;
+          Atomics.wait(sleepBuf, 0, 0, 1250);
+          const err = new Error("ETIMEDOUT") as NodeJS.ErrnoException;
+          err.code = "ETIMEDOUT";
+          return { pid: 0, output: [null, Buffer.alloc(0), Buffer.alloc(0)], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), status: null, signal: "SIGKILL", error: err };
+        }
+      }
+      return Reflect.apply(origSpawnSync, cpCjs, sArgs);
+    }) as typeof origSpawnSync;
+    syncBuiltinESMExports();
+    try {
+      const deadlineMs = performance.now() + 2200;
+      assert.throws(() => capture(prep.run, prep.before, prep.excluded, prep.ignoreRules, deadlineMs), DeadlineExceeded);
+    } finally {
+      cpCjs.spawnSync = origSpawnSync;
+      syncBuiltinESMExports();
+      removeRun(prep.run);
+    }
+    assert.ok(initTimeout > 0, `expected initTimeout > 0, got ${initTimeout}`);
+    assert.ok(checkIgnoreTimeout > 0, `expected checkIgnoreTimeout > 0, got ${checkIgnoreTimeout}`);
+    assert.ok(checkIgnoreTimeout < initTimeout - 500, `expected checkIgnoreTimeout (${checkIgnoreTimeout}) < initTimeout (${initTimeout}) - 500`);
+    const afterIgn = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-ign-") && !beforeIgn.has(n));
+    assert.deepEqual(afterIgn, []);
+  } finally {
+    cpCjs.spawnSync = origSpawnSync;
+    syncBuiltinESMExports();
     rmSync(base, { recursive: true, force: true });
   }
 });
