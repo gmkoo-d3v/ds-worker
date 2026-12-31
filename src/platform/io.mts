@@ -384,12 +384,14 @@ export function jqString(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+const windowsPathEntries = (rawPath: string) => (rawPath.match(/(?:[^;"]|"[^"]*"?)+/g) ?? [])
+  .map(entry => entry.replace(/^"([^"]*)"$/, "$1"))
+  .filter(dir => dir !== "" && !dir.includes('"'));
+
 export function findWindowsExecutable(tool: string, rawPath: string, cwd: string, extensions = [".com", ".exe"]): string | null {
   if (!tool || /(?:^|[\\/:])\.\.?$|[\\/:]$/.test(tool)) return null;
   const explicit = /[\\/:]/.test(tool);
-  const folders = explicit ? ["."] : (rawPath.match(/(?:[^;"]|"[^"]*")+/g) ?? [])
-    .map(dir => dir.replaceAll('"', "")).filter(Boolean);
-  const bases = folders.map(dir => resolve(cwd, dir, tool));
+  const bases = explicit ? [resolve(cwd, tool)] : windowsPathEntries(rawPath).map(dir => resolve(cwd, dir, tool));
   if (explicit && parse(tool).base.includes(".") && statSync(bases[0]!, { throwIfNoEntry: false })?.isFile()) return bases[0]!;
   if (!extensions.some(ext => tool.toLowerCase().endsWith(ext.toLowerCase()))) {
     for (const base of bases) {
@@ -402,9 +404,7 @@ export function findWindowsExecutable(tool: string, rawPath: string, cwd: string
 }
 
 export function findOnPath(tool: string, pathEnv?: string): string | null {
-  const rawPath = pathEnv !== undefined
-    ? pathEnv
-    : (process.env.PATH === undefined ? (IS_WIN32 ? "" : "/usr/bin:/bin") : process.env.PATH);
+  const rawPath = pathEnv ?? process.env.PATH ?? (IS_WIN32 ? "" : "/usr/bin:/bin");
   if (rawPath === "") return null;
   if (IS_WIN32) {
     const extensions = (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").map(e => e.trim()).filter(Boolean);

@@ -10,11 +10,11 @@ import { readConfigSnapshot, resolveRoleConfig } from "../../src/config/config.m
 import { withCodexConfigLock } from "../../src/connect/connect-toml-fs.mts";
 import { runBashInHands } from "../../src/hands/hands-bash.mts";
 import { McpProcessSupervisor, resolveMcpStartupConfig } from "../../src/mcp/mcp-process.mts";
-import { envValue, envValues, findOnPath } from "../../src/platform/io.mts";
+import { envValue, envValues, findOnPath, findWindowsExecutable } from "../../src/platform/io.mts";
 import { unsafeGitPathSegment } from "../../src/platform/path-match.mts";
 import { runWithWatchdog } from "../../src/platform/process-watchdog.mts";
 import { runSetup, updateConfigFileAtomic } from "../../src/setup/setup.mts";
-import { prepareRun } from "../../src/workspace/isolated-copy.mts";
+import { prepareRun, RepoRefusalError } from "../../src/workspace/isolated-copy.mts";
 
 const windows = { skip: process.platform !== "win32" };
 
@@ -24,11 +24,32 @@ function temp(t: TestContext) {
   return root;
 }
 
-test("remote HEAD survives a conflicting branch namespace", windows, t => {
-  const src = temp(t);
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-  git(src, "init", "-q", "-b", "main");
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", args, { cwd, windowsHide: true, encoding: "utf8", stdio: "pipe" }).trim();
+}
+
+function commit(src: string) {
   git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
+  return git(src, "rev-parse", "--verify", "HEAD");
+}
+
+function repo(t: TestContext) {
+  const src = temp(t);
+  git(src, "init", "-q", "-b", "main");
+  fs.writeFileSync(join(src, "x.txt"), "x");
+  git(src, "add", "x.txt");
+  commit(src);
+  return src;
+}
+
+function clone(t: TestContext, src: string) {
+  const dest = temp(t);
+  git(src, "clone", "--no-local", "-q", src, dest);
+  return dest;
+}
+
+test("remote HEAD survives a conflicting branch namespace", windows, t => {
+  const src = repo(t);
   git(src, "branch", "HEAD/hidden");
   const { work } = prepareRun(temp(t), src);
   assert.equal(git(work, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/main");
@@ -148,7 +169,9 @@ for (const tool of ["p", "tool.bin"]) {
     for (const dir of [" bin", "bin"]) fs.mkdirSync(join(cwd, dir));
     for (const path of [expected, shadow]) fs.copyFileSync(process.execPath, path);
     const argv = [explicit ? expected : tool, "-e", "console.log(process.execPath)"];
-    assert.equal(await watch(cwd, argv, { PATH: '" bin"', SystemRoot: process.env.SystemRoot! }, true), 0);
+    const env = { PATH: '" bin"', SystemRoot: process.env.SystemRoot! };
+    assert.equal(execFileSync(argv[0]!, argv.slice(1), { cwd, env, encoding: "utf8" }).trim(), expected);
+    assert.equal(await watch(cwd, argv, env, true), 0);
     assert.equal(fs.readFileSync(join(cwd, "out"), "utf8").trim(), expected);
   });
 }
@@ -173,59 +196,223 @@ test("drive-relative directories cannot select adjacent executables", windows, a
   const drive = parse(sub).root.slice(0, 2);
   for (const suffix of ["", ".", ".."]) {
     const cwd = suffix === ".." ? inner : sub;
-    assert.equal(await watch(cwd, [drive + suffix, "-e", "process.exit(0)"], { SystemRoot: process.env.SystemRoot! }, true, temp(t)), 127);
+    const env = { SystemRoot: process.env.SystemRoot! };
+    const logs = temp(t);
+    const tool = drive + suffix;
+    assert.equal(findOnPath(tool, cwd), null);
+    assert.equal((spawnSync(tool, [], { cwd, env, windowsHide: true }).error as NodeJS.ErrnoException)?.code, "ENOENT");
+    assert.equal(await watch(cwd, [tool, "-e", "process.exit(0)"], env, true, logs), 127);
+    assert.equal(fs.readFileSync(join(logs, "out"), "utf8"), "");
   }
 });
 
-test("PATH entry whitespace matches native Windows lookup", windows, async t => {
+test("drive-relative executable names select the same file as native spawn", windows, async t => {
+  const sub = temp(t);
+  const inner = join(sub, "inner");
+  const drive = parse(sub).root.slice(0, 2);
+  const env = { PATH: "", SystemRoot: process.env.SystemRoot! };
+  fs.mkdirSync(inner);
+  for (const file of ["ok.exe", "dot.bin"]) fs.copyFileSync(process.execPath, join(sub, file));
+  for (const name of ["ok", "ok.exe", ".\\ok", "..\\ok", "dot.bin"]) {
+    const cwd = name.startsWith("..") ? inner : sub;
+    const tool = drive + name;
+    const args = ["-p", "process.execPath"];
+    const native = spawnSync(tool, args, { cwd, env, windowsHide: true, encoding: "utf8" });
+    assert.equal(native.status, 0, name);
+    const expected = fs.realpathSync.native(native.stdout.trim());
+    assert.equal(findWindowsExecutable(tool, "", cwd), expected);
+    const logs = temp(t);
+    assert.equal(await watch(cwd, [tool, ...args], env, true, logs), 0);
+    assert.equal(fs.realpathSync.native(fs.readFileSync(join(logs, "out"), "utf8").trim()), expected);
+  }
+});
+
+test("PATH quotes, separators and whitespace match native Windows lookup", windows, async t => {
   const cwd = temp(t);
-  for (const dir of [" bin", "bin"]) {
+  for (const dir of [" bin", "bin", "bin;semi", "fallback"]) {
     fs.mkdirSync(join(cwd, dir));
     fs.copyFileSync(process.execPath, join(cwd, dir, "q.exe"));
   }
   const args = ["-e", "console.log(process.execPath)"];
-  for (const PATH of ['" bin"', '" bin" ;bin', ' " bin"', " bin", join(cwd, "bin") + " "]) {
+  for (const PATH of [
+    ' "bin";fallback', 'b"i"n;fallback', '"bin" ;fallback', '""bin;fallback', 'bin"";fallback',
+    '"b""in";fallback', '"bin;semi";fallback', '"";fallback', ';"bin";fallback', '"bin";"fallback"',
+    '" bin"', '" bin" ;bin', ' " bin"', ' " bin";bin', " bin", " bin;bin", "bin ", "bin ;fallback",
+    '""', ";", " ", "\tbin", "bin\t", join(cwd, "bin") + " ", '"bin;fallback', '"bin;semi" ;fallback',
+  ]) {
     const env = { PATH, SystemRoot: process.env.SystemRoot! };
     const native = spawnSync("q", args, { cwd, env, windowsHide: true, encoding: "utf8" });
     const logs = temp(t);
-    assert.equal(await watch(cwd, ["q", ...args], env, true, logs), native.error ? 127 : 0, PATH);
     if (native.error) assert.equal((native.error as NodeJS.ErrnoException).code, "ENOENT");
-    else assert.equal(fs.readFileSync(join(logs, "out"), "utf8"), native.stdout, PATH);
+    else assert.equal(native.status, 0, PATH);
+    assert.equal(findWindowsExecutable("q", PATH, cwd), native.stdout?.trim() || null, PATH);
+    assert.equal(await watch(cwd, ["q", ...args], env, true, logs), native.error ? 127 : 0, PATH);
+    assert.equal(fs.readFileSync(join(logs, "out"), "utf8"), native.stdout ?? "", PATH);
   }
 });
 
 test("isolated fetch respects uploadpack.hideRefs", windows, t => {
-  const src = temp(t);
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-  git(src, "init", "-q", "-b", "main");
-  git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
+  const src = repo(t);
   git(src, "branch", "private/wip");
+  git(src, "branch", "head");
+  git(src, "config", "transfer.hideRefs", "refs/heads/head");
   git(src, "config", "uploadpack.hideRefs", "refs/heads/private/");
+  for (const name of ["head-foo", "HEADACHE", "my/head", "feat/café"]) git(src, "branch", name);
   const { work } = prepareRun(temp(t), src);
-  assert.equal(git(work, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
-  assert.equal(git(work, "for-each-ref", "refs/remotes/origin/private/"), "");
+  const native = clone(t, src);
+  assert.equal(git(work, "rev-parse", "HEAD"), git(native, "rev-parse", "HEAD"));
+  assert.equal(git(work, "for-each-ref", "refs/remotes/"), git(native, "for-each-ref", "refs/remotes/"));
+  assert.equal(git(work, "for-each-ref", "refs/remotes/origin/private/", "refs/dswork"), "");
+  assert.equal(git(work, "config", "--get-all", "remote.origin.fetch"), "+refs/heads/*:refs/remotes/origin/*");
 });
 
-for (const branch of ["HEAD/hidden", "head/hidden", "Head/hidden", "head", "Head"]) {
+for (const hidden of ["refs/heads/main", "refs/heads/"]) {
+  test(`copy keeps the advertised HEAD detached when hiding ${hidden}`, windows, t => {
+    const src = repo(t);
+    git(src, "config", "uploadpack.hideRefs", hidden);
+    const native = clone(t, src);
+    const { work } = prepareRun(temp(t), src);
+    assert.equal(git(work, "rev-parse", "--verify", "HEAD"), git(native, "rev-parse", "--verify", "HEAD"));
+    assert.equal(git(work, "status", "-sb"), git(native, "status", "-sb"));
+    assert.equal(git(work, "branch", "--show-current"), "");
+    assert.equal(git(work, "ls-files"), "x.txt");
+    assert.equal(git(work, "for-each-ref", "refs/remotes/origin/main"), "");
+  });
+}
+
+test("a committed HEAD with neither branch nor tip advertised refuses the copy", windows, t => {
+  const src = repo(t);
+  git(src, "config", "uploadpack.hideRefs", "refs/heads/main");
+  git(src, "config", "--add", "uploadpack.hideRefs", "HEAD");
+  assert.throws(() => prepareRun(temp(t), src), RepoRefusalError);
+});
+
+test("an unborn branch stays unborn even with unrelated advertised history", windows, t => {
+  const src = repo(t);
+  git(src, "switch", "-q", "--orphan", "HEAD/new");
+  const { work } = prepareRun(temp(t), src);
+  assert.equal(git(work, "symbolic-ref", "HEAD"), "refs/heads/HEAD/new");
+  assert.equal(git(work, "for-each-ref", "refs/heads/"), "");
+  assert.equal(git(work, "rev-parse", "origin/main"), git(src, "rev-parse", "main"));
+});
+
+test("detached HEAD, visible annotated tags and hidden tags follow the file remote", windows, t => {
+  const src = repo(t);
+  git(src, "switch", "-q", "--detach");
+  const tip = commit(src);
+  git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-am", "test", "v1");
+  git(src, "tag", "private");
+  git(src, "config", "uploadpack.hideRefs", "refs/tags/private");
+  git(src, "branch", "-D", "main");
+  const { work } = prepareRun(temp(t), src);
+  const native = clone(t, src);
+  assert.equal(git(work, "rev-parse", "--verify", "HEAD"), tip);
+  assert.equal(git(work, "status", "-sb"), git(native, "status", "-sb"));
+  assert.equal(git(work, "tag", "--list"), "v1");
+  assert.equal(git(work, "rev-parse", "v1^{}"), tip);
+});
+
+test("reserved names can be the only branch or accompany a detached tip", windows, t => {
+  const src = repo(t);
+  git(src, "branch", "-m", "head");
+  const sole = prepareRun(temp(t), src).work;
+  assert.equal(git(sole, "rev-parse", "@{upstream}"), git(src, "rev-parse", "HEAD"));
+  git(sole, "fetch", "--prune", "origin");
+  git(src, "switch", "-q", "--detach");
+  const tip = commit(src);
+  const detached = prepareRun(temp(t), src).work;
+  assert.equal(git(detached, "branch", "--show-current"), "");
+  assert.equal(git(detached, "rev-parse", "HEAD"), tip);
+  assert.equal(git(detached, "rev-parse", "refs/dswork/origin/head"), git(src, "rev-parse", "refs/heads/head"));
+});
+
+test("file transport preserves object format, symbolic branches and non-ASCII names", windows, t => {
+  const src = join(temp(t), "café-日本語-repo #1 %20 space");
+  fs.mkdirSync(src);
+  git(src, "init", "-q", "-b", "main", "--object-format=sha256");
+  const tip = commit(src);
+  git(src, "symbolic-ref", "refs/heads/alias", "refs/heads/main");
+  for (const name of ["head/café", "feat/café", "br#;=+-'%"]) git(src, "branch", name);
+  git(src, "tag", "hidden");
+  git(src, "config", "uploadpack.hideRefs", "refs/tags/");
+  const { work } = prepareRun(temp(t), src);
+  git(work, "fetch", "--quiet", "origin");
+  assert.equal(git(work, "rev-parse", "--show-object-format"), "sha256");
+  assert.equal(git(work, "tag", "--list"), "");
+  for (const ref of ["origin/HEAD", "origin/alias", "origin/feat/café", "origin/br#;=+-'%", "refs/dswork/origin/head/café"]) {
+    assert.equal(git(work, "rev-parse", "--verify", ref), tip);
+  }
+});
+
+test("a submodule gitfile and a long source retain the original commit", windows, t => {
+  const parent = repo(t);
+  const src = repo(t);
+  const expected = git(clone(t, src), "rev-parse", "HEAD");
+  git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", src, "nested");
+  let long = temp(t);
+  while (long.length < 270) long = join(long, "a".repeat(36));
+  fs.cpSync(src, long, { recursive: true });
+  for (const dir of [join(parent, "nested"), long]) {
+    const { work } = prepareRun(temp(t), dir);
+    assert.equal(git(work, "rev-parse", "--verify", "HEAD"), expected);
+    assert.equal(git(work, "ls-files"), "x.txt");
+  }
+});
+
+for (const branch of ["HEAD/wip", "head", "Head", "HEAD"]) {
+  test(`prune tracks additions and advances after deleting ${branch}`, windows, t => {
+    const src = repo(t);
+    const ref = "refs/heads/" + branch;
+    git(src, "update-ref", ref, "refs/heads/main");
+    const { work } = prepareRun(temp(t), src);
+    const specs = git(work, "config", "--get-regexp", "^remote\\..*\\.fetch$").split("\n");
+    for (const spec of specs) assert.match(spec, / (?:\+refs\/heads\/.*\*:.*\*|\^refs\/heads\/.*)$/);
+    for (const remote of git(work, "remote").split("\n")) {
+      assert.equal(git(work, "remote", "get-url", "--push", remote), "file:////./NUL/ds-worker-copy");
+    }
+    git(src, "update-ref", "-d", ref);
+    const tip = commit(src);
+    git(src, "branch", "feat/new");
+    const native = clone(t, src);
+    git(work, "fetch", "--prune", "origin");
+    for (const ref of ["origin/main", "origin/feat/new", "origin/HEAD", "@{upstream}"]) {
+      assert.equal(git(native, "rev-parse", "--verify", ref), tip);
+      assert.equal(git(work, "rev-parse", "--verify", ref), tip);
+    }
+    assert.equal(git(work, "for-each-ref", "refs/dswork/origin/" + branch), "");
+    const replacement = branch.includes("/") ? "hEaD" : "HeAD/next";
+    git(src, "branch", replacement);
+    git(work, "fetch", "--prune", "origin");
+    assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + replacement), tip);
+    assert.equal(git(work, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/main");
+  });
+}
+
+for (const branch of ["HEAD/hidden", "head/hidden", "Head/hidden", "HEAD/work", "head/active", "head", "Head", "HEAD"]) {
   for (const active of [false, true]) {
     test(`remote history survives ${branch} with active=${active}`, windows, t => {
-      const src = temp(t);
-      const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-      const commit = () => git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x", "--allow-empty");
-      git(src, "init", "-q", "-b", "main");
-      commit();
-      git(src, "switch", "-qc", branch);
-      commit();
-      const tip = git(src, "rev-parse", "HEAD");
+      const src = repo(t);
+      git(src, "update-ref", "refs/heads/" + branch, "refs/heads/main");
+      git(src, "symbolic-ref", "HEAD", "refs/heads/" + branch);
+      const tip = commit(src);
       if (!active) git(src, "switch", "-q", "main");
+      const native = temp(t);
+      git(src, "clone", "--no-local", "--bare", "-q", src, native);
+      const expected = git(native, "rev-parse", "--verify", "HEAD");
       const { work } = prepareRun(temp(t), src);
-      assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), git(src, "rev-parse", "HEAD"));
-      assert.equal(git(work, "rev-list", "--count", "--all"), "2");
-      assert.equal(git(work, "rev-parse", "--verify", "@{upstream}"), git(src, "rev-parse", "HEAD"));
+      assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), expected);
+      assert.equal(git(native, "rev-list", "--count", "--all"), "2");
+      assert.equal(git(work, "rev-list", "--all", "--count"), "2");
+      assert.equal(git(work, "rev-parse", "--verify", "@{upstream}"), expected);
       assert.doesNotMatch(git(work, "status", "-sb"), /\[gone\]/);
+      const next = commit(src);
+      if (active) git(src, "update-ref", "refs/heads/main", tip);
       git(work, "fetch", "--quiet", "origin");
       git(work, "cat-file", "-e", tip);
-      assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + branch), tip);
+      assert.equal(git(work, "rev-parse", "origin/main"), active ? tip : next);
+      assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + branch), active ? next : tip);
+      assert.equal(git(work, "rev-parse", "--verify", "@{upstream}"), next);
+      assert.equal(git(work, "rev-parse", "--verify", "origin/HEAD"), next);
     });
   }
 }
