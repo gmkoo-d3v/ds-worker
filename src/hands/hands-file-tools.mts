@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { IS_WIN32 } from "../platform/io.mts";
 import { mkdirSync } from "node:fs";
 import {
   buildV3SandboxCommand,
@@ -131,7 +132,7 @@ export async function runFileToolInHands(
     spawnErr = err as NodeJS.ErrnoException;
   });
 
-  const runner = new HandsCommandRunner(child, ctx, { kind: "file", spawnEpochMs });
+  const runner = new HandsCommandRunner(child, ctx, { kind: IS_WIN32 ? "leaf" : "file", spawnEpochMs });
   const { fd3Read, fd4Read, errRead: stderrRead } = runner.readIpc(isBwrap, MAX_IPC_RES_BYTES);
 
   if (child.stdin) {
@@ -146,7 +147,6 @@ export async function runFileToolInHands(
     : (toolDeadline === undefined ? ctx.deadlineMs : Math.min(ctx.deadlineMs, toolDeadline));
 
   const waited = await runner.wait(effectiveDeadline);
-  runner.reconcileLeader(waited.sweepOk);
 
   const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
   const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);

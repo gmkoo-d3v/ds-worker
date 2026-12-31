@@ -1,8 +1,37 @@
 import { readStreamBounded, waitAndSweep } from "./hands-process.mjs";
 import { IS_WIN32 } from "../platform/io.mjs";
 import { bwrapStatusHasChildPid, launchRefusal } from "../sandbox/sandbox.mjs";
+const generations = new WeakMap();
+export function registerLaunch(ctx, pid, floor) {
+    const key = ctx.leaders ?? ctx.leaderStarts ?? ctx;
+    const pending = generations.get(key) ?? new Set();
+    generations.set(key, pending);
+    const entry = { pid, floor };
+    pending.add(entry);
+    ctx.leaders?.add(pid);
+    ctx.leaderStarts?.set(pid, "floor:" + floor);
+    return (ok, result) => {
+        entry.result = result;
+        if (ok)
+            pending.delete(entry);
+        const other = [...pending].find(item => item.pid === pid);
+        if (other)
+            ctx.leaderStarts?.set(pid, "floor:" + other.floor);
+        else {
+            ctx.leaderStarts?.delete(pid);
+            ctx.leaders?.delete(pid);
+        }
+    };
+}
+export function checkLaunches(leaders) {
+    const ids = new Set(leaders);
+    for (const entry of generations.get(leaders) ?? [])
+        ids.add(entry.pid);
+    return { ok: ids.size === 0, survivors: [...ids] };
+}
 export class HandsCommandRunner {
     child;
+    reconcile;
     ctx;
     strategy;
     streams = [];
@@ -11,9 +40,10 @@ export class HandsCommandRunner {
         this.ctx = ctx;
         this.strategy = strategy;
         if (strategy.kind !== "helper" && child.pid !== undefined) {
-            ctx.leaders?.add(child.pid);
             if (IS_WIN32)
-                ctx.leaderStarts?.set(child.pid, "floor:" + strategy.spawnEpochMs);
+                this.reconcile = registerLaunch(ctx, child.pid, strategy.spawnEpochMs);
+            else
+                ctx.leaders?.add(child.pid);
         }
     }
     read(stream, limit) {
@@ -32,30 +62,17 @@ export class HandsCommandRunner {
         const errRead = this.read(this.child.stderr, 64 * 1024);
         return { fd3Read, fd4Read, errRead };
     }
-    wait(deadlineMs) {
-        return waitAndSweep(this.child, {
+    async wait(deadlineMs) {
+        const result = await waitAndSweep(this.child, {
+            windows: this.strategy.kind === "job" || this.strategy.kind === "leaf" ? this.strategy : undefined,
             deadlineMs,
             cancel: this.ctx.cancel,
             forceFullSweep: this.strategy.kind !== "file",
             streams: this.streams,
             leaderStarts: this.strategy.kind === "helper" ? undefined : this.ctx.leaderStarts,
         });
-    }
-    reconcileLeader(remove) {
-        const { pid } = this.child;
-        if (!IS_WIN32 || pid === undefined || this.strategy.kind === "helper")
-            return;
-        const { leaders, leaderStarts } = this.ctx;
-        if (remove) {
-            leaders?.delete(pid);
-            leaderStarts?.delete(pid);
-        }
-        else {
-            const prev = leaderStarts?.get(pid);
-            if (prev !== undefined && prev.split(":").length === 2) {
-                leaderStarts?.set(pid, prev + ":" + Date.now());
-            }
-        }
+        this.reconcile?.(result.sweepOk, result.cleanup);
+        return result;
     }
     static refusal(code, stderr, isBwrap, status) {
         return launchRefusal(code, stderr, process.platform, isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(status) } : undefined);

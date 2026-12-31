@@ -203,7 +203,7 @@ export function deriveToolchains(opts) {
             candidates.push(found);
     }
     const resolvedBins = [...new Set(candidates)];
-    if (platform !== "darwin" && platform !== "linux") {
+    if (opts.skipExtraRoots || (platform !== "darwin" && platform !== "linux")) {
         return { extraRoots: [], resolvedBins };
     }
     const rawRoots = new Set();

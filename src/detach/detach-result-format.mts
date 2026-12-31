@@ -39,7 +39,8 @@ function buildCompactFailedFallback(redacted: Record<string, unknown>, maxBytes:
   const rawSurvivors = Array.isArray(redacted.survivors)
     ? redacted.survivors.filter((s): s is number => typeof s === "number" && Number.isInteger(s) && s > 0).slice(0, 64)
     : [];
-  const sweepOk = redacted.sweep_ok === false && rawSurvivors.length > 0 ? false : true;
+  const sweepOk = redacted.sweep_ok === true && rawSurvivors.length === 0;
+  if (!sweepOk && rawSurvivors.length === 0) throw new Error("Missing process cleanup evidence");
   const survivors = sweepOk ? [] : rawSurvivors;
   const run = typeof redacted.run === "string" && redacted.run.length <= 256 ? redacted.run : null;
   const target = safeCleanAbsPath(redacted.target);
@@ -98,8 +99,8 @@ function buildCompactFailedFallback(redacted: Record<string, unknown>, maxBytes:
     verdict: null,
     exit: 1,
     status: "failed",
-    sweep_ok: true,
-    survivors: [],
+    sweep_ok: sweepOk,
+    survivors,
     errors: ["result.json exceeded 16 MiB limit"],
     changed_files: null,
     patch: null,

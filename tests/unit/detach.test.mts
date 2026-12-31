@@ -847,6 +847,21 @@ test("PID reuse safety: cancel refuses to signal unrelated live PID and status r
   assert.equal(isPidAlive(unrelatedPid), true, "cancel must never kill an unrelated reused PID!");
 });
 
+function assertUnconfirmed(code: number, out: string, child: import("node:child_process").ChildProcess) {
+  const value = JSON.parse(out);
+  assert.equal(code, 1, out);
+  assert.equal(value.state, "unconfirmed");
+  assert.equal(value.signalled, false);
+  assert.equal(value.stopped, false);
+  assert.equal(value.escalated_sigkill, undefined);
+  assert.equal(child.exitCode, null);
+  assert.equal(isPidAlive(child.pid!), true);
+}
+
+function closeFixture(child: import("node:child_process").ChildProcess): void {
+  if (child.exitCode === null && child.signalCode === null) child.kill();
+}
+
 test("cancel fallback writes finalized lifecycle and valid v2 worker result.json when child exits without writing result", async (t) => {
   const mock = await startMockServer(t, (_req, res) => sendSse(res, "ok"));
   const h = createHarness(t, mock.endpoint);
@@ -868,6 +883,7 @@ test("cancel fallback writes finalized lifecycle and valid v2 worker result.json
   const dummyPid = dummy.pid!;
   dummy.unref();
   t.after(() => {
+    if (process.platform === "win32") return closeFixture(dummy);
     try { process.kill(dummyPid, "SIGKILL"); } catch {}
   });
   assert.equal(isPidAlive(dummyPid), true);
@@ -888,6 +904,12 @@ test("cancel fallback writes finalized lifecycle and valid v2 worker result.json
   });
 
   const cancelled = await runCli(["cancel", runId, "--json"], h.env, h.repoDir);
+  if (process.platform === "win32") {
+    assertUnconfirmed(cancelled.code, cancelled.stdout, dummy);
+    assert.equal(readResultFile(runDir), null);
+    assert.equal(readLifecycle(runDir)?.state, "active");
+    return;
+  }
   assert.equal(cancelled.code, 0, `cancel failed: ${cancelled.stdout} ${cancelled.stderr}`);
   const cnJson = JSON.parse(cancelled.stdout) as { state: string; signalled: boolean; stopped: boolean; outcome: string; exit: number };
   assert.equal(cnJson.state, "cancelled");
@@ -2611,6 +2633,7 @@ test("Qwen B5: allocateDetachedRunDir writes starting/pid=0 placeholder handled 
   const livePid = liveChild.pid!;
   liveChild.unref();
   t.after(() => {
+    if (process.platform === "win32") return closeFixture(liveChild);
     try { process.kill(-livePid, "SIGKILL"); } catch {}
     try { process.kill(livePid, "SIGKILL"); } catch {}
   });
@@ -2635,9 +2658,14 @@ test("Qwen B5: allocateDetachedRunDir writes starting/pid=0 placeholder handled 
     env: h.env,
     stdout: { write: (c: string) => { cnLiveOut += c; return true; } },
   });
-  assert.equal(cnLiveCode, 0, cnLiveOut);
-  assert.equal(JSON.parse(cnLiveOut).state, "cancelled");
-  assert.equal(JSON.parse(cnLiveOut).stopped, true);
+  if (process.platform === "win32") {
+    assertUnconfirmed(cnLiveCode, cnLiveOut, liveChild);
+    closeFixture(liveChild);
+  } else {
+    assert.equal(cnLiveCode, 0, cnLiveOut);
+    assert.equal(JSON.parse(cnLiveOut).state, "cancelled");
+    assert.equal(JSON.parse(cnLiveOut).stopped, true);
+  }
   const liveExited = await Promise.race([
     liveExit,
     new Promise<null>((r) => setTimeout(() => r(null), 2000)),
@@ -2954,7 +2982,7 @@ test("H4: starting/pid=0 TOCTOU re-reads detached.json on launcher exit in both 
   });
   const workerPid = liveWorker.pid!;
   liveWorker.unref();
-  t.after(() => { try { process.kill(-workerPid, "SIGKILL"); } catch {} });
+  t.after(() => { if (process.platform === "win32") return closeFixture(liveWorker); try { process.kill(-workerPid, "SIGKILL"); } catch {} });
 
   // Simulate TOCTOU: first readDetachedMeta returns starting/pid:0, while lifecycle has deadLauncherPid;
   // immediately before the re-read, detached.json is updated on disk to running/workerPid!
@@ -3036,8 +3064,13 @@ test("H4: starting/pid=0 TOCTOU re-reads detached.json on launcher exit in both 
     syncBuiltinESMExports();
   }
   assert.equal(cancelSwapped, true);
-  assert.equal(cnCode, 0, cnOut);
-  assert.equal(JSON.parse(cnOut).state, "cancelled");
+  if (process.platform === "win32") {
+    assertUnconfirmed(cnCode, cnOut, liveWorker);
+    closeFixture(liveWorker);
+  } else {
+    assert.equal(cnCode, 0, cnOut);
+    assert.equal(JSON.parse(cnOut).state, "cancelled");
+  }
   await Promise.race([liveWorkerExit, new Promise<void>((r) => setTimeout(r, 2000))]);
   assert.equal(isPidAlive(workerPid), false);
 
@@ -3856,7 +3889,7 @@ test("FINAL-r16 B4 (Neon M2, Astra M2, Astra L1, Astra L2): fallback cancel appl
     stdio: "ignore",
   });
   sleeper1.unref();
-  t.after(() => { try { process.kill(-sleeper1.pid!, "SIGKILL"); } catch {} });
+  t.after(() => { if (process.platform === "win32") return closeFixture(sleeper1); try { process.kill(-sleeper1.pid!, "SIGKILL"); } catch {} });
   writeDetachedMetaAtomic(dirEnospc, {
     schema_version: 1,
     run: runEnospc,
@@ -3886,6 +3919,7 @@ test("FINAL-r16 B4 (Neon M2, Astra M2, Astra L1, Astra L2): fallback cancel appl
       env: h.env,
       stdout: { write: (s: string) => { enOut += s; return true; } },
     });
+    if (process.platform === "win32") assertUnconfirmed(rc, enOut, sleeper1);
     assert.equal(rc, 1, enOut);
     assert.equal(existsSync(join(dirEnospc, "result.json")), false);
     assert.equal(JSON.parse(readFileSync(join(dirEnospc, "lifecycle.json"), "utf8")).state, "active");
@@ -3904,7 +3938,7 @@ test("FINAL-r16 B4 (Neon M2, Astra M2, Astra L1, Astra L2): fallback cancel appl
     stdio: "ignore",
   });
   sleeper2.unref();
-  t.after(() => { try { process.kill(-sleeper2.pid!, "SIGKILL"); } catch {} });
+  t.after(() => { if (process.platform === "win32") return closeFixture(sleeper2); try { process.kill(-sleeper2.pid!, "SIGKILL"); } catch {} });
   writeDetachedMetaAtomic(dirRel, {
     schema_version: 1,
     run: runRel,
@@ -3956,9 +3990,15 @@ test("FINAL-r16 B4 (Neon M2, Astra M2, Astra L1, Astra L2): fallback cancel appl
       env: h.env,
       stdout: { write: (s: string) => { relOut += s; return true; } },
     });
-    assert.equal(injectedRelEio, true);
-    assert.equal(rc, 1, relOut);
-    assert.equal(JSON.parse(relOut).state, "error");
+    if (process.platform === "win32") {
+      assertUnconfirmed(rc, relOut, sleeper2);
+      assert.equal(injectedRelEio, false);
+      assert.equal(readResultFile(dirRel), null);
+    } else {
+      assert.equal(injectedRelEio, true);
+      assert.equal(rc, 1, relOut);
+      assert.equal(JSON.parse(relOut).state, "error");
+    }
   } finally {
     fsCjs.renameSync = origRename;
     syncBuiltinESMExports();
@@ -4249,6 +4289,9 @@ test("win32 native: detach lifecycle (--detach, status, wait, cancel) and policy
   assert.equal(cn.code, 0, cn.stderr || cn.stdout);
   assert.equal(JSON.parse(cn.stdout).state, "cancelled");
   assert.equal(isPidAlive(info.pid), false);
+  assert.equal(JSON.parse(cn.stdout).stopped, true);
+  assert.equal(JSON.parse(cn.stdout).signalled, true);
+  assert.equal(readResultFile(join(h.stateDir, "runs", info.run))?.data.outcome, "INTERRUPTED");
 
   const driftRun = "20261230-150000-windrift-explorer";
   const driftDir = join(h.stateDir, "runs", driftRun);

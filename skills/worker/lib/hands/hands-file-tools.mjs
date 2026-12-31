@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { IS_WIN32 } from "../platform/io.mjs";
 import { mkdirSync } from "node:fs";
 import { buildV3SandboxCommand, ensureMktempShim, isOsSandboxSupportedPlatform, sandboxBackendForPlatform, } from "../sandbox/sandbox.mjs";
 import { MAX_HANDS_REQ_BYTES, MAX_TOOL_OUTPUT_BYTES, truncateUtf8 } from "../tools/tools.mjs";
@@ -93,7 +94,7 @@ export async function runFileToolInHands(ctx, toolName, args) {
     child.once("error", (err) => {
         spawnErr = err;
     });
-    const runner = new HandsCommandRunner(child, ctx, { kind: "file", spawnEpochMs });
+    const runner = new HandsCommandRunner(child, ctx, { kind: IS_WIN32 ? "leaf" : "file", spawnEpochMs });
     const { fd3Read, fd4Read, errRead: stderrRead } = runner.readIpc(isBwrap, MAX_IPC_RES_BYTES);
     if (child.stdin) {
         child.stdin.on("error", () => { });
@@ -105,7 +106,6 @@ export async function runFileToolInHands(ctx, toolName, args) {
         ? toolDeadline
         : (toolDeadline === undefined ? ctx.deadlineMs : Math.min(ctx.deadlineMs, toolDeadline));
     const waited = await runner.wait(effectiveDeadline);
-    runner.reconcileLeader(waited.sweepOk);
     const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
     const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
     if (spawnErr !== null) {

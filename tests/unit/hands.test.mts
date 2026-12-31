@@ -103,6 +103,8 @@ test("Astra #5: runBashInHands conveys timedOut and interrupted status alongside
   try {
     const toRes = await runBashInHands(ctx, 'echo "before-timeout"; sleep 10', { timeoutSec: 1 });
     assert.equal(toRes.ok, false);
+    assert.equal(toRes.sweepOk, true, toRes.output);
+    assert.deepEqual(toRes.survivors, []);
     assert.equal(toRes.timedOut, true);
     assert.equal(toRes.interrupted, false);
     assert.equal(toRes.exitCode, 124);
@@ -118,6 +120,8 @@ test("Astra #5: runBashInHands conveys timedOut and interrupted status alongside
     const intrRes = await runBashInHands(intrCtx, 'echo "before-interrupt"; sleep 10');
     clearTimeout(timer);
     assert.equal(intrRes.ok, false);
+    assert.equal(intrRes.sweepOk, true, intrRes.output);
+    assert.deepEqual(intrRes.survivors, []);
     assert.equal(intrRes.interrupted, true);
     assert.equal(intrRes.timedOut, false);
     assert.equal(intrRes.exitCode, 130);

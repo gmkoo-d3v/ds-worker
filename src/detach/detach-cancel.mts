@@ -1,3 +1,4 @@
+import { IS_WIN32 } from "../platform/io.mts";
 import { join } from "node:path";
 import { inspectLock, isProcessAliveNonZombie, readLifecycle } from "../apply/apply.mts";
 import type { PromoteStagedResult } from "../apply/apply.mts";
@@ -17,6 +18,7 @@ import {
   finalizeDeadActiveLifecycle,
   hasLiveRunLock,
   signalDetachedProcess,
+  requestDetachedCancel,
 } from "./detach-runtime.mts";
 
 export const CANCEL_WAIT_MS = 3000;
@@ -275,6 +277,30 @@ export async function runCancel(
   const identity = verifyDetachedProcessIdentity(stateDir, runDir, { ...effectiveMeta, run }, env);
   if (identity !== "match") {
     return handleUnmatchedProcess(session, effectiveMeta, identity);
+  }
+
+  if (IS_WIN32) {
+    const signalled = await requestDetachedCancel(runDir, run, pid);
+    if (signalled) {
+      const until = performance.now() + 8500;
+      do {
+        await new Promise<void>(resolve => setTimeout(resolve, 75));
+        const state = verifyDetachedProcessIdentity(stateDir, runDir, { ...effectiveMeta, run }, env);
+        if (state === "dead" || state === "mismatch") {
+          const result = handleSignalResult(session, effectiveMeta, state, readCancelResult(true));
+          if (result !== null) return result;
+          break;
+        }
+      } while (performance.now() < until);
+    } else {
+      const raced = readCancelResult(false);
+      if (raced.status === "ok") return emitAlreadyCompleted(raced.result, { signalled: false, pid });
+      if (raced.status === "publish_error") return emitPublishError(raced.error, { signalled: false, pid });
+    }
+    out.write(json ? formatJsonRedacted({
+      schema_version: 2, run, state: "unconfirmed", signalled, stopped: false, pid,
+    }, redact) : redact("run=" + run + " cancellation unconfirmed via worker control endpoint\n"));
+    return 1;
   }
 
   try {

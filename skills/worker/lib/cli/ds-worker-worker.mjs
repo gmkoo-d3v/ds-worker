@@ -11,6 +11,7 @@ import { callerDir, settle } from "../platform/io.mjs";
 import { allocateRunPath, prepareRunInto, removeRun } from "../workspace/isolated-copy.mjs";
 import { executionOf, exitWithFailOnVerdict, outcomeOf, totalReserveMs } from "../outcome/outcome.mjs";
 import { DeadlineExceeded } from "../platform/process-watchdog.mjs";
+import { checkLaunches } from "../hands/hands-command.mjs";
 import { finalSweep } from "../platform/process-sweep.mjs";
 import { ensureMktempShim, sandboxBackendForPlatform, v3SandboxProblem } from "../sandbox/sandbox.mjs";
 import { Refusal } from "./ds-worker-cli.mjs";
@@ -246,7 +247,7 @@ class WorkerRunCoordinator {
         else if (Number.isFinite(options.deadlineMs) && performance.now() >= options.deadlineMs && givenUp === "") {
             givenUp = "max-runtime";
         }
-        const lastSweep = finalSweep(leaders, leaderStarts);
+        const lastSweep = process.platform === "win32" ? checkLaunches(leaders) : finalSweep(leaders, leaderStarts);
         let finalSweepOk = loopRes.sweepOk && lastSweep.ok;
         let finalSurvivors = [...new Set([...loopRes.survivors, ...lastSweep.survivors])];
         const checkCaptureDeadline = () => {
@@ -313,12 +314,14 @@ class WorkerRunCoordinator {
                 verifyResult = { command: safeVerifyCmd, exit: 124, timed_out: true, log: logs.verify };
             }
             else {
-                const vRes = await runBashInHands(hands, options.verify, { isVerify: true, combinedLogPath: logs.verify });
+                const vRes = await runBashInHands({ ...hands, leaders, leaderStarts }, options.verify, { isVerify: true, combinedLogPath: logs.verify });
                 const normVerifyExit = Number.isInteger(vRes.exitCode) && vRes.exitCode >= 0 && vRes.exitCode <= 255 ? vRes.exitCode : 125;
                 verifyRc = normVerifyExit;
-                if (!vRes.sweepOk) {
+                const afterVerify = process.platform === "win32" ? checkLaunches(leaders) : { ok: true, survivors: [] };
+                if (!vRes.sweepOk || !afterVerify.ok) {
+                    errors.push("verify process cleanup unconfirmed, see verify log");
                     finalSweepOk = false;
-                    finalSurvivors = [...new Set([...finalSurvivors, ...vRes.survivors])];
+                    finalSurvivors = [...new Set([...finalSurvivors, ...vRes.survivors, ...afterVerify.survivors])];
                 }
                 if (vRes.sandboxRefused) {
                     givenUp = "sandbox";
@@ -334,7 +337,7 @@ class WorkerRunCoordinator {
                     ...(vRes.timedOut ? { timed_out: true } : {}),
                     log: logs.verify,
                 };
-                if (vRes.ok && vRes.sweepOk && givenUp === "") {
+                if (vRes.ok && finalSweepOk && givenUp === "") {
                     try {
                         checkCaptureDeadline();
                         const vcReply = await runHelperInSandbox(hands, "capture-b", {

@@ -13,7 +13,7 @@ import {
 } from "../config/config.mts";
 import { MAX_LINE_BYTES, decodeBoundedBuffer } from "./mcp-protocol.mts";
 import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mts";
-import { killProcessTreeWin32 } from "../platform/process-sweep.mts";
+import { launchWin32Job, type Win32Job } from "../platform/win32-job.mts";
 import { CTRL_CHAR_RE, expandTildePath } from "./mcp-validation.mts";
 
 export const DEFAULT_MAX_CHILD_STDOUT_BYTES = 256 * 1024;
@@ -136,11 +136,7 @@ export function buildMcpRedactor(cfgPath: string, env: NodeJS.ProcessEnv): (text
 
 function signalProcessGroup(child: ChildProcess, sig: NodeJS.Signals): void {
   const pid = child.pid;
-  if (pid !== undefined && pid > 1) {
-    if (IS_WIN32) {
-      killProcessTreeWin32(pid);
-      return;
-    }
+  if (!IS_WIN32 && pid !== undefined && pid > 1) {
     try {
       process.kill(-pid, sig);
       return;
@@ -148,7 +144,7 @@ function signalProcessGroup(child: ChildProcess, sig: NodeJS.Signals): void {
     }
   }
   try {
-    child.kill(sig);
+    if (child.exitCode === null && child.signalCode === null) child.kill(sig);
   } catch {}
 }
 
@@ -334,8 +330,15 @@ export class McpProcessSupervisor {
         childEnv = childEnvRes.env;
       }
       let child: ChildProcess;
+      let owner: Win32Job | null = null;
       try {
-        child = spawn(process.execPath, [dsWorkerScript, ...cliArgs], {
+        if (IS_WIN32 && cliArgs[1] !== "--detach") {
+          owner = launchWin32Job([process.execPath, dsWorkerScript, ...cliArgs], {
+            cwd: spawnOpts.cwd, env: { ...childEnv, PWD: spawnOpts.cwd }, input: spawnOpts.stdinText ?? "",
+          });
+          if (!owner) throw new Error("Win32 job did not start");
+          child = owner.child;
+        } else child = spawn(process.execPath, [dsWorkerScript, ...cliArgs], {
           cwd: spawnOpts.cwd,
           env: { ...childEnv, PWD: spawnOpts.cwd },
           stdio: ["pipe", "pipe", "pipe"],
@@ -377,6 +380,7 @@ export class McpProcessSupervisor {
       const managed: ManagedChild = {
         child,
         terminate: (): Promise<void> => {
+          if (owner) return owner.stop().then(() => {});
           if (killPromise !== null) return killPromise;
           killPromise = new Promise<void>((resolveKill) => {
             if (exited) {
@@ -463,6 +467,7 @@ export class McpProcessSupervisor {
       child.stdin?.on("error", () => {});
 
       child.once("error", (err: Error) => {
+        if (owner && child.pid !== undefined) return;
         finish({
           code: null,
           signal: null,
@@ -474,18 +479,20 @@ export class McpProcessSupervisor {
         });
       });
 
-      child.once("close", (code, signal) => {
+      child.once("close", async (code, signal) => {
+        const proof = await owner?.completion;
         finish({
-          code,
+          code: proof ? proof.code : code,
           signal,
           stdout: decodeBoundedBuffer(outChunks, outBytes, outTruncated),
           stderr: decodeBoundedBuffer(errChunks, errBytes, errTruncated),
           stdoutTruncated: outTruncated,
           stderrTruncated: errTruncated,
-          spawnError: null,
+          spawnError: proof && !proof.ok ? "Win32 job: " + proof.reason : null,
         });
       });
 
+      if (owner) return;
       if (spawnOpts.stdinText !== undefined) {
         try {
           child.stdin?.end(spawnOpts.stdinText, "utf8");

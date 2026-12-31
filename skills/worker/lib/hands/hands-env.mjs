@@ -48,7 +48,7 @@ class HandsArtifactCache {
             ]
             : [
                 "helper-runner", "workspace/capture-serial",
-                "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/process-probe",
+                "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/win32-job",
                 "workspace/capture", "workspace/capture-git", "workspace/capture-ignore", "workspace/capture-diff", "workspace/capture-trees",
                 "workspace/isolated-copy", "workspace/isolated-copy-tree", "workspace/isolated-copy-git", "workspace/isolated-copy-run",
                 "platform/io", "platform/process-watchdog", "platform/process-sweep", "config/config",
@@ -64,12 +64,12 @@ class HandsArtifactCache {
         this.trustedFilesCache.set(entry, result);
         return result;
     }
-    getCachedToolchains(stateDir, activeConfigPath, platform = process.platform) {
-        const key = `${platform}\0${stateDir}\0${activeConfigPath ?? ""}\0${process.env.PATH ?? ""}\0${process.execPath}`;
+    getCachedToolchains(stateDir, activeConfigPath, platform = process.platform, skipExtraRoots = false) {
+        const key = `${skipExtraRoots}\0${platform}\0${stateDir}\0${activeConfigPath ?? ""}\0${process.env.PATH ?? ""}\0${process.execPath}`;
         const cached = this.toolchainCache.get(key);
         if (cached !== undefined)
             return cached;
-        const tc = this.derive({ stateDir, activeConfigPath, platform });
+        const tc = this.derive({ stateDir, activeConfigPath, platform, skipExtraRoots });
         this.toolchainCache.set(key, tc);
         return tc;
     }
@@ -81,8 +81,8 @@ export function resolveBuiltModule(name) {
 export function trustedRunnerFiles(entry) {
     return artifacts.trustedRunnerFiles(entry);
 }
-export function getCachedToolchains(stateDir, activeConfigPath, platform = process.platform) {
-    return artifacts.getCachedToolchains(stateDir, activeConfigPath, platform);
+export function getCachedToolchains(stateDir, activeConfigPath, platform = process.platform, skipExtraRoots = false) {
+    return artifacts.getCachedToolchains(stateDir, activeConfigPath, platform, skipExtraRoots);
 }
 export function buildNonSandboxEnv(ctx) {
     if (IS_WIN32) {
@@ -127,7 +127,7 @@ export function buildNonSandboxEnv(ctx) {
                 : {}),
         };
     }
-    const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath, "linux");
+    const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath, process.platform, true);
     const pathVal = buildSanitizedPath({
         resolvedBins: tc.resolvedBins,
         extraRoots: tc.extraRoots,

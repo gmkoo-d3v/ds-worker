@@ -12,7 +12,7 @@ import { isAbsCleanPath } from "../../src/platform/io.mts";
 import { validateWorkerResultV2 } from "../../src/outcome/outcome.mts";
 import { resolveContainedPath } from "../../src/tools/tools.mts";
 import { isFlagged, linkRisk, capture } from "../../src/workspace/capture.mts";
-import { finalSweep } from "../../src/platform/process-sweep.mts";
+import { observeWin32Leaders } from "../../src/platform/process-sweep.mts";
 import { DeadlineExceeded } from "../../src/platform/process-watchdog.mts";
 import { applyRun, readLifecycle, writeLifecycle } from "../../src/apply/apply.mts";
 import { runGc } from "../../src/gc/gc.mts";
@@ -216,26 +216,12 @@ test("F-05a (win32): clean runFileToolInHands and runBashInHands leave leaders e
   }
 });
 
-test("F-05b (win32): finalSweep dead-parent branch ignores 1-hour-later recycled PID children", { skip: !IS_WIN32 }, () => {
-  const out = spawnSync(
-    process.execPath,
-    ["-e", "const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},15000)'],{stdio:'ignore',detached:true});console.log(process.pid+':'+c.pid);c.unref();"],
-    { encoding: "utf8" },
-  );
-  assert.equal(out.status, 0);
-  const [deadParentStr, childPidStr] = out.stdout.trim().split(":");
-  const deadParent = Number(deadParentStr);
-  const childPid = Number(childPidStr);
-  assert.ok(Number.isInteger(deadParent) && deadParent > 0);
-  assert.ok(Number.isInteger(childPid) && childPid > 0);
-  try {
-    const hourAgo = Date.now() - 3_600_000;
-    const r1 = finalSweep(new Set([deadParent]), new Map([[deadParent, `floor:${hourAgo}:${hourAgo + 1000}`]]));
-    assert.deepEqual(r1, { ok: true, survivors: [] });
-    const r2 = finalSweep(new Set([deadParent]), new Map([[deadParent, `floor:${hourAgo}`]]));
-    assert.deepEqual(r2, { ok: true, survivors: [] });
-  } finally {
-    try { process.kill(childPid, "SIGKILL"); } catch {}
+test("F-05b (win32): finalSweep dead-parent branch ignores 1-hour-later recycled PID children", () => {
+  const hourAgo = 10000;
+  const parent = process.pid + 10;
+  const rows = [{ pid: parent + 1, ppid: parent, started: String(hourAgo + 3600000) }];
+  for (const hint of ["floor:10000:11000", "floor:10000"]) {
+    assert.deepEqual(observeWin32Leaders(new Set([parent]), new Map([[parent, hint]]), rows), { ok: true, survivors: [] });
   }
 });
 

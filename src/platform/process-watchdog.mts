@@ -4,7 +4,8 @@ import type { ChildProcess } from "node:child_process";
 import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
 import { IS_WIN32 } from "./io.mts";
-import { killProcessTreeWin32, snapshotOf, sweep } from "./process-sweep.mts";
+import { type Win32Job, launchWin32Job } from "./win32-job.mts";
+import { snapshotOf, sweep } from "./process-sweep.mts";
 import type { Snapshot, SweepResult } from "./process-sweep.mts";
 
 export type GivenUp = "" | "idle" | "max-runtime" | "interrupted";
@@ -64,24 +65,38 @@ export async function runWithWatchdog(command: string[], at: At, limits: Limits,
   try {
     const errFd = openSync(at.stderr, "wx", 0o600);
     let child: ChildProcess;
+    let owner: Win32Job | null = null;
+    const env = at.exactEnv ? { ...(at.env ?? {}), PWD: at.cwd } : { ...process.env, ...at.env, PWD: at.cwd };
     try {
-      child = spawn(command[0] ?? "", command.slice(1), {
+      if (IS_WIN32) {
+        try {
+          owner = launchWin32Job(command, {
+            cwd: at.cwd, env, input: at.input, stdout: outFd, stderr: errFd, cancel, deadlineMs: limits.deadlineMs,
+          });
+        } catch (error) {
+          appendFileSync(at.stderr, String(error) + "\n");
+          return { code: 127, rawCode: null, givenUp: "", sweepOk: true, survivors: [] };
+        }
+        if (!owner) return { code: cancel.aborted ? 130 : 124, rawCode: null,
+          givenUp: cancel.aborted ? "interrupted" : "max-runtime", sweepOk: true, survivors: [] };
+        child = owner.child;
+      } else child = spawn(command[0] ?? "", command.slice(1), {
         cwd: at.cwd,
         detached: true,
         windowsHide: true,
         stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
-        env: at.exactEnv ? { ...(at.env ?? {}), PWD: at.cwd } : { ...process.env, ...at.env, PWD: at.cwd },
+        env,
       });
     } finally {
       close(errFd);
     }
-    return await watch(child, outFd, at, limits, cancel);
+    return await watch(child, outFd, at, limits, cancel, owner);
   } finally {
     close(outFd);
   }
 }
 
-async function watch(child: ChildProcess, outFd: number, at: At, limits: Limits, cancel: AbortSignal): Promise<WatchdogResult> {
+async function watch(child: ChildProcess, outFd: number, at: At, limits: Limits, cancel: AbortSignal, owner: Win32Job | null): Promise<WatchdogResult> {
   let notify = (): void => {};
   let notifyWake = (): void => {};
   const exit: Exit = { exited: false, code: null, signal: null, failed: false, exitTime: null, done: new Promise<void>((resolve) => { notify = resolve; }) };
@@ -114,7 +129,7 @@ async function watch(child: ChildProcess, outFd: number, at: At, limits: Limits,
     notifyWake();
   });
   try {
-    if (at.input !== undefined && child.stdin) {
+    if (!owner && at.input !== undefined && child.stdin) {
       child.stdin.on("error", (error: NodeJS.ErrnoException) => {
         if (error.code !== "EPIPE") {
           stdinError = error;
@@ -153,6 +168,16 @@ async function watch(child: ChildProcess, outFd: number, at: At, limits: Limits,
   if (givenUp === "" && !cancel.aborted && Number.isFinite(effectiveDeadlineMs) && (exit.exitTime ?? performance.now()) >= effectiveDeadlineMs) {
     givenUp = "max-runtime";
   }
+  if (owner) {
+    const proof = await (exit.exited && !exit.failed ? owner.completion : owner.stop());
+    if (failure) throw failure.error;
+    if (givenUp === "" && cancel.aborted) givenUp = "interrupted";
+    if (!proof.ok || proof.reason.startsWith("not-started")) appendFileSync(at.stderr, "Win32 job: " + proof.reason + "\n");
+    const rawCode = proof.code;
+    const code = givenUp === "interrupted" ? 130 : givenUp !== "" ? 124 : rawCode === null ? 127 : rawCode > 255 ? 125 : rawCode;
+    if (rawCode !== null && rawCode > 255) appendFileSync(at.stderr, "[win32_raw_exit_code: " + rawCode + "]\n");
+    return { code, rawCode, givenUp, sweepOk: proof.ok, survivors: proof.survivors };
+  }
   const sweepResult: SweepResult = child.pid !== undefined
     ? await end(child.pid, exit, givenUp !== "" || failure !== null || stdinError !== null)
     : { ok: true, survivors: [] };
@@ -171,18 +196,15 @@ async function watch(child: ChildProcess, outFd: number, at: At, limits: Limits,
 }
 
 async function end(pid: number, exit: Exit, forced: boolean): Promise<SweepResult> {
+  if (IS_WIN32) return { ok: false, survivors: [pid] };
   let snapshot: Snapshot = new Map();
   if (forced && !exit.exited) {
     snapshot = snapshotOf(pid);
-    if (IS_WIN32) {
-      killProcessTreeWin32(pid);
-    } else {
-      try {
-        process.kill(-pid, "SIGTERM");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EPERM") {
-          process.stderr.write(`ds-worker: could not send SIGTERM to process group ${pid}: EPERM\n`);
-        }
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") {
+        process.stderr.write(`ds-worker: could not send SIGTERM to process group ${pid}: EPERM\n`);
       }
     }
     for (let i = 0; i < 30 && !exit.exited; i += 1) await sleep(100);

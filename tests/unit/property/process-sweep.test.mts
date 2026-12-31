@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import fc from "fast-check";
-import { finalSweep, parseTable, targets } from "../../../src/platform/process-sweep.mts";
+import { finalSweep, parseTable, targets, selectWin32Candidates, type WinRow } from "../../../src/platform/process-sweep.mts";
 import type { Row, Snapshot } from "../../../src/platform/process-sweep.mts";
 
 const RUNS_2000 = { numRuns: 2000 };
@@ -165,4 +165,31 @@ test("Kimi F4: targets catches setsid descendants across exited leader or exited
     const out = targets(rows, leader, snap, true);
     assert.deepEqual(out, []);
   }
+});
+
+test("Win32: 2000 shuffled trees admit none of 400000 stale host rows", () => {
+  let seed = 0x51a1e;
+  const random = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+  const row = (pid: number, ppid: number, ms: number): WinRow => ({
+    pid, ppid, ft: String(116444736000000000n + BigInt(ms) * 10000n),
+  });
+  let admitted = 0;
+  for (let run = 0; run < 2000; run++) {
+    const owned = [row(600, 999999, 10000)];
+    const count = 3 + random(18);
+    for (let i = 1; i < count; i++) owned.push(row(600 + i, 600 + random(i), 10000 + i));
+    const rows = [...owned, row(10000, 600 + random(count), 1000), row(888, 1, 13000)];
+    for (let i = 1; i < 200; i++) rows.push(row(10000 + i, 10000 + random(i), 1000 + i));
+    const evidence = { floorMs: 10000, self: 999999, live: new Map([[600, owned[0]!.ft!]]) };
+    const expected = owned.map(r => r.pid);
+    assert.deepEqual(selectWin32Candidates(rows, evidence).candidates, expected);
+    for (let i = rows.length - 1; i > 0; i--) {
+      const j = random(i + 1);
+      [rows[i], rows[j]] = [rows[j]!, rows[i]!];
+    }
+    const { candidates } = selectWin32Candidates(rows, evidence);
+    admitted += candidates.filter(pid => pid >= 10000).length;
+    assert.deepEqual(candidates, expected);
+  }
+  assert.equal(admitted, 0);
 });

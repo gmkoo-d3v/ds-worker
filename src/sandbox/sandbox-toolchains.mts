@@ -209,6 +209,7 @@ export function deriveToolchains(opts: {
   activeConfigPath?: string;
   execPath?: string;
   envPath?: string;
+  skipExtraRoots?: boolean;
   platform?: NodeJS.Platform;
 }): { extraRoots: string[]; resolvedBins: string[] } {
   const platform = opts.platform ?? process.platform;
@@ -221,7 +222,7 @@ export function deriveToolchains(opts: {
     if (found !== null) candidates.push(found);
   }
   const resolvedBins = [...new Set(candidates)];
-  if (platform !== "darwin" && platform !== "linux") {
+  if (opts.skipExtraRoots || (platform !== "darwin" && platform !== "linux")) {
     return { extraRoots: [], resolvedBins };
   }
 

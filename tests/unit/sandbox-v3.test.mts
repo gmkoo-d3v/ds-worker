@@ -2,6 +2,7 @@ import "./isolated-env.mts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { buildNonSandboxEnv, getCachedToolchains } from "../../src/hands/hands-env.mts";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
@@ -595,4 +596,41 @@ test("Linux bwrap backend: platform dispatch, deriveToolchains, buildBwrapSandbo
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("sandbox off skips Homebrew and Linux XDG root grants without poisoning sandbox cache", async () => {
+  await withLocalHomeFixture(({ root, localDir }) => {
+    const stateDir = join(root, "state");
+    const original = process.env.PATH;
+    const originalExec = process.execPath;
+    try {
+      for (const [platform, bin] of [
+        ["darwin", "/opt/homebrew/bin"],
+        ["linux", join(localDir, "share", "mise", "installs", "node", "bin")],
+        ["linux", join(localDir, "share", "fnm", "node-versions", "bin")],
+      ] as const) {
+        const path = join(bin, "node");
+        if (platform === "linux") {
+          mkdirSync(bin, { recursive: true });
+          writeFileSync(path, "");
+        }
+        process.env.PATH = bin;
+        process.execPath = path;
+        const tc = getCachedToolchains(stateDir, undefined, platform, true);
+        assert.deepEqual(tc.extraRoots, []);
+        assert.ok(tc.resolvedBins.includes(path));
+        const env = buildNonSandboxEnv({
+          sandbox: "off", role: "worker", stateDir, rootDir: join(root, "work"), cwd: root,
+          runDir: root, fakeHome: join(root, "fake"), tmpDir: join(root, "temp"),
+          cancel: new AbortController().signal, redact: s => s,
+        });
+        if (process.platform !== "win32") assert.ok(env.PATH?.split(":").includes(bin));
+        if (platform === "linux") assert.throws(() => getCachedToolchains(stateDir, undefined, platform), ToolchainRefusalError);
+      }
+    } finally {
+      process.execPath = originalExec;
+      if (original === undefined) delete process.env.PATH;
+      else process.env.PATH = original;
+    }
+  });
 });

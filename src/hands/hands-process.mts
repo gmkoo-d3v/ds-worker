@@ -1,6 +1,7 @@
+import type { Win32Job, JobResult } from "../platform/win32-job.mts";
 import type { ChildProcess } from "node:child_process";
 import { IS_WIN32 } from "../platform/io.mts";
-import { killProcessTreeWin32, snapshotOf, sweep } from "../platform/process-sweep.mts";
+import { snapshotOf, sweep } from "../platform/process-sweep.mts";
 import { armDeadlineTimer } from "../platform/process-watchdog.mts";
 import { ProcessProbe } from "../platform/process-probe.mts";
 import { waitAtMost } from "../platform/guards.mts";
@@ -65,6 +66,7 @@ export function readStreamBounded(stream: NodeJS.ReadableStream, maxBytes: numbe
 }
 
 export type WaitResult = {
+  cleanup?: JobResult;
   exitCode: number | null;
   timedOut: boolean;
   interrupted: boolean;
@@ -73,6 +75,7 @@ export type WaitResult = {
 };
 
 type WaitOptions = {
+  windows?: { kind: "job"; owner: Win32Job } | { kind: "leaf" };
   deadlineMs?: number;
   cancel: AbortSignal;
   forceFullSweep: boolean;
@@ -80,7 +83,7 @@ type WaitOptions = {
   leaderStarts?: Map<number, string>;
 };
 
-const treeOps = { snapshotOf, killProcessTreeWin32, sweep };
+const treeOps = { snapshotOf, sweep };
 
 class ProcessSupervisor {
   private readonly tree: typeof treeOps;
@@ -98,6 +101,7 @@ class ProcessSupervisor {
     exitPromise: Promise<void>,
     leaderStarts?: Map<number, string>,
   ): Promise<{ ok: boolean; survivors: number[] }> {
+    if (IS_WIN32) return { ok: false, survivors: [pid] };
     if (!forced && this.exited && !this.probe.isAlive(pid, { groupOnPosix: true })) {
       return { ok: true, survivors: [] };
     }
@@ -107,11 +111,7 @@ class ProcessSupervisor {
       leaderStarts?.set(pid, `exact:${exactStart}`);
     }
     if (!this.exited) {
-      if (IS_WIN32) {
-        this.tree.killProcessTreeWin32(pid);
-      } else {
-        try { process.kill(-pid, "SIGTERM"); } catch {}
-      }
+      try { process.kill(-pid, "SIGTERM"); } catch {}
       await waitAtMost(exitPromise, 500, { unref: true });
     }
     const res = await this.tree.sweep(pid, snap, () => !this.exited);
@@ -129,13 +129,14 @@ class ProcessSupervisor {
 
   async wait(child: ChildProcess, opts: WaitOptions): Promise<WaitResult> {
     let timedOut = false;
+    let settled = false;
     let interrupted = false;
     let resolveExit = (): void => {};
     const exitPromise = new Promise<void>((resolve) => { resolveExit = resolve; });
     let resolveWait = (): void => {};
     const waitPromise = new Promise<void>((resolve) => { resolveWait = resolve; });
 
-    const doneWait = (): void => resolveWait();
+    const doneWait = (): void => { settled = true; resolveWait(); };
     child.once("exit", (code) => {
       this.exited = true;
       this.exitCode = code;
@@ -143,6 +144,7 @@ class ProcessSupervisor {
       doneWait();
     });
     child.once("error", () => {
+      if ((IS_WIN32 || opts.windows) && child.pid !== undefined) { doneWait(); return; }
       this.exited = true;
       this.exitCode = 127;
       resolveExit();
@@ -150,6 +152,7 @@ class ProcessSupervisor {
     });
 
     const onAbort = (): void => {
+      if (settled) return;
       interrupted = true;
       doneWait();
     };
@@ -162,6 +165,7 @@ class ProcessSupervisor {
 
     const stopTimer = opts.deadlineMs !== undefined
       ? armDeadlineTimer(opts.deadlineMs, () => {
+          if (settled) return;
           timedOut = true;
           doneWait();
         })
@@ -175,21 +179,46 @@ class ProcessSupervisor {
     }
 
     const forced = opts.forceFullSweep || timedOut || interrupted || this.exitCode !== 0 || !this.exited;
-    const sweepRes = child.pid !== undefined
-      ? await this.conditionalSweep(child.pid, forced, exitPromise, opts.leaderStarts)
-      : { ok: true, survivors: [] };
+    let cleanup: JobResult | undefined;
+    let sweepRes: { ok: boolean; survivors: number[] };
+    if (opts.windows?.kind === "job") {
+      const { owner } = opts.windows;
+      cleanup = await (this.exited ? owner.completion : owner.stop());
+      this.exitCode = cleanup.code;
+      sweepRes = cleanup;
+    } else if (IS_WIN32 && child.pid !== undefined) {
+      if (opts.windows?.kind === "leaf" && !this.exited) {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill(); } catch {}
+        }
+        await waitAtMost(exitPromise, 2000);
+        if (!this.exited) {
+          child.stdin?.destroy();
+          child.unref();
+        }
+      }
+      const ok = opts.windows?.kind === "leaf" && this.exited;
+      sweepRes = { ok, survivors: ok ? [] : [child.pid] };
+    } else {
+      sweepRes = child.pid !== undefined
+        ? await this.conditionalSweep(child.pid, forced, exitPromise, opts.leaderStarts)
+        : { ok: true, survivors: [] };
+    }
 
     let sweepOk = sweepRes.ok;
     if (opts.streams.length > 0) {
       const drain = await waitAtMost(Promise.all(opts.streams.map((s) => s.done)), STREAM_DRAIN_GRACE_MS, { unref: true });
       if (drain.timedOut) {
         for (const s of opts.streams) s.destroy();
-        if (!timedOut && !interrupted) sweepOk = false;
+        if (!timedOut && !interrupted && child.pid !== undefined) {
+          sweepOk = false;
+          if (cleanup?.ok) cleanup = { ...cleanup, ok: false, survivors: [child.pid], reason: "stream-incomplete" };
+        }
       }
     }
 
     const survivors = !sweepOk && !sweepRes.survivors.length && child.pid !== undefined ? [child.pid] : sweepRes.survivors;
-    return { exitCode: this.exitCode, timedOut, interrupted, sweepOk, survivors };
+    return { cleanup, exitCode: this.exitCode, timedOut, interrupted, sweepOk, survivors };
   }
 }
 

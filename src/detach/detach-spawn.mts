@@ -1,6 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { closeSync, constants, fchmodSync } from "node:fs";
+import { closeSync, constants, fchmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isProcessAliveNonZombie, readLifecycle, writeLifecycle } from "../apply/apply.mts";
 import { SAFE_ENV_NAME_RE, writeDetachedMetaAtomic } from "./detach-meta.mts";
@@ -114,7 +115,7 @@ class DetachedRunManager {
       };
       c.once("exit", finish);
       const poll = setInterval(() => {
-        if (this.childExited || c.exitCode !== null || c.signalCode !== null || !isProcessAliveNonZombie(pid, env)) {
+        if (this.childExited || c.exitCode !== null || c.signalCode !== null || (!IS_WIN32 && !isProcessAliveNonZombie(pid, env))) {
           finish();
         }
       }, 25);
@@ -131,10 +132,10 @@ class DetachedRunManager {
     if (child !== null) {
       try { child.stdin?.destroy(); } catch {}
       if (spawnedPid !== null && !stdinDelivered && !this.childExited && child.exitCode === null && child.signalCode === null) {
-        try { signalDetachedProcess(spawnedPid, "SIGTERM"); } catch {}
+        if (!IS_WIN32) try { signalDetachedProcess(spawnedPid, "SIGTERM"); } catch {}
         try { child.kill("SIGTERM"); } catch {}
-        await this.waitBrieflyForExit(child, spawnedPid, 500, env);
-        if (!this.childExited && child.exitCode === null && child.signalCode === null && isProcessAliveNonZombie(spawnedPid, env)) {
+        await this.waitBrieflyForExit(child, spawnedPid, IS_WIN32 ? 2000 : 500, env);
+        if (!IS_WIN32 && !this.childExited && child.exitCode === null && child.signalCode === null && isProcessAliveNonZombie(spawnedPid, env)) {
           try { signalDetachedProcess(spawnedPid, "SIGKILL"); } catch {}
           try { child.kill("SIGKILL"); } catch {}
           await this.waitBrieflyForExit(child, spawnedPid, 500, env);
@@ -146,7 +147,7 @@ class DetachedRunManager {
       spawnedPid === null
       || this.childExited
       || (child !== null && (child.exitCode !== null || child.signalCode !== null))
-      || !isProcessAliveNonZombie(spawnedPid, env)
+      || (!IS_WIN32 && !isProcessAliveNonZombie(spawnedPid, env))
     ) {
       try { removeRun(runDir); } catch {}
     }
@@ -191,13 +192,15 @@ class DetachedRunManager {
         writeLifecycle(runDir, "active");
       }
 
+      const nonce = IS_WIN32 ? randomBytes(32).toString("hex") : null;
       this.child = spawn(process.execPath, [entryScript, ...safeArgs], {
         detached: true,
         windowsHide: true,
         stdio: ["pipe", this.stdoutFd, this.stderrFd],
         cwd,
-        env,
+        env: nonce ? { ...env, DS_INTERNAL_CANCEL_NONCE: nonce } : env,
       });
+      this.spawnedPid = this.child.pid ?? null;
       this.child.stdin?.on("error", () => {});
       this.child.once("exit", () => {
         this.childExited = true;
@@ -214,7 +217,7 @@ class DetachedRunManager {
       if (pid === undefined || !Number.isInteger(pid) || pid <= 1) {
         throw new DetachRefusalError("failed to obtain valid PID for detached worker", 1);
       }
-      this.spawnedPid = pid;
+      if (nonce) writeFileSync(join(runDir, ".cancel-" + pid), nonce, { flag: "wx", mode: 0o600 });
 
       const meta: DetachedMetadata = {
         schema_version: 1,

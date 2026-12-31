@@ -72,7 +72,7 @@ class HandsArtifactCache {
         ]
       : [
           "helper-runner", "workspace/capture-serial",
-          "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/process-probe",
+          "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/win32-job",
           "workspace/capture", "workspace/capture-git", "workspace/capture-ignore", "workspace/capture-diff", "workspace/capture-trees",
           "workspace/isolated-copy", "workspace/isolated-copy-tree", "workspace/isolated-copy-git", "workspace/isolated-copy-run",
           "platform/io", "platform/process-watchdog", "platform/process-sweep", "config/config",
@@ -92,11 +92,12 @@ class HandsArtifactCache {
     stateDir: string,
     activeConfigPath?: string,
     platform: NodeJS.Platform = process.platform,
+    skipExtraRoots = false,
   ): { extraRoots: string[]; resolvedBins: string[] } {
-    const key = `${platform}\0${stateDir}\0${activeConfigPath ?? ""}\0${process.env.PATH ?? ""}\0${process.execPath}`;
+    const key = `${skipExtraRoots}\0${platform}\0${stateDir}\0${activeConfigPath ?? ""}\0${process.env.PATH ?? ""}\0${process.execPath}`;
     const cached = this.toolchainCache.get(key);
     if (cached !== undefined) return cached;
-    const tc = this.derive({ stateDir, activeConfigPath, platform });
+    const tc = this.derive({ stateDir, activeConfigPath, platform, skipExtraRoots });
     this.toolchainCache.set(key, tc);
     return tc;
   }
@@ -116,8 +117,9 @@ export function getCachedToolchains(
   stateDir: string,
   activeConfigPath?: string,
   platform: NodeJS.Platform = process.platform,
+  skipExtraRoots = false,
 ): { extraRoots: string[]; resolvedBins: string[] } {
-  return artifacts.getCachedToolchains(stateDir, activeConfigPath, platform);
+  return artifacts.getCachedToolchains(stateDir, activeConfigPath, platform, skipExtraRoots);
 }
 
 export function buildNonSandboxEnv(ctx: HandsContext): Record<string, string> {
@@ -163,7 +165,7 @@ export function buildNonSandboxEnv(ctx: HandsContext): Record<string, string> {
         : {}),
     };
   }
-  const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath, "linux");
+  const tc = getCachedToolchains(ctx.stateDir, ctx.activeConfigPath, process.platform, true);
   const pathVal = buildSanitizedPath({
     resolvedBins: tc.resolvedBins,
     extraRoots: tc.extraRoots,

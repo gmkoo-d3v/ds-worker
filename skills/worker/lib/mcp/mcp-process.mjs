@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { buildRedactor, collectSecretValues, configPath as defaultConfigPath, overlapsPi, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "../config/config.mjs";
 import { MAX_LINE_BYTES, decodeBoundedBuffer } from "./mcp-protocol.mjs";
 import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mjs";
-import { killProcessTreeWin32 } from "../platform/process-sweep.mjs";
+import { launchWin32Job } from "../platform/win32-job.mjs";
 import { CTRL_CHAR_RE, expandTildePath } from "./mcp-validation.mjs";
 export const DEFAULT_MAX_CHILD_STDOUT_BYTES = 256 * 1024;
 export const DEFAULT_MAX_CHILD_STDERR_BYTES = 32 * 1024;
@@ -55,11 +55,7 @@ export function buildMcpRedactor(cfgPath, env) {
 }
 function signalProcessGroup(child, sig) {
     const pid = child.pid;
-    if (pid !== undefined && pid > 1) {
-        if (IS_WIN32) {
-            killProcessTreeWin32(pid);
-            return;
-        }
+    if (!IS_WIN32 && pid !== undefined && pid > 1) {
         try {
             process.kill(-pid, sig);
             return;
@@ -68,7 +64,8 @@ function signalProcessGroup(child, sig) {
         }
     }
     try {
-        child.kill(sig);
+        if (child.exitCode === null && child.signalCode === null)
+            child.kill(sig);
     }
     catch { }
 }
@@ -220,15 +217,25 @@ export class McpProcessSupervisor {
                 childEnv = childEnvRes.env;
             }
             let child;
+            let owner = null;
             try {
-                child = spawn(process.execPath, [dsWorkerScript, ...cliArgs], {
-                    cwd: spawnOpts.cwd,
-                    env: { ...childEnv, PWD: spawnOpts.cwd },
-                    stdio: ["pipe", "pipe", "pipe"],
-                    shell: false,
-                    detached: true,
-                    windowsHide: true,
-                });
+                if (IS_WIN32 && cliArgs[1] !== "--detach") {
+                    owner = launchWin32Job([process.execPath, dsWorkerScript, ...cliArgs], {
+                        cwd: spawnOpts.cwd, env: { ...childEnv, PWD: spawnOpts.cwd }, input: spawnOpts.stdinText ?? "",
+                    });
+                    if (!owner)
+                        throw new Error("Win32 job did not start");
+                    child = owner.child;
+                }
+                else
+                    child = spawn(process.execPath, [dsWorkerScript, ...cliArgs], {
+                        cwd: spawnOpts.cwd,
+                        env: { ...childEnv, PWD: spawnOpts.cwd },
+                        stdio: ["pipe", "pipe", "pipe"],
+                        shell: false,
+                        detached: true,
+                        windowsHide: true,
+                    });
             }
             catch (error) {
                 resolveSpawn({
@@ -263,6 +270,8 @@ export class McpProcessSupervisor {
             const managed = {
                 child,
                 terminate: () => {
+                    if (owner)
+                        return owner.stop().then(() => { });
                     if (killPromise !== null)
                         return killPromise;
                     killPromise = new Promise((resolveKill) => {
@@ -359,6 +368,8 @@ export class McpProcessSupervisor {
             child.stderr?.on("error", () => { });
             child.stdin?.on("error", () => { });
             child.once("error", (err) => {
+                if (owner && child.pid !== undefined)
+                    return;
                 finish({
                     code: null,
                     signal: null,
@@ -369,17 +380,20 @@ export class McpProcessSupervisor {
                     spawnError: err.message,
                 });
             });
-            child.once("close", (code, signal) => {
+            child.once("close", async (code, signal) => {
+                const proof = await owner?.completion;
                 finish({
-                    code,
+                    code: proof ? proof.code : code,
                     signal,
                     stdout: decodeBoundedBuffer(outChunks, outBytes, outTruncated),
                     stderr: decodeBoundedBuffer(errChunks, errBytes, errTruncated),
                     stdoutTruncated: outTruncated,
                     stderrTruncated: errTruncated,
-                    spawnError: null,
+                    spawnError: proof && !proof.ok ? "Win32 job: " + proof.reason : null,
                 });
             });
+            if (owner)
+                return;
             if (spawnOpts.stdinText !== undefined) {
                 try {
                     child.stdin?.end(spawnOpts.stdinText, "utf8");
