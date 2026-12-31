@@ -56,17 +56,19 @@ function createSkillLink(target, dest) {
         symlinkSync(target, dest);
     }
 }
-export function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr) {
-    return new SkillLinkTransaction(dest).link(tool, skillDir, skillReal, home, stdout, stderr);
+export function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr, env) {
+    return new SkillLinkTransaction(dest, env).link(tool, skillDir, skillReal, home, stdout, stderr);
 }
-export function unlinkTool(tool, dest, skillReal, home, stdout, stderr) {
-    return new SkillLinkTransaction(dest).unlink(tool, skillReal, home, stdout, stderr);
+export function unlinkTool(tool, dest, skillReal, home, stdout, stderr, env) {
+    return new SkillLinkTransaction(dest, env).unlink(tool, skillReal, home, stdout, stderr);
 }
 class SkillLinkTransaction {
     dest;
     asidePath = "";
     savedSlot = "";
-    constructor(dest) {
+    env;
+    constructor(dest, env) {
+        this.env = env;
         this.dest = dest;
     }
     restore(saved, symlink) {
@@ -74,7 +76,7 @@ class SkillLinkTransaction {
     }
     link(tool, skillDir, skillReal, home, stdout, stderr) {
         const { dest } = this;
-        if (overlapsPi(dest, undefined, home)) {
+        if (overlapsPi(dest, undefined, home, this.env)) {
             stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
             return false;
         }
@@ -236,7 +238,7 @@ class SkillLinkTransaction {
     }
     unlink(tool, skillReal, home, stdout, stderr) {
         const { dest } = this;
-        if (overlapsPi(dest, undefined, home)) {
+        if (overlapsPi(dest, undefined, home, this.env)) {
             stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
             return false;
         }

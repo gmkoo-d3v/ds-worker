@@ -134,7 +134,7 @@ export async function runSetup(argv: string[], opts: SetupOptions = {}): Promise
     }
   }
 
-  if (overlapsPi(targetConfig, callerDir(), env.HOME)) {
+  if (overlapsPi(targetConfig, callerDir(), undefined, env)) {
     stderr.write(`ds-worker setup: config path (${targetConfig}) overlaps ~/.pi\n`);
     return 2;
   }

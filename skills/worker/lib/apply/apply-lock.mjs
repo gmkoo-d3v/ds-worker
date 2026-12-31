@@ -152,8 +152,8 @@ function claimWindows(locks, path, token, warnings, held) {
     let closeKey;
     try {
         chmodSync(toWin32LongPath(stage.path), 0o700);
-        writeFileSync(pid, token + "\n", { flag: "wx", mode: 0o600 });
         written = true;
+        writeFileSync(pid, token + "\n", { flag: "wx", mode: 0o600 });
         chmodSync(pid, 0o600);
         const owner = win.snapshot(stage.path);
         if (owner?.file?.raw !== token + "\n")
@@ -182,7 +182,7 @@ function claimWindows(locks, path, token, warnings, held) {
             catch (error) {
                 throw error instanceof LockHeldError ? error : held(path + ".break", true);
             }
-            win.detach(path, stale);
+            win.detach(path, stale, true);
         }
         let released = false;
         const release = () => {
@@ -214,7 +214,7 @@ function claimWindows(locks, path, token, warnings, held) {
                 warn(error);
             }
             try {
-                win.clean(stage.path, written, 5);
+                win.clean(stage.path, written, 5, true);
             }
             catch (error) {
                 warn(error);

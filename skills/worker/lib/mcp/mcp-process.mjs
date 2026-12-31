@@ -85,6 +85,15 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
     const stderr = opts.stderr ?? process.stderr;
     const serverCwd = resolve(opts.cwd ?? callerDir());
     const baseEnv = { ...(opts.env ?? process.env) };
+    if (IS_WIN32) {
+        for (const key of Object.keys(baseEnv)) {
+            const upper = key.toUpperCase();
+            if (key === upper || !["HOME", "USERPROFILE", "DS_CONFIG", "DS_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"].includes(upper))
+                continue;
+            baseEnv[upper] ??= baseEnv[key];
+            delete baseEnv[key];
+        }
+    }
     delete baseEnv.CDPATH;
     let explicitConfig = opts.configPath;
     for (let i = 0; i < argv.length; i += 1) {
@@ -100,7 +109,7 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
                 stderr.write("ds-worker mcp: missing or invalid value for --config\n");
                 return 2;
             }
-            if (overlapsPi(val, serverCwd, baseEnv.HOME)) {
+            if (overlapsPi(val, serverCwd, undefined, baseEnv)) {
                 stderr.write(`ds-worker mcp: --config (${val}) overlaps ~/.pi\n`);
                 return 2;
             }
@@ -110,11 +119,11 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
         stderr.write(`ds-worker mcp: unknown option '${maskFlag(arg)}'\n`);
         return 2;
     }
-    if (typeof baseEnv.DS_CONFIG === "string" && baseEnv.DS_CONFIG !== "" && overlapsPi(baseEnv.DS_CONFIG, serverCwd, baseEnv.HOME)) {
+    if (typeof baseEnv.DS_CONFIG === "string" && baseEnv.DS_CONFIG !== "" && overlapsPi(baseEnv.DS_CONFIG, serverCwd, undefined, baseEnv)) {
         stderr.write(`ds-worker mcp: DS_CONFIG (${baseEnv.DS_CONFIG}) overlaps ~/.pi\n`);
         return 2;
     }
-    if (typeof baseEnv.DS_STATE_DIR === "string" && baseEnv.DS_STATE_DIR !== "" && overlapsPi(baseEnv.DS_STATE_DIR, serverCwd, baseEnv.HOME)) {
+    if (typeof baseEnv.DS_STATE_DIR === "string" && baseEnv.DS_STATE_DIR !== "" && overlapsPi(baseEnv.DS_STATE_DIR, serverCwd, undefined, baseEnv)) {
         stderr.write(`ds-worker mcp: DS_STATE_DIR (${baseEnv.DS_STATE_DIR}) overlaps ~/.pi\n`);
         return 2;
     }
@@ -131,7 +140,7 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
         baseEnv.XDG_STATE_HOME = resolve(serverCwd, baseEnv.XDG_STATE_HOME);
     }
     const cfgPath = resolveEffectiveConfigPath(explicitConfig, baseEnv, serverCwd);
-    if (overlapsPi(cfgPath, serverCwd, baseEnv.HOME)) {
+    if (overlapsPi(cfgPath, serverCwd, undefined, baseEnv)) {
         stderr.write(`ds-worker mcp: config path (${cfgPath}) overlaps ~/.pi\n`);
         return 2;
     }
@@ -140,8 +149,8 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
     if (envHasExplicitStateDir) {
         const expandedEnvState = expandTildePath(baseEnv.DS_STATE_DIR, baseEnv);
         const resolvedEnvState = resolve(serverCwd, expandedEnvState);
-        if (overlapsPi(expandedEnvState, serverCwd, baseEnv.HOME)
-            || overlapsPi(resolvedEnvState, serverCwd, baseEnv.HOME)) {
+        if (overlapsPi(expandedEnvState, serverCwd, undefined, baseEnv)
+            || overlapsPi(resolvedEnvState, serverCwd, undefined, baseEnv)) {
             stderr.write(`ds-worker mcp: DS_STATE_DIR (${baseEnv.DS_STATE_DIR}) overlaps ~/.pi\n`);
             return 2;
         }
@@ -152,7 +161,7 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
         const rawResolvedState = resolveStateDirFromSnapshot(startupSnapshot, baseEnv);
         const resolvedState = rawResolvedState !== "" ? resolve(serverCwd, rawResolvedState) : "";
         if (rawResolvedState !== ""
-            && (overlapsPi(rawResolvedState, serverCwd, baseEnv.HOME) || overlapsPi(resolvedState, serverCwd, baseEnv.HOME))) {
+            && (overlapsPi(rawResolvedState, serverCwd, undefined, baseEnv) || overlapsPi(resolvedState, serverCwd, undefined, baseEnv))) {
             stderr.write(`ds-worker mcp: DS_STATE_DIR (${rawResolvedState}) overlaps ~/.pi\n`);
             return 2;
         }

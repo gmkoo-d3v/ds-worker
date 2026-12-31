@@ -7,7 +7,7 @@ import {
   overlapsPi,
   readConfigSnapshot,
 } from "../config/config.mts";
-import { IS_WIN32, resolveHome } from "../platform/io.mts";
+import { IS_WIN32, envValue, resolveHome } from "../platform/io.mts";
 import { CTRL_CHAR_RE, CodexMcpError } from "./connect-toml-lex.mts";
 import { analyzeCodexToml, updateCodexMcpToml } from "./connect-toml-update.mts";
 import {
@@ -57,7 +57,8 @@ function resolveDsConfigPath(
   env: NodeJS.ProcessEnv,
 ): string {
   if (configPathOpt !== undefined && configPathOpt !== "") return configPathOpt;
-  if (env.DS_CONFIG !== undefined && env.DS_CONFIG !== "") return env.DS_CONFIG;
+  const config = envValue(env, "DS_CONFIG");
+  if (config) return config;
   if (home !== "" || xdgConfigHome !== "") {
     return join(xdgConfigHome || join(home, ".config"), "ds-worker", "config");
   }
@@ -224,7 +225,7 @@ export function getCodexMcpStatus(opts: {
   }
   const codexConfig = join(codexHome, "config.toml");
   try {
-    checkCodexPathSafety(codexHome, codexConfig, home);
+    checkCodexPathSafety(codexHome, codexConfig, home, env);
     return new CodexConfigStore(codexConfig).status();
   } catch (error) {
     return {
@@ -246,13 +247,14 @@ export function prepareCodexMcpInstall(
 ): PreparedCodexMcpInstall {
   const codexHome = resolveCodexHome(home, codexHomeOpt, env);
   const codexConfig = join(codexHome, "config.toml");
-  checkCodexPathSafety(codexHome, codexConfig, home);
+  checkCodexPathSafety(codexHome, codexConfig, home, env);
 
   const commandPath = resolveCommandPath(home, skillDir, commandPathOpt);
+  const config = envValue(env, "DS_CONFIG");
   const cfgPath = resolveDsConfigPath(home, xdgConfigHome, configPathOpt, env);
   if (
-    overlapsPi(cfgPath, undefined, home)
-    || (env.DS_CONFIG !== undefined && env.DS_CONFIG !== "" && overlapsPi(env.DS_CONFIG, undefined, home))
+    overlapsPi(cfgPath, undefined, home, env)
+    || (config && overlapsPi(config, undefined, home, env))
   ) {
     throw new CodexMcpError(`refused codex mcp: DS_CONFIG path (${cfgPath}) overlaps ~/.pi`);
   }
@@ -283,7 +285,7 @@ export function applyCodexMcpUnlink(
   try {
     const codexHome = resolveCodexHome(home, codexHomeOpt, env);
     const codexConfig = join(codexHome, "config.toml");
-    checkCodexPathSafety(codexHome, codexConfig, home);
+    checkCodexPathSafety(codexHome, codexConfig, home, env);
     return new CodexConfigStore(codexConfig).unlink(stdout);
   } catch (error) {
     stderr.write(`ds-worker connect: ${error instanceof Error ? error.message : String(error)}\n`);

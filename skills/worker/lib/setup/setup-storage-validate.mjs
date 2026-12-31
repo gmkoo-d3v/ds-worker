@@ -132,7 +132,7 @@ export function validateSetupEntry(key, value, targetConfig, env = process.env) 
         const base = callerDir();
         const home = resolveHome(env);
         const expanded = value === "~" ? home : (value.startsWith("~/") ? join(home, value.slice(2)) : (IS_WIN32 && value.startsWith("~\\") ? join(home, value.slice(2)) : value));
-        if (overlapsPi(expanded, base, home)) {
+        if (overlapsPi(expanded, base, home, env)) {
             throw new SetupError("DS_STATE_DIR must not overlap ~/.pi", 2);
         }
         if (targetConfig !== undefined) {

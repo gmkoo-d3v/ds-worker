@@ -151,8 +151,8 @@ function claimWindows(
   let closeKey: (() => void) | undefined;
   try {
     chmodSync(toWin32LongPath(stage.path), 0o700);
-    writeFileSync(pid, token + "\n", { flag: "wx", mode: 0o600 });
     written = true;
+    writeFileSync(pid, token + "\n", { flag: "wx", mode: 0o600 });
     chmodSync(pid, 0o600);
     const owner = win.snapshot(stage.path);
     if (owner?.file?.raw !== token + "\n") throw new Error("invalid staged lock at " + stage.path);
@@ -175,7 +175,7 @@ function claimWindows(
       try { dead(path + ".break"); } catch (error) {
         throw error instanceof LockHeldError ? error : held(path + ".break", true);
       }
-      win.detach(path, stale);
+      win.detach(path, stale, true);
     }
     let released = false;
     const release = () => {
@@ -193,7 +193,7 @@ function claimWindows(
   } finally {
     if (!published) {
       try { closeKey?.(); } catch (error) { warn(error); }
-      try { win.clean(stage.path, written, 5); } catch (error) { warn(error); }
+      try { win.clean(stage.path, written, 5, true); } catch (error) { warn(error); }
     }
     try { stage.close?.(); } catch (error) { warn(error); }
   }

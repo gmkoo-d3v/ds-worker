@@ -34,7 +34,7 @@ export function hasGitSegment(pathStr, opts = {}) {
     return pathStr.split(both ? /[\\/]/ : "/").some((part, index) => {
         if (!part)
             return false;
-        let seg = opts.stripLeadingDrive && index === 0 ? part.replace(/^[A-Za-z]:/, "") : part;
+        let seg = (opts.stripLeadingDrive || opts.normalizeWin32) && index === 0 ? part.replace(/^[A-Za-z]:/, "") : part;
         if (opts.normalizeWin32)
             seg = seg.split(":")[0].replace(/[. ]+$/, "");
         try {

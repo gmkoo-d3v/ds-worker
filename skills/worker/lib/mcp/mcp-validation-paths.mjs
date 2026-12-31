@@ -2,7 +2,7 @@ import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSeg
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { canonicalPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "../config/config.mjs";
-import { IS_WIN32, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mjs";
+import { IS_WIN32, envValue, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mjs";
 import { writerRefusal } from "../workspace/isolated-copy.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mjs";
 export const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -16,8 +16,8 @@ export function expandTildePath(raw, env) {
 }
 function validationHomes(env) {
     return new Set([
-        realHome(), resolveHome(env), resolveHome(process.env), env.HOME, process.env.HOME,
-        IS_WIN32 ? env.USERPROFILE : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
+        realHome(), resolveHome(env), resolveHome(process.env), envValue(env, "HOME"), process.env.HOME,
+        IS_WIN32 ? envValue(env, "USERPROFILE") : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
     ].filter((home) => Boolean(home)));
 }
 export function collectDeniedRoots(cfgPath, env, serverCwd) {
@@ -45,9 +45,9 @@ export function collectDeniedRoots(cfgPath, env, serverCwd) {
     const cfgCanDir = dirname(canonicalPath(cfgPath, serverCwd));
     if (fold(basename(cfgCanDir)) === "ds-worker")
         add(cfgCanDir);
-    if (typeof env.DS_STATE_DIR === "string" && env.DS_STATE_DIR !== "") {
-        add(expandTildePath(env.DS_STATE_DIR, env));
-    }
+    const state = envValue(env, "DS_STATE_DIR");
+    if (state)
+        add(expandTildePath(state, env));
     const snapshot = readConfigSnapshot(cfgPath);
     const cfgStateRaw = snapshot.entries.get("DS_STATE_DIR") ?? "";
     if (cfgStateRaw !== "") {
@@ -102,9 +102,9 @@ export function isInsideDenied(rawPath, realPathStr, baseDir, env, deniedRoots) 
 export function overlapsDenied(rawPath, realOrCanPath, baseDir, env, deniedRoots) {
     if (hasWin32Stream(rawPath) || (realOrCanPath !== null && hasWin32Stream(realOrCanPath)))
         return true;
-    if (overlapsPi(rawPath, baseDir, env.HOME))
+    if (overlapsPi(rawPath, baseDir, undefined, env))
         return true;
-    if (realOrCanPath !== null && overlapsPi(realOrCanPath, baseDir, env.HOME))
+    if (realOrCanPath !== null && overlapsPi(realOrCanPath, baseDir, undefined, env))
         return true;
     const resolvedRaw = resolve(baseDir, rawPath);
     const canRaw = canonicalPath(rawPath, baseDir);
@@ -119,7 +119,7 @@ export function overlapsDenied(rawPath, realOrCanPath, baseDir, env, deniedRoots
         candidates.push(realOrCanPath, canReal, stripDataVolumePrefix(realOrCanPath), stripDataVolumePrefix(canReal));
     }
     for (const c of candidates) {
-        if (overlapsPi(c, baseDir, env.HOME))
+        if (overlapsPi(c, baseDir, undefined, env))
             return true;
         for (const d of deniedRoots) {
             if (pathsOverlap(c, d))

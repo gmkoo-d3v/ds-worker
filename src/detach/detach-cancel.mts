@@ -289,10 +289,13 @@ export async function runCancel(
         if (state === "dead" || state === "mismatch") {
           const result = handleSignalResult(session, effectiveMeta, state, readCancelResult(true));
           if (result !== null) return result;
-          break;
+          const { lines } = readStderrLines(runDir, effectiveMeta, redact);
+          return publishStoppedResult(session, effectiveMeta, state, false, lines);
         }
       } while (performance.now() < until);
     } else {
+      const postState = verifyDetachedProcessIdentity(stateDir, runDir, { ...effectiveMeta, run }, env);
+      if (postState !== "match") return handleUnmatchedProcess(session, effectiveMeta, postState);
       const raced = readCancelResult(false);
       if (raced.status === "ok") return emitAlreadyCompleted(raced.result, { signalled: false, pid });
       if (raced.status === "publish_error") return emitPublishError(raced.error, { signalled: false, pid });

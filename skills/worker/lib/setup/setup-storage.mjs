@@ -161,7 +161,7 @@ function prepareConfigUpdateText(absFile, existingText, updates, opts = {}) {
 export function validateConfigUpdate(file, updates, opts = {}) {
     const env = opts.env ?? process.env;
     const absFile = resolve(callerDir(), file);
-    if (overlapsPi(absFile, callerDir(), env.HOME)) {
+    if (overlapsPi(absFile, callerDir(), undefined, env)) {
         throw new SetupError(`config path (${absFile}) overlaps ~/.pi`, 2);
     }
     checkParentDirSafe(dirname(absFile), opts.allowMissingDir !== false);
@@ -172,7 +172,7 @@ export function validateConfigUpdate(file, updates, opts = {}) {
 export function updateConfigFileAtomic(file, updates, opts = {}) {
     const env = opts.env ?? process.env;
     const absFile = resolve(callerDir(), file);
-    if (overlapsPi(absFile, callerDir(), env.HOME)) {
+    if (overlapsPi(absFile, callerDir(), undefined, env)) {
         throw new SetupError(`config path (${absFile}) overlaps ~/.pi`, 2);
     }
     const dir = dirname(absFile);

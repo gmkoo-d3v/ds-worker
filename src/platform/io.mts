@@ -19,9 +19,15 @@ export function hasWin32Stream(path: string): boolean {
   return withoutWin32Stream(path) !== path;
 }
 
+export function envValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  if (!IS_WIN32 || env[key] !== undefined) return env[key];
+  const name = Object.keys(env).find(k => k.toUpperCase() === key);
+  return name === undefined ? undefined : env[name];
+}
+
 export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
-  if (typeof env.HOME === "string" && env.HOME !== "") return env.HOME;
-  if (IS_WIN32 && typeof env.USERPROFILE === "string" && env.USERPROFILE !== "") return env.USERPROFILE;
+  const home = envValue(env, "HOME") || (IS_WIN32 && envValue(env, "USERPROFILE"));
+  if (home) return home;
   try {
     return userInfo().homedir || "";
   } catch {
@@ -296,11 +302,11 @@ export function readWhole(path: string, max: number): { text: string; oversized:
 }
 
 export function fileContains(path: string, needle: string): boolean {
-  if (needle === "") return true;
   let fd: number;
   try { fd = openNoFollowSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); } catch { return false; }
   try {
     if (!fstatSync(fd).isFile()) return false;
+    if (needle === "") return true;
     const bytes = Buffer.from(needle, "utf8");
     const step = Math.max(CHUNK, bytes.length);
     const buffer = Buffer.alloc(step + bytes.length - 1);

@@ -81,8 +81,9 @@ export function linkTool(
   home: string,
   stdout: NodeJS.WritableStream,
   stderr: NodeJS.WritableStream,
+  env?: NodeJS.ProcessEnv,
 ): boolean {
-  return new SkillLinkTransaction(dest).link(tool, skillDir, skillReal, home, stdout, stderr);
+  return new SkillLinkTransaction(dest, env).link(tool, skillDir, skillReal, home, stdout, stderr);
 }
 
 export function unlinkTool(
@@ -92,8 +93,9 @@ export function unlinkTool(
   home: string,
   stdout: NodeJS.WritableStream,
   stderr: NodeJS.WritableStream,
+  env?: NodeJS.ProcessEnv,
 ): boolean {
-  return new SkillLinkTransaction(dest).unlink(tool, skillReal, home, stdout, stderr);
+  return new SkillLinkTransaction(dest, env).unlink(tool, skillReal, home, stdout, stderr);
 }
 
 class SkillLinkTransaction {
@@ -101,7 +103,10 @@ class SkillLinkTransaction {
   private asidePath = "";
   private savedSlot = "";
 
-  constructor(dest: string) {
+  private readonly env: NodeJS.ProcessEnv | undefined;
+
+  constructor(dest: string, env?: NodeJS.ProcessEnv) {
+    this.env = env;
     this.dest = dest;
   }
 
@@ -118,7 +123,7 @@ class SkillLinkTransaction {
     stderr: NodeJS.WritableStream,
   ): boolean {
     const { dest } = this;
-    if (overlapsPi(dest, undefined, home)) {
+    if (overlapsPi(dest, undefined, home, this.env)) {
       stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
       return false;
     }
@@ -264,7 +269,7 @@ class SkillLinkTransaction {
     stderr: NodeJS.WritableStream,
   ): boolean {
     const { dest } = this;
-    if (overlapsPi(dest, undefined, home)) {
+    if (overlapsPi(dest, undefined, home, this.env)) {
       stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
       return false;
     }

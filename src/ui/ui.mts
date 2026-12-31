@@ -77,7 +77,7 @@ class UiServer {
       callerDir(),
       opts.configPath ?? resolveConfigPath(env, { home, xdgConfigHome }),
     );
-    if (overlapsPi(targetConfig, callerDir(), home)) {
+    if (overlapsPi(targetConfig, callerDir(), home, env)) {
       throw new SetupError(`config path (${targetConfig}) overlaps ~/.pi`, 2);
     }
     const saveEnv = home !== "" && !env.HOME ? { ...env, HOME: home } : env;

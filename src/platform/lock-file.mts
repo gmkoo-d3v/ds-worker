@@ -108,6 +108,7 @@ function tryWinGate(path: string): WinGate {
 function probe(root: string): void {
   const resolved = resolve(root);
   const stat = lstatSync(long(resolved), { bigint: true });
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("invalid lock directory: " + root);
   const cached = testedRoots.get(resolved);
   if (cached && same(stat, cached)) return;
   const path = join(root, ".wlk-p-" + randomBytes(12).toString("hex"));
@@ -216,8 +217,12 @@ function remove(path: string, directory: boolean, attempts: number): void {
   }
 }
 
-function clean(path: string, pid: boolean, attempts: number): void {
-  if (pid) remove(join(path, "pid"), false, attempts);
+function clean(path: string, pid: boolean, attempts: number, allowMissingPid = false): void {
+  if (pid) {
+    try { remove(join(path, "pid"), false, attempts); } catch (error) {
+      if (!allowMissingPid || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
   remove(path, true, attempts);
 }
 

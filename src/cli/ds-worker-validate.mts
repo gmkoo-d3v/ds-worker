@@ -21,7 +21,7 @@ import {
 } from "../config/config.mts";
 import type { ConfigSnapshot, SandboxPolicy } from "../config/config.mts";
 import { validateV3Endpoint } from "../http/http-client.mts";
-import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mts";
+import { IS_WIN32, callerDir, hasWin32Stream, resolveHome } from "../platform/io.mts";
 import { stateChild } from "../workspace/isolated-copy.mts";
 import { buildUserMessage, getRolePrompt } from "../runtime/prompts.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, isOsSandboxSupportedPlatform } from "../sandbox/sandbox.mts";
@@ -36,6 +36,7 @@ export function hasGitSegment(path: string, opts: GitSegmentOptions = {}): boole
 }
 
 export function isInsidePi(pathStr: string, base: string): boolean {
+  if (hasWin32Stream(pathStr)) return true;
   const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];
   const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined]);
   for (const h of homes) {

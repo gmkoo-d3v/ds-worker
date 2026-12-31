@@ -1,5 +1,10 @@
 import "./isolated-env.mts";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { StaleLockRecovery } from "../../src/platform/lock-file.mts";
+import { lock } from "../../src/apply/apply-lock.mts";
+import { resolveMcpStartupConfig } from "../../src/mcp/mcp-process.mts";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -7,13 +12,13 @@ import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { collectCliFileDeniedRoots, hasGitSegment, isInsidePi } from "../../src/cli/ds-worker-validate.mts";
-import { overlapsPi, pathsOverlap } from "../../src/config/config.mts";
+import { overlapsPi, pathsOverlap, resolveConfigPath, resolveStateDirFromSnapshot, readConfigSnapshot } from "../../src/config/config.mts";
 import { applyConnectAction, CONNECT_TOOLS } from "../../src/connect/connect.mts";
 import { linkTool } from "../../src/connect/connect-link.mts";
 import { runHelperInSandbox } from "../../src/hands/hands.mts";
 import { validateDsRunArgs } from "../../src/mcp/mcp-validation.mts";
-import { collectDeniedRoots, isHomeOrAbove, isInsideDenied } from "../../src/mcp/mcp-validation-paths.mts";
-import { fileContains, IS_WIN32 } from "../../src/platform/io.mts";
+import { collectDeniedRoots, isHomeOrAbove, isInsideDenied, overlapsDenied } from "../../src/mcp/mcp-validation-paths.mts";
+import { fileContains, IS_WIN32, resolveHome } from "../../src/platform/io.mts";
 import { loadAttachmentsNoFollow } from "../../src/runtime/agent-loop.mts";
 
 function fixture(t: TestContext): string {
@@ -102,6 +107,122 @@ for (const failure of ["invalid target", "stat", "create"]) {
     assert.deepEqual(fs.readdirSync(dirname(dest)), ["worker"]);
   });
 }
+
+test("empty needle requires a regular file", (t) => {
+  const root = fixture(t);
+  const file = join(root, "empty");
+  fs.writeFileSync(file, "");
+  const link = join(root, "link");
+  fs.symlinkSync(IS_WIN32 ? root : file, link, IS_WIN32 ? "junction" : "file");
+  assert.equal(fileContains(file, ""), true);
+  for (const path of [root, link, join(root, "missing")]) assert.equal(fileContains(path, ""), false);
+});
+
+test("install restores the junction when inspecting the moved link fails", { skip: !IS_WIN32 }, (t) => {
+  const home = fixture(t);
+  const old = join(home, "old");
+  const dest = join(home, ".claude", "skills", "worker");
+  fs.mkdirSync(old);
+  fs.mkdirSync(dirname(dest), { recursive: true });
+  fs.symlinkSync(old, dest, "junction");
+  const hook = join(home, "fault.cjs");
+  fs.writeFileSync(hook, 'const fs = require("node:fs"), stat = fs.lstatSync; fs.lstatSync = (p, ...args) => { if (String(p).includes(".link.aside-")) throw new Error("aside EIO"); return stat(p, ...args); }; require("node:module").syncBuiltinESMExports();');
+  const result = spawnSync(process.execPath, ["--require", hook, "skills/worker/lib/install.mjs"], {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: "utf8", windowsHide: true,
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /aside EIO/);
+  assert.equal(fs.realpathSync.native(dest), fs.realpathSync.native(old));
+  assert.deepEqual(fs.readdirSync(dirname(dest)), ["worker"]);
+});
+
+test("mixed-case Windows environment survives copying", { skip: !IS_WIN32 }, (t) => {
+  const { root, profile, cfg, env } = profileFixture(t);
+  const mixed = { Home: env.HOME, UserProfile: profile, Ds_Config: cfg, Ds_State_Dir: join(root, "state") };
+  assert.equal(resolveHome({ UserProfile: profile }), profile);
+  assert.equal(resolveHome(mixed), env.HOME);
+  assert.equal(resolveConfigPath(mixed), cfg);
+  assert.equal(resolveStateDirFromSnapshot(readConfigSnapshot(cfg), mixed), mixed.Ds_State_Dir);
+  const roots = collectDeniedRoots(cfg, mixed, root);
+  assert.ok(roots.includes(join(profile, ".ssh")));
+  assert.ok(roots.includes(mixed.Ds_State_Dir));
+  for (const key of ["Ds_Config", "Ds_State_Dir"]) {
+    const opts = { cwd: root, env: { ...mixed, [key]: join(profile, ".pi", "x") } };
+    assert.equal(resolveMcpStartupConfig([], opts, "ds-worker.mjs"), 2);
+  }
+});
+
+test("custom USERPROFILE protects .pi with or without HOME", { skip: !IS_WIN32 }, (t) => {
+  const { root, profile, env } = profileFixture(t);
+  const path = join(profile, ".pi", "fixture");
+  for (const supplied of [env, { USERPROFILE: profile }]) {
+    assert.ok(isInsideDenied(path, path, root, supplied, []));
+    assert.ok(overlapsDenied(path, path, root, supplied, []));
+    const action = applyConnectAction(["opencode"], false, { env: supplied, xdgConfigHome: join(profile, ".pi") });
+    assert.equal(action.ok, false);
+    assert.match(action.messages.join(" "), /overlaps/);
+    assert.equal(resolveMcpStartupConfig(["--config", path], { cwd: root, env: supplied }, "ds-worker.mjs"), 2);
+  }
+});
+
+test("Windows stream aliases and drive-relative git segments", { skip: !IS_WIN32 }, (t) => {
+  const root = fixture(t);
+  process.env.HOME = root;
+  const pi = join(root, ".pi");
+  for (const prefix of ["\\\\?\\", "\\\\.\\", ""]) {
+    for (const suffix of [":ads", ".:ads", " :ads"]) assert.ok(pathsOverlap(prefix + pi + suffix, pi));
+  }
+  assert.ok(pathsOverlap("\\\\?\\UNC\\srv\\share\\f:ads", "\\\\srv\\share\\f"));
+  assert.ok(isInsidePi(pi + ":ads", root));
+  for (const git of ["C:.git", "C:.git:ads"]) assert.ok(hasGitSegment(git));
+});
+
+test("lock probe rejects a junction root", { skip: !IS_WIN32 }, (t) => {
+  const root = fixture(t);
+  const link = join(root, "junction");
+  fs.mkdirSync(join(root, "locks"));
+  fs.symlinkSync(join(root, "locks"), link, "junction");
+  assert.throws(() => StaleLockRecovery.windows.probe(link), /invalid lock directory/);
+});
+
+test("mid-write failure removes the partial lock pid", { skip: !IS_WIN32 }, (t) => {
+  const root = fixture(t);
+  const warnings: string[] = [];
+  try {
+    t.mock.method(fs, "writeSync", () => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); });
+    syncBuiltinESMExports();
+    assert.throws(() => lock(root, "k", "test", warnings), { code: "ENOSPC" });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(fs.readdirSync(join(root, "locks")).filter(x => x.startsWith(".new-")), []);
+});
+
+test("stale lock cleanup retries a transient unlink failure", { skip: !IS_WIN32 }, (t) => {
+  const root = fixture(t);
+  const dir = join(root, "locks", createHash("sha256").update("k").digest("hex"));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(join(dir, "pid"), "999999 deadbeef worker\n");
+  const unlink = fs.unlinkSync;
+  let injected = false;
+  try {
+    t.mock.method(fs, "unlinkSync", (path: fs.PathLike) => {
+      if (!injected && String(path).endsWith("\\item\\pid")) {
+        injected = true;
+        throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      }
+      unlink(path);
+    });
+    syncBuiltinESMExports();
+    lock(root, "k", "test", [])();
+    assert.ok(injected);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
 
 function profileFixture(t: TestContext) {
   const root = fixture(t);

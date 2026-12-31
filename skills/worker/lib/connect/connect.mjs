@@ -144,8 +144,9 @@ export function getConnectStatuses(opts = {}) {
     });
 }
 export function applyConnectAction(toolIds, unlink, opts = {}) {
-    const home = opts.home ?? resolveHome(process.env);
-    const xdgConfigHome = opts.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? "";
+    const env = opts.env ?? process.env;
+    const home = opts.home ?? resolveHome(env);
+    const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
     const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
     const skillReal = safeRealpath(skillDir) ?? skillDir;
     const messages = [];
@@ -163,8 +164,8 @@ export function applyConnectAction(toolIds, unlink, opts = {}) {
         }
         const dest = tool.targetPath(home, xdgConfigHome);
         const done = unlink
-            ? unlinkTool(tool, dest, skillReal, home, collectOut, collectOut)
-            : linkTool(tool, dest, skillDir, skillReal, home, collectOut, collectOut);
+            ? unlinkTool(tool, dest, skillReal, home, collectOut, collectOut, env)
+            : linkTool(tool, dest, skillDir, skillReal, home, collectOut, collectOut, env);
         if (!done)
             ok = false;
     }
@@ -248,7 +249,7 @@ export async function runConnect(argv, opts = {}) {
             return applyCodexMcpUnlink(home, opts.codexHome, env, stdout, stderr) ? 0 : 2;
         }
         const dest = codexTool.targetPath(home, xdgConfigHome);
-        if (overlapsPi(dest, undefined, home)) {
+        if (overlapsPi(dest, undefined, home, env)) {
             stderr.write(`ds-worker connect: refused ${codexTool.id}: path (${dest}) overlaps ~/.pi\n`);
             return 2;
         }
@@ -261,7 +262,7 @@ export async function runConnect(argv, opts = {}) {
             stderr.write(`ds-worker connect: ${error instanceof Error ? error.message : String(error)}\n`);
             return 2;
         }
-        const skillOk = linkTool(codexTool, dest, skillDir, skillReal, home, stdout, stderr);
+        const skillOk = linkTool(codexTool, dest, skillDir, skillReal, home, stdout, stderr, env);
         if (!skillOk)
             return 2;
         return commitCodexMcpInstall(plan, stdout, stderr) ? 0 : 2;
@@ -320,8 +321,8 @@ export async function runConnect(argv, opts = {}) {
     for (const tool of requested) {
         const dest = tool.targetPath(home, xdgConfigHome);
         const done = unlink
-            ? unlinkTool(tool, dest, skillReal, home, stdout, stderr)
-            : linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr);
+            ? unlinkTool(tool, dest, skillReal, home, stdout, stderr, env)
+            : linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr, env);
         if (!done)
             ok = false;
     }

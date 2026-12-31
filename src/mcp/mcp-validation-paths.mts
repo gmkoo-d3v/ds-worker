@@ -9,7 +9,7 @@ import {
   realHome,
   resolveStateDirFromSnapshot,
 } from "../config/config.mts";
-import { IS_WIN32, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mts";
+import { IS_WIN32, envValue, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mts";
 import { writerRefusal } from "../workspace/isolated-copy.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mts";
 
@@ -24,8 +24,8 @@ export function expandTildePath(raw: string, env: NodeJS.ProcessEnv): string {
 
 function validationHomes(env: NodeJS.ProcessEnv): Set<string> {
   return new Set([
-    realHome(), resolveHome(env), resolveHome(process.env), env.HOME, process.env.HOME,
-    IS_WIN32 ? env.USERPROFILE : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
+    realHome(), resolveHome(env), resolveHome(process.env), envValue(env, "HOME"), process.env.HOME,
+    IS_WIN32 ? envValue(env, "USERPROFILE") : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
   ].filter((home): home is string => Boolean(home)));
 }
 
@@ -54,9 +54,8 @@ export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serv
   const cfgCanDir = dirname(canonicalPath(cfgPath, serverCwd));
   if (fold(basename(cfgCanDir)) === "ds-worker") add(cfgCanDir);
 
-  if (typeof env.DS_STATE_DIR === "string" && env.DS_STATE_DIR !== "") {
-    add(expandTildePath(env.DS_STATE_DIR, env));
-  }
+  const state = envValue(env, "DS_STATE_DIR");
+  if (state) add(expandTildePath(state, env));
   const snapshot = readConfigSnapshot(cfgPath);
   const cfgStateRaw = snapshot.entries.get("DS_STATE_DIR") ?? "";
   if (cfgStateRaw !== "") {
@@ -119,8 +118,8 @@ export function overlapsDenied(
   deniedRoots: readonly string[],
 ): boolean {
   if (hasWin32Stream(rawPath) || (realOrCanPath !== null && hasWin32Stream(realOrCanPath))) return true;
-  if (overlapsPi(rawPath, baseDir, env.HOME)) return true;
-  if (realOrCanPath !== null && overlapsPi(realOrCanPath, baseDir, env.HOME)) return true;
+  if (overlapsPi(rawPath, baseDir, undefined, env)) return true;
+  if (realOrCanPath !== null && overlapsPi(realOrCanPath, baseDir, undefined, env)) return true;
   const resolvedRaw = resolve(baseDir, rawPath);
   const canRaw = canonicalPath(rawPath, baseDir);
   const candidates = [
@@ -139,7 +138,7 @@ export function overlapsDenied(
     );
   }
   for (const c of candidates) {
-    if (overlapsPi(c, baseDir, env.HOME)) return true;
+    if (overlapsPi(c, baseDir, undefined, env)) return true;
     for (const d of deniedRoots) {
       if (pathsOverlap(c, d)) return true;
     }

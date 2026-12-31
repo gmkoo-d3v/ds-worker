@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { V3_ROLES, configPath as defaultConfigPath, isSecretLikeEnvName, overlapsPi, readConfigSnapshot, } from "../config/config.mjs";
-import { IS_WIN32, resolveHome } from "../platform/io.mjs";
+import { IS_WIN32, envValue, resolveHome } from "../platform/io.mjs";
 import { CTRL_CHAR_RE, CodexMcpError } from "./connect-toml-lex.mjs";
 import { analyzeCodexToml, updateCodexMcpToml } from "./connect-toml-update.mjs";
 import { backupFile, sameCodexSnapshot, withCodexConfigLock, checkCodexPathSafety, readCodexConfigNoFollow, ensureCodexDirSafe, writeCodexConfigAtomic, } from "./connect-toml-fs.mjs";
@@ -29,8 +29,9 @@ function resolveCodexHome(home, codexHomeOpt, env) {
 function resolveDsConfigPath(home, xdgConfigHome, configPathOpt, env) {
     if (configPathOpt !== undefined && configPathOpt !== "")
         return configPathOpt;
-    if (env.DS_CONFIG !== undefined && env.DS_CONFIG !== "")
-        return env.DS_CONFIG;
+    const config = envValue(env, "DS_CONFIG");
+    if (config)
+        return config;
     if (home !== "" || xdgConfigHome !== "") {
         return join(xdgConfigHome || join(home, ".config"), "ds-worker", "config");
     }
@@ -174,7 +175,7 @@ export function getCodexMcpStatus(opts = {}) {
     }
     const codexConfig = join(codexHome, "config.toml");
     try {
-        checkCodexPathSafety(codexHome, codexConfig, home);
+        checkCodexPathSafety(codexHome, codexConfig, home, env);
         return new CodexConfigStore(codexConfig).status();
     }
     catch (error) {
@@ -188,11 +189,12 @@ export function getCodexMcpStatus(opts = {}) {
 export function prepareCodexMcpInstall(home, xdgConfigHome, skillDir, codexHomeOpt, configPathOpt, commandPathOpt, env) {
     const codexHome = resolveCodexHome(home, codexHomeOpt, env);
     const codexConfig = join(codexHome, "config.toml");
-    checkCodexPathSafety(codexHome, codexConfig, home);
+    checkCodexPathSafety(codexHome, codexConfig, home, env);
     const commandPath = resolveCommandPath(home, skillDir, commandPathOpt);
+    const config = envValue(env, "DS_CONFIG");
     const cfgPath = resolveDsConfigPath(home, xdgConfigHome, configPathOpt, env);
-    if (overlapsPi(cfgPath, undefined, home)
-        || (env.DS_CONFIG !== undefined && env.DS_CONFIG !== "" && overlapsPi(env.DS_CONFIG, undefined, home))) {
+    if (overlapsPi(cfgPath, undefined, home, env)
+        || (config && overlapsPi(config, undefined, home, env))) {
         throw new CodexMcpError(`refused codex mcp: DS_CONFIG path (${cfgPath}) overlaps ~/.pi`);
     }
     const envVars = collectMcpEnvVars(cfgPath, env);
@@ -211,7 +213,7 @@ export function applyCodexMcpUnlink(home, codexHomeOpt, env, stdout, stderr) {
     try {
         const codexHome = resolveCodexHome(home, codexHomeOpt, env);
         const codexConfig = join(codexHome, "config.toml");
-        checkCodexPathSafety(codexHome, codexConfig, home);
+        checkCodexPathSafety(codexHome, codexConfig, home, env);
         return new CodexConfigStore(codexConfig).unlink(stdout);
     }
     catch (error) {

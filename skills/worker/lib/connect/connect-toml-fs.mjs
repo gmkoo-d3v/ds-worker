@@ -145,8 +145,8 @@ export function withCodexConfigLock(codexConfig, fn) {
         catch { }
     }
 }
-export function checkCodexPathSafety(codexHome, codexConfig, home) {
-    if (overlapsPi(codexHome, undefined, home) || overlapsPi(codexConfig, undefined, home)) {
+export function checkCodexPathSafety(codexHome, codexConfig, home, env) {
+    if (overlapsPi(codexHome, undefined, home, env) || overlapsPi(codexConfig, undefined, home, env)) {
         throw new CodexMcpError(`refused codex mcp: path (${codexConfig}) overlaps ~/.pi`);
     }
     const parentErr = validateConfigDirAncestors(dirname(resolve(codexConfig)), { allowMissing: true });

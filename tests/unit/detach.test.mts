@@ -1,4 +1,7 @@
 import "./isolated-env.mts";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer as createPipeServer } from "node:net";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -856,6 +859,62 @@ function assertUnconfirmed(code: number, out: string, child: import("node:child_
   assert.equal(value.escalated_sigkill, undefined);
   assert.equal(child.exitCode, null);
   assert.equal(isPidAlive(child.pid!), true);
+}
+
+for (const acknowledged of [true, false]) {
+  test("Windows cancel handles exit during pipe request, acknowledged=" + acknowledged, { skip: process.platform !== "win32" }, async (t) => {
+    const h = createHarness(t, "http://127.0.0.1:9/v1");
+    const script = join(h.root, "ds-worker.mjs");
+    writeFileSync(script, 'process.stdin.once("data", () => process.exit(0));');
+    const { run, runDir } = allocateDetachedRunDir(h.stateDir, "direct", {
+      dir: h.repoDir, failOnVerdict: false, jsonMode: true, scriptPath: script,
+    });
+    const child = spawn(process.execPath, [script, "direct", "--internal-detached-run", run, "-"], {
+      windowsHide: true, stdio: ["pipe", "ignore", "ignore"],
+    });
+    t.after(() => closeFixture(child));
+    const pid = child.pid!;
+    const nonce = randomBytes(32).toString("hex");
+    writeFileSync(join(runDir, ".cancel-" + pid), nonce);
+    writeDetachedMetaAtomic(runDir, {
+      schema_version: 1, run, role: "direct", pid, started_at: new Date().toISOString(),
+      state: "running", dir: h.repoDir, fail_on_verdict: false, json_mode: true,
+      result_path: join(runDir, "result.json"), stdout_log: join(runDir, "detached.stdout.log"),
+      stderr_log: join(runDir, "detached.stderr.log"), script_path: script,
+    });
+    const server = createPipeServer(socket => {
+      socket.once("data", async bytes => {
+        assert.equal(bytes.toString(), run + ":" + pid);
+        if (!acknowledged) {
+          writeFileSync(join(runDir, STAGED_RESULT_FILENAME), JSON.stringify({
+            schema_version: 2, run, role: "direct", outcome: "CLEAN_RESULT", execution: "completed",
+            verdict: null, exit: 0, status: "completed", errors: [], sweep_ok: true, survivors: [],
+            changed_files: null, patch: null, patch_sha256: null, verify: null, verify_changes: null, text: "done",
+          }));
+        }
+        const exited = once(child, "exit");
+        child.stdin.end("stop");
+        await exited;
+        socket.end(acknowledged ? "aborted" : "");
+      });
+    });
+    server.listen("\\\\.\\pipe\\ds-worker-" + nonce);
+    await once(server, "listening");
+    t.after(() => { server.close(); });
+    const result = await runCli(["cancel", run, "--json"], h.env, h.repoDir);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const json = JSON.parse(result.stdout);
+    assert.equal(json.signalled, acknowledged);
+    if (acknowledged) {
+      assert.equal(json.stopped, true);
+      assert.equal(json.outcome, "INTERRUPTED");
+      assert.equal(json.exit, 130);
+    } else {
+      assert.equal(json.already_completed, true);
+      assert.equal(existsSync(join(runDir, STAGED_RESULT_FILENAME)), false);
+    }
+    assert.equal(readResultFile(runDir)?.data.exit, acknowledged ? 130 : 0);
+  });
 }
 
 function closeFixture(child: import("node:child_process").ChildProcess): void {

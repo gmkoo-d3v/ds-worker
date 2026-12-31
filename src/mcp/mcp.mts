@@ -94,7 +94,7 @@ class McpServer {
         return { ok: true, env: baseEnv };
       }
       const anchoredState = resolve(serverCwd, rawState);
-      if (overlapsPi(rawState, serverCwd, baseEnv.HOME) || overlapsPi(anchoredState, serverCwd, baseEnv.HOME)) {
+      if (overlapsPi(rawState, serverCwd, undefined, baseEnv) || overlapsPi(anchoredState, serverCwd, undefined, baseEnv)) {
         return { ok: false, error: `DS_STATE_DIR (${rawState}) overlaps ~/.pi` };
       }
       return { ok: true, env: { ...baseEnv, DS_STATE_DIR: anchoredState } };

@@ -2,12 +2,13 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { IS_WIN32, absent, canonicalPath, foldPath, openNoFollowSync, resolveHome, withoutWin32Stream } from "../platform/io.mjs";
+import { IS_WIN32, absent, canonicalPath, envValue, foldPath, openNoFollowSync, resolveHome, withoutWin32Stream } from "../platform/io.mjs";
 import { MAX_CONFIG_BYTES, parseConfigValue, isDirectApiKeyName } from "./config-schema.mjs";
 export function resolveConfigPath(env = process.env, opts = {}) {
-    if (env.DS_CONFIG)
-        return env.DS_CONFIG;
-    const xdg = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+    const config = envValue(env, "DS_CONFIG");
+    if (config)
+        return config;
+    const xdg = opts.xdgConfigHome ?? envValue(env, "XDG_CONFIG_HOME") ?? "";
     if (xdg !== "")
         return join(xdg, "ds-worker", "config");
     const home = opts.home ?? resolveHome(env);
@@ -25,9 +26,17 @@ export function trustedConfigPath() {
     const home = realHome();
     return home === "" ? "" : join(home, ".config", "ds-worker", "config");
 }
+function overlapPath(path) {
+    if (!IS_WIN32)
+        return foldPath(path);
+    const plain = withoutWin32Stream(path)
+        .replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, "\\\\")
+        .replace(/^[\\/]{2}[?.][\\/]/, "");
+    return foldPath(plain.split(/[\\/]/).map(part => part === "." || part === ".." ? part : part.replace(/[. ]+$/, "")).join(sep));
+}
 export function pathsOverlap(a, b) {
-    const na = foldPath(withoutWin32Stream(a));
-    const nb = foldPath(withoutWin32Stream(b));
+    const na = overlapPath(a);
+    const nb = overlapPath(b);
     if (na === "" || nb === "")
         return false;
     if (!IS_WIN32) {
@@ -46,9 +55,10 @@ export function pathsOverlap(a, b) {
     const bPrefix = nb.endsWith(sep) ? nb : `${nb}${sep}`;
     return na.startsWith(bPrefix) || nb.startsWith(aPrefix);
 }
-export function overlapsPi(p, baseDir, trustedHome) {
+export function overlapsPi(p, baseDir, trustedHome, env = process.env) {
     const candidates = [resolve(baseDir ?? process.cwd(), p), canonicalPath(p, baseDir)];
-    const homes = new Set([realHome(), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined, trustedHome]);
+    const homes = new Set([realHome(), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined,
+        trustedHome, envValue(env, "HOME"), IS_WIN32 ? envValue(env, "USERPROFILE") : undefined]);
     for (const h of homes) {
         if (!h)
             continue;
@@ -230,9 +240,9 @@ export function validateConfigDirAncestors(dirPath, opts = {}) {
 }
 export function resolveStateDirFromSnapshot(snapshot, env = process.env) {
     const home = resolveHome(env);
-    const rawEnv = typeof env.DS_STATE_DIR === "string" && env.DS_STATE_DIR !== "" ? env.DS_STATE_DIR : "";
+    const rawEnv = envValue(env, "DS_STATE_DIR") ?? "";
     const rawFile = snapshot.entries.get("DS_STATE_DIR") ?? "";
-    const defaultBase = env.XDG_STATE_HOME || join(home, ".local", "state");
+    const defaultBase = envValue(env, "XDG_STATE_HOME") || join(home, ".local", "state");
     const raw = rawEnv !== "" ? rawEnv : (rawFile !== "" ? rawFile : join(defaultBase, "ds-worker"));
     if (raw === "~")
         return home;

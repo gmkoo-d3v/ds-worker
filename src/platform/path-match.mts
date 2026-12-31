@@ -44,7 +44,7 @@ export function hasGitSegment(pathStr: string, opts: GitSegmentOptions = {}): bo
   const both = opts.sep === "both" || (opts.sep !== "posix" && IS_WIN32);
   return pathStr.split(both ? /[\\/]/ : "/").some((part, index) => {
     if (!part) return false;
-    let seg = opts.stripLeadingDrive && index === 0 ? part.replace(/^[A-Za-z]:/, "") : part;
+    let seg = (opts.stripLeadingDrive || opts.normalizeWin32) && index === 0 ? part.replace(/^[A-Za-z]:/, "") : part;
     if (opts.normalizeWin32) seg = seg.split(":")[0]!.replace(/[. ]+$/, "");
     try {
       return fold(seg) === ".git";

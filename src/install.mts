@@ -114,7 +114,7 @@ function link(source: string, dest: string, asJunction = false): void {
       throw error;
     }
 
-    let movedIsSymlink = false;
+    let movedIsSymlink = existing.isSymbolicLink();
     let backupPath = "";
     try {
       const moved = lstatSync(asidePath, { throwIfNoEntry: false });

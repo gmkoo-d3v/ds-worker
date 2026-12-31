@@ -280,7 +280,7 @@ export function handleConnectRoute(
   res: ServerResponse,
   body: Record<string, unknown>,
 ): void {
-  const { home, xdgConfigHome, skillDir } = ctx;
+  const { home, xdgConfigHome, skillDir, env } = ctx;
   const unlink = body.unlink === true;
   const rawTools = body.tools;
   let ids: ConnectToolId[];
@@ -292,7 +292,7 @@ export function handleConnectRoute(
     sendJson(res, 400, { error: "tools must be 'all' or an array of tool ids" });
     return;
   }
-  const resConnect = applyConnectAction(ids, unlink, { home, xdgConfigHome, skillDir });
+  const resConnect = applyConnectAction(ids, unlink, { home, xdgConfigHome, skillDir, env });
   sendJson(res, resConnect.ok ? 200 : 400, {
     ok: resConnect.ok,
     ...(resConnect.ok ? {} : { error: resConnect.messages.join(" | ") || "connect action failed" }),
