@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { join, sep } from "node:path";
 import { alive, inspectLock, isProcessAliveNonZombie, lock, LockHeldError, parsePid, parseTimestampedRunRole, readLifecycle } from "./apply.mjs";
 import { readProcessInfo } from "./detach-process.mjs";
@@ -583,6 +583,59 @@ function lockBusyMessage(stateDir, key, what) {
     }
     return null;
 }
+function toWin32LongPath(p) {
+    if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\"))
+        return p;
+    if (p.startsWith("\\\\"))
+        return `\\\\?\\UNC\\${p.slice(2)}`;
+    if (p.length >= 3 && p[1] === ":" && p[2] === "\\")
+        return `\\\\?\\${p}`;
+    return p;
+}
+function sweepLockEpochs(stateDir, olderThanMs, now) {
+    if (!IS_WIN32)
+        return;
+    const epochDir = join(stateDir, "lock-epochs");
+    const epochDirLong = toWin32LongPath(epochDir);
+    let files;
+    try {
+        files = readdirSync(epochDirLong);
+    }
+    catch {
+        return;
+    }
+    const locksDir = join(stateDir, "locks");
+    const tmpTtl = Math.max(olderThanMs, 5000);
+    for (const file of files) {
+        const fullLong = toWin32LongPath(join(epochDir, file));
+        if (/^[0-9a-f]{64}\.epoch$/.test(file)) {
+            const hash = file.slice(0, 64);
+            try {
+                if (lstatSync(toWin32LongPath(join(locksDir, hash)), { throwIfNoEntry: false }) !== undefined) {
+                    continue;
+                }
+                const st = lstatSync(fullLong, { throwIfNoEntry: false });
+                if (st !== undefined && (olderThanMs <= 0 || now - st.mtimeMs >= olderThanMs)) {
+                    unlinkSync(fullLong);
+                }
+            }
+            catch { }
+        }
+        else if (file.startsWith(".tmp-")) {
+            try {
+                const st = lstatSync(fullLong, { throwIfNoEntry: false });
+                if (st !== undefined && now - st.mtimeMs >= tmpTtl) {
+                    unlinkSync(fullLong);
+                }
+            }
+            catch { }
+        }
+    }
+    try {
+        rmdirSync(epochDirLong);
+    }
+    catch { }
+}
 export function runGc(stateDir, opts) {
     const result = {
         dry_run: opts.dryRun,
@@ -823,6 +876,12 @@ export function runGc(stateDir, opts) {
         else {
             result.deleted.push({ name, kind: "lock", action: "delete", reason: "expired dead-holder lock leftover", path: full });
         }
+    }
+    if (IS_WIN32 && !opts.dryRun) {
+        try {
+            sweepLockEpochs(stateDir, opts.olderThanMs, Date.now());
+        }
+        catch { }
     }
     return result;
 }

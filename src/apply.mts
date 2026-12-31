@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, type BigIntStats, chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { type BigIntStats, chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fold, gitRaw, hasExactName, isFlagged, linkRisk, readBlobs, unreadable } from "./capture.mts";
@@ -1796,21 +1796,55 @@ function lockEpochPath(locksDir: string, at: string): string {
   return join(dirname(locksDir), "lock-epochs", `${basename(at)}.epoch`);
 }
 
+const EPOCH_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+
 function readLockEpoch(genPath: string): string | undefined {
-  try {
-    const st = lstatSync(toWin32LongPath(genPath), { bigint: true, throwIfNoEntry: false });
-    if (st === undefined) return "missing";
-    return `${st.dev}:${st.ino}:${st.size}`;
-  } catch {
-    return undefined;
+  const longGen = toWin32LongPath(genPath);
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const st = lstatSync(longGen, { bigint: true, throwIfNoEntry: false });
+      if (st === undefined) return "missing";
+      const token = readFileSync(longGen, "utf8");
+      return `${st.dev}:${st.ino}:${token}`;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
+      if (code === "ENOENT") return "missing";
+      if (!EPOCH_RETRY_CODES.has(code) || attempt + 1 >= 5) return undefined;
+      Atomics.wait(sleepBuf, 0, 0, 5);
+    }
   }
+  return undefined;
 }
 
-function bumpLockEpoch(genPath: string): void {
+function bumpLockEpochOrThrow(genPath: string): void {
+  const dir = dirname(genPath);
+  const dirLong = toWin32LongPath(dir);
+  const genLong = toWin32LongPath(genPath);
+  mkdirSync(dirLong, { recursive: true, mode: 0o700 });
+  const token = randomBytes(8).toString("hex");
+  const tmpPath = join(dir, `.tmp-${basename(genPath)}-${process.pid}-${randomBytes(4).toString("hex")}`);
+  const tmpLong = toWin32LongPath(tmpPath);
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  let published = false;
   try {
-    mkdirSync(toWin32LongPath(dirname(genPath)), { recursive: true, mode: 0o700 });
-    appendFileSync(toWin32LongPath(genPath), "1");
-  } catch {}
+    writeFileSync(tmpLong, token, { mode: 0o600 });
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        renameSync(tmpLong, genLong);
+        published = true;
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
+        if (!EPOCH_RETRY_CODES.has(code) || attempt + 1 >= 8) throw error;
+        Atomics.wait(sleepBuf, 0, 0, 10);
+      }
+    }
+  } finally {
+    if (!published) {
+      try { unlinkSync(tmpLong); } catch {}
+    }
+  }
 }
 
 function claim(locks: string, at: string, token: string, warnings: string[], state?: { observedContention: boolean; lastRenameErr: unknown }): boolean {
@@ -1838,8 +1872,6 @@ function claim(locks: string, at: string, token: string, warnings: string[], sta
     try {
       renameSync(fresh, at);
       renamed = true;
-      if (IS_WIN32) bumpLockEpoch(genPath);
-      return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST" || code === "ENOTEMPTY") {
@@ -1861,6 +1893,18 @@ function claim(locks: string, at: string, token: string, warnings: string[], sta
       }
       throw error;
     }
+    if (IS_WIN32) {
+      try {
+        bumpLockEpochOrThrow(genPath);
+      } catch (epochError) {
+        try {
+          const rolled = atomicReleaseLockDir(at);
+          if (rolled.length > 0) warnings.push(`could not roll back ${rolled.join(", ")}`);
+        } catch {}
+        throw epochError;
+      }
+    }
+    return true;
   } finally {
     if (!renamed) {
       const left = removeRun(fresh);
@@ -1971,11 +2015,15 @@ export function lock(stateDir: string, key: string, what: string, warnings: stri
     claimState.lastRenameErr = undefined;
     if (claim(locks, path, token, warnings, claimState)) return () => {
       if (holder(path) === token) {
-        if (IS_WIN32) bumpLockEpoch(lockEpochPath(locks, path));
+        if (IS_WIN32) { try { bumpLockEpochOrThrow(lockEpochPath(locks, path)); } catch (error) { warnings.push(`could not update lock epoch: ${text(error)}`); } }
         const left = atomicReleaseLockDir(path);
         if (left.length > 0) throw new Error(`could not remove ${left.join(", ")}`);
       }
     };
+    const occ = IS_WIN32 ? safeOccupancy(path) : "present";
+    if (IS_WIN32 && !claimState.observedContention && occ !== "present") {
+      continue;
+    }
     const seen = holder(path);
     if (seen === null) continue;
     const parts = seen.split(" ");
@@ -1990,7 +2038,7 @@ export function lock(stateDir: string, key: string, what: string, warnings: stri
     }
     try {
       if (holder(path) === seen) {
-        if (IS_WIN32) bumpLockEpoch(lockEpochPath(locks, path));
+        if (IS_WIN32) { try { bumpLockEpochOrThrow(lockEpochPath(locks, path)); } catch (error) { warnings.push(`could not update lock epoch: ${text(error)}`); } }
         const left = atomicReleaseLockDir(path);
         if (left.length > 0) {
           warnings.push(`could not remove ${left.join(", ")}`);
