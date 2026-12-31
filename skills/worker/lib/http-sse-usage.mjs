@@ -1,6 +1,5 @@
-export function isPlainObject(v) {
-    return v !== null && typeof v === "object" && !Array.isArray(v);
-}
+import { isPlainObject } from "./platform/guards.mjs";
+export { isPlainObject };
 export class ProtocolError extends Error {
     usage = null;
     negotiated;

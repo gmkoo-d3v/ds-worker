@@ -14,17 +14,14 @@ import {
   classifyStreamUnsupportedError,
   isMaxTokensUnsupportedError,
   isPlainObject,
-  isReasoningEffortUnsupportedError,
+  nextEffortFallback,
   isStreamOptionsUnsupportedError,
   normalizeRequestEffort,
 } from "./http-client-parameters.mts";
 import {
   HttpClientError,
   buildHeaders,
-  joinEndpointPath,
-  makeTimeoutController,
-  readBoundedText,
-  validateV3Endpoint,
+  defaultTransport,
 } from "./http-client-transport.mts";
 
 export type ChatRequestOptions = {
@@ -46,53 +43,46 @@ export type ChatRequestOptions = {
   sessionId?: string;
 };
 
-function createChatNegotiation(
-  opts: ChatRequestOptions,
-  tools: ToolDefinition[],
-  usageMode: StreamUsageMode,
-  allowEffortFallback: boolean,
-) {
-  type StreamMode = "true" | "false" | "omit";
-  const neg = opts.negotiated;
-  let streamMode: StreamMode = neg?.streamMode ?? "true";
-  let omitStreamOptions = neg?.omitStreamOptions === true;
-  let includeUsage = streamMode === "true" && (usageMode === "on" || (usageMode === "auto" && !omitStreamOptions));
-  let retriedStreamOptions = omitStreamOptions;
-  let useMaxCompletionTokens = neg?.useMaxCompletionTokens === true;
-  let retriedTokenParam = useMaxCompletionTokens;
-  let activeEffort: string | undefined;
-  let retriedEffortDowngrade = false;
-  let retriedEffortOmit = false;
-  if (neg?.omitEffort === true) {
-    activeEffort = undefined;
-    retriedEffortOmit = true;
-    retriedEffortDowngrade = true;
-  } else if (neg?.effort !== undefined) {
-    activeEffort = normalizeRequestEffort(neg.effort);
-    const origEffort = normalizeRequestEffort(opts.effort)?.toLowerCase();
-    if ((origEffort === "max" || origEffort === "xhigh") && activeEffort?.toLowerCase() === "high") {
-      retriedEffortDowngrade = true;
+class ChatRequestNegotiator {
+  private readonly opts: ChatRequestOptions;
+  private readonly tools: ToolDefinition[];
+  private readonly usageMode: StreamUsageMode;
+  private readonly allowEffortFallback: boolean;
+  private omitStreamOptions: boolean;
+  private useMaxCompletionTokens: boolean;
+  private activeEffort: string | undefined;
+  private omitEffort: boolean;
+  streamMode: "true" | "false" | "omit";
+
+  constructor(opts: ChatRequestOptions, tools: ToolDefinition[], usageMode: StreamUsageMode, allowEffortFallback: boolean) {
+    this.opts = opts;
+    this.tools = tools;
+    this.usageMode = usageMode;
+    this.allowEffortFallback = allowEffortFallback;
+    const neg = opts.negotiated;
+    this.streamMode = neg?.streamMode ?? "true";
+    this.omitStreamOptions = neg?.omitStreamOptions === true;
+    this.useMaxCompletionTokens = neg?.useMaxCompletionTokens === true;
+    this.omitEffort = neg?.omitEffort === true;
+    if (!this.omitEffort) {
+      this.activeEffort = normalizeRequestEffort(neg?.effort !== undefined ? neg.effort : opts.effort);
     }
-  } else {
-    activeEffort = normalizeRequestEffort(opts.effort);
   }
 
-  const currentNegotiated = (): NegotiatedChatParams => {
-    const out: NegotiatedChatParams = {
-      useMaxCompletionTokens,
-      streamMode,
-      omitEffort: retriedEffortOmit,
-    };
-    if (!retriedEffortOmit && activeEffort !== undefined) {
-      out.effort = activeEffort;
-    }
-    if (omitStreamOptions) {
-      out.omitStreamOptions = true;
-    }
-    return out;
-  };
+  get usedStreamOptions(): boolean {
+    return this.streamMode === "true" && (this.usageMode === "on" || (this.usageMode === "auto" && !this.omitStreamOptions));
+  }
 
-  const makeBody = (): string => {
+  currentNegotiated(): NegotiatedChatParams {
+    const { useMaxCompletionTokens, streamMode, omitEffort, activeEffort } = this;
+    const out: NegotiatedChatParams = { useMaxCompletionTokens, streamMode, omitEffort };
+    if (!omitEffort && activeEffort !== undefined) out.effort = activeEffort;
+    if (this.omitStreamOptions) out.omitStreamOptions = true;
+    return out;
+  }
+
+  makeBody(): string {
+    const { opts, streamMode, tools, activeEffort, useMaxCompletionTokens } = this;
     const body: Record<string, unknown> = {
       model: opts.model,
       messages: opts.messages,
@@ -110,63 +100,57 @@ function createChatNegotiation(
     if (activeEffort !== undefined) {
       body.reasoning_effort = activeEffort;
     }
-    if (streamMode === "true" && includeUsage) {
+    if (this.usedStreamOptions) {
       body.stream_options = { include_usage: true };
     }
     return JSON.stringify(body);
-  };
+  }
 
-  const applyFallback = (res: Response, errText: string): boolean => {
-    if (opts.maxOutputTokens !== undefined && opts.maxOutputTokens > 0 && !retriedTokenParam && isMaxTokensUnsupportedError(res.status, errText)) {
-      retriedTokenParam = true;
-      useMaxCompletionTokens = true;
-      return true;
-    }
-    if (streamMode === "true" && includeUsage && usageMode === "auto" && !retriedStreamOptions && isStreamOptionsUnsupportedError(res.status, errText)) {
-      retriedStreamOptions = true;
-      omitStreamOptions = true;
-      includeUsage = false;
-      return true;
-    }
-    if (streamMode !== "omit") {
-      const streamReject = classifyStreamUnsupportedError(res.status, errText, streamMode === "false");
-      if (streamMode === "true" && streamReject !== null) {
-        streamMode = streamReject;
-        includeUsage = false;
-        return true;
-      }
-      if (streamMode === "false" && streamReject === "omit") {
-        streamMode = "omit";
-        includeUsage = false;
-        return true;
-      }
-    }
-    if (allowEffortFallback && activeEffort !== undefined && isReasoningEffortUnsupportedError(res.status, errText)) {
-      const lowerEffort = activeEffort.toLowerCase();
-      if ((lowerEffort === "max" || lowerEffort === "xhigh") && !retriedEffortDowngrade) {
-        retriedEffortDowngrade = true;
-        activeEffort = "high";
-        return true;
-      }
-      if (!retriedEffortOmit) {
-        retriedEffortOmit = true;
-        activeEffort = undefined;
-        return true;
-      }
-    }
-    return false;
-  };
+  private readonly strategies = [
+    this.retryTokenParameter,
+    this.retryStreamOptions,
+    this.retryStreamMode,
+    this.retryEffort,
+  ];
 
-  return {
-    makeBody,
-    applyFallback,
-    currentNegotiated,
-    get streamMode() { return streamMode; },
-    get usedStreamOptions() { return streamMode === "true" && includeUsage; },
-  };
+  applyFallback(status: number, error: string): boolean {
+    return this.strategies.some((strategy) => strategy.call(this, status, error));
+  }
+
+  private retryTokenParameter(status: number, error: string): boolean {
+    const { maxOutputTokens } = this.opts;
+    if (maxOutputTokens === undefined || !(maxOutputTokens > 0) || this.useMaxCompletionTokens) return false;
+    if (!isMaxTokensUnsupportedError(status, error)) return false;
+    this.useMaxCompletionTokens = true;
+    return true;
+  }
+
+  private retryStreamOptions(status: number, error: string): boolean {
+    if (!this.usedStreamOptions || this.usageMode !== "auto" || !isStreamOptionsUnsupportedError(status, error)) return false;
+    this.omitStreamOptions = true;
+    return true;
+  }
+
+  private retryStreamMode(status: number, error: string): boolean {
+    if (this.streamMode === "omit") return false;
+    const next = classifyStreamUnsupportedError(status, error, this.streamMode === "false");
+    if (next === null || (this.streamMode === "false" && next !== "omit")) return false;
+    this.streamMode = next;
+    return true;
+  }
+
+  private retryEffort(status: number, error: string): boolean {
+    if (!this.allowEffortFallback) return false;
+    const next = nextEffortFallback(this.activeEffort, status, error);
+    if (next === null) return false;
+    this.activeEffort = next;
+    this.omitEffort = next === undefined;
+    return true;
+  }
 }
 
-export async function callChatCompletions(opts: ChatRequestOptions): Promise<ChatCompletionResult> {
+export async function callChatCompletions(opts: ChatRequestOptions, transport = defaultTransport): Promise<ChatCompletionResult> {
+  const { validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController } = transport;
   const apiKey = opts.apiKey ?? "";
   const redact = opts.redact ?? buildRedactor(apiKey === "" ? [] : [apiKey]);
   const parsedEndpoint = validateV3Endpoint(opts.endpoint, apiKey !== "");
@@ -176,8 +160,7 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
   const usageMode: StreamUsageMode = opts.streamOptionsUsage ?? "auto";
   const allowEffortFallback = opts.allowEffortFallback ?? true;
   const tc = makeTimeoutController(opts.signal, opts.deadlineMs, opts.idleTimeoutMs);
-  const negotiation = createChatNegotiation(opts, tools, usageMode, allowEffortFallback);
-  const { makeBody, applyFallback, currentNegotiated } = negotiation;
+  const negotiation = new ChatRequestNegotiator(opts, tools, usageMode, allowEffortFallback);
 
   try {
     for (;;) {
@@ -191,7 +174,7 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
         res = await fetch(url, {
           method: "POST",
           headers,
-          body: makeBody(),
+          body: negotiation.makeBody(),
           redirect: "error",
           signal: tc.signal,
         });
@@ -212,7 +195,7 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
           errText = "";
         }
         const safeErr = redact(errText).slice(0, 500);
-        if (applyFallback(res, errText)) continue;
+        if (negotiation.applyFallback(res.status, errText)) continue;
         throw new HttpClientError(`HTTP ${res.status}: ${safeErr || "request failed"}`, { status: res.status });
       }
 
@@ -229,7 +212,7 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
         } catch (error) {
           const why = tc.abortReason();
           if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-          if (error instanceof ProtocolError) error.negotiated = currentNegotiated();
+          if (error instanceof ProtocolError) error.negotiated = negotiation.currentNegotiated();
           throw error;
         }
         let parsed: unknown;
@@ -237,7 +220,7 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
           parsed = JSON.parse(text);
         } catch {
           const err = new ProtocolError("malformed JSON in chat completion response");
-          err.negotiated = currentNegotiated();
+          err.negotiated = negotiation.currentNegotiated();
           throw err;
         }
         let result;
@@ -246,7 +229,7 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
         } catch (error) {
           if (error instanceof ProtocolError) {
             if (isPlainObject(parsed)) error.usage = normalizeUsage(parsed.usage);
-            error.negotiated = currentNegotiated();
+            error.negotiated = negotiation.currentNegotiated();
           }
           throw error;
         }
@@ -255,13 +238,13 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
           ...result,
           rawSse: "",
           usedStreamOptions,
-          negotiated: currentNegotiated(),
+          negotiated: negotiation.currentNegotiated(),
         };
       }
 
       if (res.body === null) {
         const err = new ProtocolError("empty response body for SSE stream");
-        err.negotiated = currentNegotiated();
+        err.negotiated = negotiation.currentNegotiated();
         throw err;
       }
       try {
@@ -276,12 +259,12 @@ export async function callChatCompletions(opts: ChatRequestOptions): Promise<Cha
           mode: "stream",
           ...parsed,
           usedStreamOptions,
-          negotiated: currentNegotiated(),
+          negotiated: negotiation.currentNegotiated(),
         };
       } catch (error) {
         const why = tc.abortReason();
         if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-        if (error instanceof ProtocolError) error.negotiated = currentNegotiated();
+        if (error instanceof ProtocolError) error.negotiated = negotiation.currentNegotiated();
         throw error;
       }
     }

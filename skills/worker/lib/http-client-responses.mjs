@@ -1,7 +1,7 @@
 import { buildRedactor } from "./config.mjs";
 import { MAX_BODY_BYTES, ProtocolError, normalizeUsage } from "./http-sse.mjs";
-import { isPlainObject, isReasoningEffortUnsupportedError, normalizeRequestEffort } from "./http-client-parameters.mjs";
-import { HttpClientError, buildHeaders, joinEndpointPath, makeTimeoutController, readBoundedText, validateV3Endpoint, } from "./http-client-transport.mjs";
+import { isPlainObject, nextEffortFallback, normalizeRequestEffort } from "./http-client-parameters.mjs";
+import { HttpClientError, buildHeaders, defaultTransport, } from "./http-client-transport.mjs";
 export function parseResponsesBody(body, redact = (s) => s) {
     if (!isPlainObject(body))
         throw new ProtocolError("responses body must be a JSON object");
@@ -88,7 +88,8 @@ export function parseResponsesBody(body, redact = (s) => s) {
         usage: normalizeUsage(body.usage),
     };
 }
-export async function callResponses(opts) {
+export async function callResponses(opts, transport = defaultTransport) {
+    const { validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController } = transport;
     const apiKey = opts.apiKey ?? "";
     const redact = opts.redact ?? buildRedactor(apiKey === "" ? [] : [apiKey]);
     const parsedEndpoint = validateV3Endpoint(opts.endpoint, apiKey !== "");
@@ -111,8 +112,6 @@ export async function callResponses(opts) {
     };
     const tc = makeTimeoutController(opts.signal, opts.deadlineMs, opts.idleTimeoutMs);
     let activeEffort = normalizeRequestEffort(opts.effort);
-    let retriedEffortDowngrade = false;
-    let retriedEffortOmit = false;
     try {
         for (;;) {
             if (tc.abortReason() !== null) {
@@ -148,16 +147,10 @@ export async function callResponses(opts) {
                         throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
                     errText = "";
                 }
-                if (allowEffortFallback && activeEffort !== undefined && isReasoningEffortUnsupportedError(res.status, errText)) {
-                    const lowerEffort = activeEffort.toLowerCase();
-                    if ((lowerEffort === "max" || lowerEffort === "xhigh") && !retriedEffortDowngrade) {
-                        retriedEffortDowngrade = true;
-                        activeEffort = "high";
-                        continue;
-                    }
-                    if (!retriedEffortOmit) {
-                        retriedEffortOmit = true;
-                        activeEffort = undefined;
+                if (allowEffortFallback) {
+                    const next = nextEffortFallback(activeEffort, res.status, errText);
+                    if (next !== null) {
+                        activeEffort = next;
                         continue;
                     }
                 }

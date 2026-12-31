@@ -1,6 +1,6 @@
-export function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
+import { isPlainObject } from "./platform/guards.mts";
+
+export { isPlainObject };
 
 export type ProtocolErrorCode = "EMPTY_OUTPUT" | "INCOMPLETE";
 
@@ -73,7 +73,6 @@ export type ChatCompletionResult = {
   usedStreamOptions: boolean;
   negotiated?: NegotiatedChatParams;
 };
-
 
 export const MAX_LINE_BYTES = 4 * 1024 * 1024;
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;

@@ -1,6 +1,5 @@
-export function isPlainObject(v) {
-    return v !== null && typeof v === "object" && !Array.isArray(v);
-}
+import { escapeRegExp, isPlainObject } from "./platform/guards.mjs";
+export { isPlainObject };
 const LOC_PREFIXES = new Set(["body", "query", "header", "path"]);
 const UNSUPPORTED_PARAM_REASON_RE = /\b(?:unknown(?:_parameter|_field|_argument)?|unrecognized(?:_parameter|_argument)?|unsupported(?:_parameter|_field|_argument)?|unexpected|extra_forbidden|extra\s+inputs?(?:\s+(?:is|are)\s+not\s+(?:permitted|allowed))?|not\s+(?:a\s+)?(?:supported|allowed|permitted|recognized|accepted)|disallowed|forbidden|does\s+not\s+support|doesn'?t\s+support|cannot\s+use)\b/i;
 const STREAM_REJECT_REASON_RE = /\b(?:must\s+be\s+false|only\s+false|should\s+be\s+false|false\s+is\s+supported|disabled|unsupported_value)\b/i;
@@ -83,9 +82,6 @@ function matchesStructuredPath(rawParts, targets) {
 }
 const PARAM_END_BOUNDARY = String.raw `(?![a-z0-9_-]|\.[a-z0-9_-])`;
 const UNKNOWN_FIELD_REASON_RE = /\b(?:extra_forbidden|extra\s+inputs?(?:\s+(?:is|are)\s+not\s+(?:permitted|allowed))?|unknown(?:_(?:parameter|field|argument|key))?|unrecognized(?:_(?:parameter|field|argument|key))?|unexpected(?:_(?:parameter|field|argument|key))?|additional\s+propert(?:y|ies)\s+(?:is|are)\s+not\s+(?:allowed|permitted))\b/i;
-function escapeRegex(s) {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 function isUnknownFieldReason(reason) {
     if (STREAM_REJECT_REASON_RE.test(reason))
         return false;
@@ -95,7 +91,7 @@ function isUnknownFieldReason(reason) {
 }
 function matchesUnsupportedParamMessage(rawMessage, names) {
     const message = rawMessage.replace(/["'`]/g, "");
-    const escaped = [...names].sort((a, b) => b.length - a.length).map(escapeRegex);
+    const escaped = [...names].sort((a, b) => b.length - a.length).map(escapeRegExp);
     const param = String.raw `(?<![a-z0-9_.-])(?:${escaped.join("|")})${PARAM_END_BOUNDARY}`;
     const listPrefix = String.raw `(?:\s*:\s*(?:[a-z0-9_.-]{1,64}\s*,\s*){0,6}|\s+(?:is\s+|are\s+)?)`;
     const before = String.raw `\b(?:unknown|unrecognized|unsupported|unexpected|disallowed|forbidden|extra_forbidden|extra)\b(?:\s+(?:request\s+)?(?:parameter|argument|field|option|input|key)s?\b)?${listPrefix}${param}`;
@@ -280,4 +276,10 @@ export function normalizeRequestEffort(effort) {
     if (trimmed === "" || trimmed.toLowerCase() === "off")
         return undefined;
     return trimmed;
+}
+export function nextEffortFallback(active, status, error) {
+    if (active === undefined || !isReasoningEffortUnsupportedError(status, error))
+        return null;
+    const lower = active.toLowerCase();
+    return lower === "max" || lower === "xhigh" ? "high" : undefined;
 }

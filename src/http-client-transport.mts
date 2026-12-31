@@ -126,90 +126,109 @@ export async function readBoundedText(res: Response, maxBytes: number): Promise<
   }
 }
 
-type TimeoutController = {
-  signal: AbortSignal;
-  abortReason: () => AbortReason | null;
-  touch: () => void;
-  dispose: () => void;
-};
+class TimeoutController {
+  private readonly controller = new AbortController();
+  readonly signal = this.controller.signal;
+  private readonly parent: AbortSignal | undefined;
+  private readonly deadlineMs: number | undefined;
+  private readonly idleTimeoutMs: number | undefined;
+  private reason: AbortReason | null = null;
+  private deadlineTimer: NodeJS.Timeout | undefined;
+  private idleTimer: NodeJS.Timeout | undefined;
+  private idleDeadlineMs: number | undefined;
+  private readonly onParentAbort = (): void => this.fire("interrupted");
 
-export function makeTimeoutController(parent: AbortSignal | undefined, deadlineMs: number | undefined, idleTimeoutMs: number | undefined): TimeoutController {
-  const controller = new AbortController();
-  let reason: AbortReason | null = null;
-  let deadlineTimer: NodeJS.Timeout | undefined;
-  let idleTimer: NodeJS.Timeout | undefined;
-
-  const fire = (why: AbortReason): void => {
-    if (reason !== null) return;
-    reason = why;
-    controller.abort(why);
-  };
-
-  const onParentAbort = (): void => fire("interrupted");
-  if (parent !== undefined) {
-    if (parent.aborted) fire("interrupted");
-    else parent.addEventListener("abort", onParentAbort, { once: true });
+  constructor(parent: AbortSignal | undefined, deadlineMs: number | undefined, idleTimeoutMs: number | undefined) {
+    this.parent = parent;
+    this.deadlineMs = deadlineMs;
+    this.idleTimeoutMs = idleTimeoutMs;
+    if (parent?.aborted) this.fire("interrupted");
+    else parent?.addEventListener("abort", this.onParentAbort, { once: true });
+    this.armDeadline();
+    this.touch();
   }
 
-  const armDeadline = (): void => {
+  abortReason(): AbortReason | null {
+    return this.reason;
+  }
+
+  private fire(why: AbortReason): void {
+    if (this.reason !== null) return;
+    this.reason = why;
+    this.controller.abort(why);
+  }
+
+  private armDeadline(): void {
+    const { deadlineMs } = this;
     if (deadlineMs === undefined || !Number.isFinite(deadlineMs)) return;
     const left = deadlineMs - performance.now();
     if (left <= 0) {
-      fire("max-runtime");
+      this.fire("max-runtime");
       return;
     }
     const wait = Math.min(Math.ceil(left), 2_147_483_647);
-    deadlineTimer = setTimeout(() => {
-      if (performance.now() >= deadlineMs) fire("max-runtime");
-      else armDeadline();
+    this.deadlineTimer = setTimeout(() => {
+      if (performance.now() >= deadlineMs) this.fire("max-runtime");
+      else this.armDeadline();
     }, wait);
-    deadlineTimer.unref();
-  };
-  armDeadline();
+    this.deadlineTimer.unref();
+  }
 
-  let idleDeadlineMs: number | undefined;
-
-  const armIdle = (): void => {
-    if (idleTimer !== undefined) {
-      clearTimeout(idleTimer);
-      idleTimer = undefined;
+  private armIdle(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
     }
-    if (idleDeadlineMs === undefined || !Number.isFinite(idleDeadlineMs) || reason !== null) return;
-    const left = idleDeadlineMs - performance.now();
+    if (this.idleDeadlineMs === undefined || !Number.isFinite(this.idleDeadlineMs) || this.reason !== null) return;
+    const left = this.idleDeadlineMs - performance.now();
     if (left <= 0) {
-      fire("idle");
+      this.fire("idle");
       return;
     }
     const wait = Math.min(Math.ceil(left), 2_147_483_647);
-    idleTimer = setTimeout(() => {
-      idleTimer = undefined;
-      if (reason !== null || idleDeadlineMs === undefined) return;
-      if (performance.now() >= idleDeadlineMs) fire("idle");
-      else armIdle();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.reason !== null || this.idleDeadlineMs === undefined) return;
+      if (performance.now() >= this.idleDeadlineMs) this.fire("idle");
+      else this.armIdle();
     }, wait);
-    idleTimer.unref?.();
-  };
+    this.idleTimer.unref?.();
+  }
 
-  const touch = (): void => {
-    if (idleTimer !== undefined) {
-      clearTimeout(idleTimer);
-      idleTimer = undefined;
+  touch(): void {
+    const { idleTimeoutMs } = this;
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
     }
-    if (idleTimeoutMs === undefined || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0 || reason !== null) {
-      idleDeadlineMs = undefined;
+    if (idleTimeoutMs === undefined || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0 || this.reason !== null) {
+      this.idleDeadlineMs = undefined;
       return;
     }
-    idleDeadlineMs = performance.now() + idleTimeoutMs;
-    armIdle();
-  };
-  touch();
+    this.idleDeadlineMs = performance.now() + idleTimeoutMs;
+    this.armIdle();
+  }
 
-  const dispose = (): void => {
-    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-    if (idleTimer !== undefined) clearTimeout(idleTimer);
-    idleDeadlineMs = undefined;
-    if (parent !== undefined) parent.removeEventListener("abort", onParentAbort);
-  };
-
-  return { signal: controller.signal, abortReason: () => reason, touch, dispose };
+  dispose(): void {
+    if (this.deadlineTimer !== undefined) clearTimeout(this.deadlineTimer);
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleDeadlineMs = undefined;
+    if (this.parent !== undefined) this.parent.removeEventListener("abort", this.onParentAbort);
+  }
 }
+
+export function makeTimeoutController(
+  parent: AbortSignal | undefined,
+  deadlineMs: number | undefined,
+  idleTimeoutMs: number | undefined,
+): Pick<TimeoutController, "signal" | "abortReason" | "touch" | "dispose"> {
+  const timeout = new TimeoutController(parent, deadlineMs, idleTimeoutMs);
+  return {
+    signal: timeout.signal,
+    abortReason: () => timeout.abortReason(),
+    touch: () => timeout.touch(),
+    dispose: () => timeout.dispose(),
+  };
+}
+
+export const defaultTransport = Object.freeze({ validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController });

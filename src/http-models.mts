@@ -1,13 +1,10 @@
+import { isPlainObject } from "./platform/guards.mts";
 import {
   fetchFireworksDocsCatalog,
   isFireworksEndpoint,
   sortFireworksModels,
 } from "./fireworks-catalog.mts";
 import { buildRedactor } from "./config.mts";
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 const CTRL_RE = /[\r\n\0]/;
 

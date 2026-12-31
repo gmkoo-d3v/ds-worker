@@ -1,11 +1,8 @@
 import { probeModelsImpl, type ProbeModelsOptions, type ProbeModelsResult } from "./http-models.mts";
-import {
-  joinEndpointPath,
-  makeTimeoutController,
-  readBoundedText,
-  validateV3Endpoint,
-  type ValidatedEndpoint,
-} from "./http-client-transport.mts";
+import { defaultTransport, type ValidatedEndpoint } from "./http-client-transport.mts";
+import { callChatCompletions as requestChat, type ChatRequestOptions } from "./http-client-chat.mts";
+import { callResponses as requestResponses, type ResponsesRequestOptions, type ResponsesResult } from "./http-client-responses.mts";
+import type { ChatCompletionResult } from "./http-sse.mts";
 
 export {
   MAX_PROBE_ALIASES_PER_MODEL,
@@ -34,18 +31,43 @@ export type {
 } from "./http-sse.mts";
 export { HttpClientError, isLoopbackHost, joinEndpointPath, validateV3Endpoint } from "./http-client-transport.mts";
 export type { AbortReason, ValidatedEndpoint } from "./http-client-transport.mts";
-export { callChatCompletions, type ChatRequestOptions } from "./http-client-chat.mts";
-export { callResponses, parseResponsesBody, type ResponsesRequestOptions, type ResponsesResult } from "./http-client-responses.mts";
+export type { ChatRequestOptions } from "./http-client-chat.mts";
+export { parseResponsesBody, type ResponsesRequestOptions, type ResponsesResult } from "./http-client-responses.mts";
 
 export function describeV3Endpoint(parsed: ValidatedEndpoint): string {
   return `${parsed.scheme} (${parsed.loopback ? "loopback" : "remote"}, port ${parsed.port})`;
 }
 
+class HttpClient {
+  private readonly transport: typeof defaultTransport;
+
+  constructor(transport = defaultTransport) {
+    this.transport = transport;
+  }
+
+  callChatCompletions(opts: ChatRequestOptions): Promise<ChatCompletionResult> {
+    return requestChat(opts, this.transport);
+  }
+
+  callResponses(opts: ResponsesRequestOptions): Promise<ResponsesResult> {
+    return requestResponses(opts, this.transport);
+  }
+
+  probeModels(opts: ProbeModelsOptions): Promise<ProbeModelsResult> {
+    return probeModelsImpl(opts, this.transport);
+  }
+}
+
+const client = new HttpClient();
+
+export function callChatCompletions(opts: ChatRequestOptions): Promise<ChatCompletionResult> {
+  return client.callChatCompletions(opts);
+}
+
+export function callResponses(opts: ResponsesRequestOptions): Promise<ResponsesResult> {
+  return client.callResponses(opts);
+}
+
 export async function probeModels(opts: ProbeModelsOptions): Promise<ProbeModelsResult> {
-  return probeModelsImpl(opts, {
-    validateV3Endpoint,
-    joinEndpointPath,
-    readBoundedText,
-    makeTimeoutController,
-  });
+  return client.probeModels(opts);
 }

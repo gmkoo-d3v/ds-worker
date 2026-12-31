@@ -1,8 +1,6 @@
+import { isPlainObject } from "./platform/guards.mjs";
 import { fetchFireworksDocsCatalog, isFireworksEndpoint, sortFireworksModels, } from "./fireworks-catalog.mjs";
 import { buildRedactor } from "./config.mjs";
-function isPlainObject(v) {
-    return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 const CTRL_RE = /[\r\n\0]/;
 function emptyModelContexts() {
     return Object.create(null);

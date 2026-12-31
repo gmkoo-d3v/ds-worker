@@ -1,7 +1,8 @@
+import { escapeRegExp } from "./platform/guards.mts";
 import { stripNonReportContent } from "./outcome-markdown.mts";
 
 export function heading(text: string): string {
-  return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
+  return `${escapeRegExp(text)}[ \\t\\r]*(\\n|$)`;
 }
 
 export function reportComplete(patterns: string[], text: string): boolean {

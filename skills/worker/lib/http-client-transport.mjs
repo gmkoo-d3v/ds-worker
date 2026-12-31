@@ -118,88 +118,109 @@ export async function readBoundedText(res, maxBytes) {
         throw error;
     }
 }
-export function makeTimeoutController(parent, deadlineMs, idleTimeoutMs) {
-    const controller = new AbortController();
-    let reason = null;
-    let deadlineTimer;
-    let idleTimer;
-    const fire = (why) => {
-        if (reason !== null)
-            return;
-        reason = why;
-        controller.abort(why);
-    };
-    const onParentAbort = () => fire("interrupted");
-    if (parent !== undefined) {
-        if (parent.aborted)
-            fire("interrupted");
+class TimeoutController {
+    controller = new AbortController();
+    signal = this.controller.signal;
+    parent;
+    deadlineMs;
+    idleTimeoutMs;
+    reason = null;
+    deadlineTimer;
+    idleTimer;
+    idleDeadlineMs;
+    onParentAbort = () => this.fire("interrupted");
+    constructor(parent, deadlineMs, idleTimeoutMs) {
+        this.parent = parent;
+        this.deadlineMs = deadlineMs;
+        this.idleTimeoutMs = idleTimeoutMs;
+        if (parent?.aborted)
+            this.fire("interrupted");
         else
-            parent.addEventListener("abort", onParentAbort, { once: true });
+            parent?.addEventListener("abort", this.onParentAbort, { once: true });
+        this.armDeadline();
+        this.touch();
     }
-    const armDeadline = () => {
+    abortReason() {
+        return this.reason;
+    }
+    fire(why) {
+        if (this.reason !== null)
+            return;
+        this.reason = why;
+        this.controller.abort(why);
+    }
+    armDeadline() {
+        const { deadlineMs } = this;
         if (deadlineMs === undefined || !Number.isFinite(deadlineMs))
             return;
         const left = deadlineMs - performance.now();
         if (left <= 0) {
-            fire("max-runtime");
+            this.fire("max-runtime");
             return;
         }
         const wait = Math.min(Math.ceil(left), 2_147_483_647);
-        deadlineTimer = setTimeout(() => {
+        this.deadlineTimer = setTimeout(() => {
             if (performance.now() >= deadlineMs)
-                fire("max-runtime");
+                this.fire("max-runtime");
             else
-                armDeadline();
+                this.armDeadline();
         }, wait);
-        deadlineTimer.unref();
-    };
-    armDeadline();
-    let idleDeadlineMs;
-    const armIdle = () => {
-        if (idleTimer !== undefined) {
-            clearTimeout(idleTimer);
-            idleTimer = undefined;
+        this.deadlineTimer.unref();
+    }
+    armIdle() {
+        if (this.idleTimer !== undefined) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = undefined;
         }
-        if (idleDeadlineMs === undefined || !Number.isFinite(idleDeadlineMs) || reason !== null)
+        if (this.idleDeadlineMs === undefined || !Number.isFinite(this.idleDeadlineMs) || this.reason !== null)
             return;
-        const left = idleDeadlineMs - performance.now();
+        const left = this.idleDeadlineMs - performance.now();
         if (left <= 0) {
-            fire("idle");
+            this.fire("idle");
             return;
         }
         const wait = Math.min(Math.ceil(left), 2_147_483_647);
-        idleTimer = setTimeout(() => {
-            idleTimer = undefined;
-            if (reason !== null || idleDeadlineMs === undefined)
+        this.idleTimer = setTimeout(() => {
+            this.idleTimer = undefined;
+            if (this.reason !== null || this.idleDeadlineMs === undefined)
                 return;
-            if (performance.now() >= idleDeadlineMs)
-                fire("idle");
+            if (performance.now() >= this.idleDeadlineMs)
+                this.fire("idle");
             else
-                armIdle();
+                this.armIdle();
         }, wait);
-        idleTimer.unref?.();
-    };
-    const touch = () => {
-        if (idleTimer !== undefined) {
-            clearTimeout(idleTimer);
-            idleTimer = undefined;
+        this.idleTimer.unref?.();
+    }
+    touch() {
+        const { idleTimeoutMs } = this;
+        if (this.idleTimer !== undefined) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = undefined;
         }
-        if (idleTimeoutMs === undefined || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0 || reason !== null) {
-            idleDeadlineMs = undefined;
+        if (idleTimeoutMs === undefined || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0 || this.reason !== null) {
+            this.idleDeadlineMs = undefined;
             return;
         }
-        idleDeadlineMs = performance.now() + idleTimeoutMs;
-        armIdle();
-    };
-    touch();
-    const dispose = () => {
-        if (deadlineTimer !== undefined)
-            clearTimeout(deadlineTimer);
-        if (idleTimer !== undefined)
-            clearTimeout(idleTimer);
-        idleDeadlineMs = undefined;
-        if (parent !== undefined)
-            parent.removeEventListener("abort", onParentAbort);
-    };
-    return { signal: controller.signal, abortReason: () => reason, touch, dispose };
+        this.idleDeadlineMs = performance.now() + idleTimeoutMs;
+        this.armIdle();
+    }
+    dispose() {
+        if (this.deadlineTimer !== undefined)
+            clearTimeout(this.deadlineTimer);
+        if (this.idleTimer !== undefined)
+            clearTimeout(this.idleTimer);
+        this.idleDeadlineMs = undefined;
+        if (this.parent !== undefined)
+            this.parent.removeEventListener("abort", this.onParentAbort);
+    }
 }
+export function makeTimeoutController(parent, deadlineMs, idleTimeoutMs) {
+    const timeout = new TimeoutController(parent, deadlineMs, idleTimeoutMs);
+    return {
+        signal: timeout.signal,
+        abortReason: () => timeout.abortReason(),
+        touch: () => timeout.touch(),
+        dispose: () => timeout.dispose(),
+    };
+}
+export const defaultTransport = Object.freeze({ validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController });

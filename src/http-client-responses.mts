@@ -1,13 +1,10 @@
 import { buildRedactor } from "./config.mts";
 import { MAX_BODY_BYTES, ProtocolError, normalizeUsage, type TokenUsage } from "./http-sse.mts";
-import { isPlainObject, isReasoningEffortUnsupportedError, normalizeRequestEffort } from "./http-client-parameters.mts";
+import { isPlainObject, nextEffortFallback, normalizeRequestEffort } from "./http-client-parameters.mts";
 import {
   HttpClientError,
   buildHeaders,
-  joinEndpointPath,
-  makeTimeoutController,
-  readBoundedText,
-  validateV3Endpoint,
+  defaultTransport,
 } from "./http-client-transport.mts";
 
 export type ResponsesResult = {
@@ -117,7 +114,8 @@ export function parseResponsesBody(body: unknown, redact: (s: string) => string 
   };
 }
 
-export async function callResponses(opts: ResponsesRequestOptions): Promise<ResponsesResult> {
+export async function callResponses(opts: ResponsesRequestOptions, transport = defaultTransport): Promise<ResponsesResult> {
+  const { validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController } = transport;
   const apiKey = opts.apiKey ?? "";
   const redact = opts.redact ?? buildRedactor(apiKey === "" ? [] : [apiKey]);
   const parsedEndpoint = validateV3Endpoint(opts.endpoint, apiKey !== "");
@@ -142,8 +140,6 @@ export async function callResponses(opts: ResponsesRequestOptions): Promise<Resp
 
   const tc = makeTimeoutController(opts.signal, opts.deadlineMs, opts.idleTimeoutMs);
   let activeEffort = normalizeRequestEffort(opts.effort);
-  let retriedEffortDowngrade = false;
-  let retriedEffortOmit = false;
 
   try {
     for (;;) {
@@ -176,16 +172,10 @@ export async function callResponses(opts: ResponsesRequestOptions): Promise<Resp
           if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
           errText = "";
         }
-        if (allowEffortFallback && activeEffort !== undefined && isReasoningEffortUnsupportedError(res.status, errText)) {
-          const lowerEffort = activeEffort.toLowerCase();
-          if ((lowerEffort === "max" || lowerEffort === "xhigh") && !retriedEffortDowngrade) {
-            retriedEffortDowngrade = true;
-            activeEffort = "high";
-            continue;
-          }
-          if (!retriedEffortOmit) {
-            retriedEffortOmit = true;
-            activeEffort = undefined;
+        if (allowEffortFallback) {
+          const next = nextEffortFallback(activeEffort, res.status, errText);
+          if (next !== null) {
+            activeEffort = next;
             continue;
           }
         }

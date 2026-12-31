@@ -1,33 +1,42 @@
 import { isPlainObject, ProtocolError, MAX_LINE_BYTES, MAX_BODY_BYTES, MAX_EVENTS, MAX_ARGS_BYTES, normalizeUsage, usageCountersAdvanced, mergeUsage, singleChoice, validateAssembledToolCalls, } from "./http-sse-usage.mjs";
-export async function parseChatSseStream(readable, opts = {}) {
-    const redact = opts.redact ?? ((s) => s);
-    const maxLineBytes = opts.maxLineBytes ?? MAX_LINE_BYTES;
-    const maxBodyBytes = opts.maxBodyBytes ?? MAX_BODY_BYTES;
-    const maxEvents = opts.maxEvents ?? MAX_EVENTS;
-    const maxArgsBytes = opts.maxArgsBytes ?? MAX_ARGS_BYTES;
-    const reader = readable.getReader();
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    let lineParts = [];
-    let lineBytes = 0;
-    let skipNextLf = false;
-    let totalBytes = 0;
-    let totalArgsBytes = 0;
-    let eventCount = 0;
-    let currentEvent = "";
-    let dataLines = [];
-    let sawDone = false;
-    let finishReason = null;
-    let usage = null;
-    const contentParts = [];
-    const toolCallIdToIndex = new Map();
-    const reasoningParts = [];
-    const rawLines = [];
-    const toolCallsByIndex = new Map();
-    const dispatchEvent = () => {
-        const eventName = currentEvent;
-        const lines = dataLines;
-        currentEvent = "";
-        dataLines = [];
+class SseStreamParser {
+    opts;
+    redact;
+    maxLineBytes;
+    maxBodyBytes;
+    maxEvents;
+    maxArgsBytes;
+    decoder = new TextDecoder("utf-8", { fatal: true });
+    lineParts = [];
+    lineBytes = 0;
+    skipNextLf = false;
+    totalBytes = 0;
+    totalArgsBytes = 0;
+    eventCount = 0;
+    currentEvent = "";
+    dataLines = [];
+    sawDone = false;
+    finishReason = null;
+    usage = null;
+    contentParts = [];
+    toolCallIdToIndex = new Map();
+    reasoningParts = [];
+    rawLines = [];
+    toolCallsByIndex = new Map();
+    constructor(opts) {
+        this.opts = opts;
+        this.redact = opts.redact ?? ((s) => s);
+        this.maxLineBytes = opts.maxLineBytes ?? MAX_LINE_BYTES;
+        this.maxBodyBytes = opts.maxBodyBytes ?? MAX_BODY_BYTES;
+        this.maxEvents = opts.maxEvents ?? MAX_EVENTS;
+        this.maxArgsBytes = opts.maxArgsBytes ?? MAX_ARGS_BYTES;
+    }
+    dispatchEvent() {
+        const { redact } = this;
+        const eventName = this.currentEvent;
+        const lines = this.dataLines;
+        this.currentEvent = "";
+        this.dataLines = [];
         if (eventName === "error") {
             const payload = lines.join("\n");
             const trimmed = payload.trim();
@@ -39,7 +48,7 @@ export async function parseChatSseStream(readable, opts = {}) {
                 if (isPlainObject(parsed)) {
                     const norm = normalizeUsage(parsed.usage);
                     if (norm !== null)
-                        usage = mergeUsage(usage, norm);
+                        this.usage = mergeUsage(this.usage, norm);
                 }
             }
             catch {
@@ -52,16 +61,16 @@ export async function parseChatSseStream(readable, opts = {}) {
         const trimmed = payload.trim();
         if (trimmed === "")
             return;
-        if (sawDone) {
+        if (this.sawDone) {
             throw new ProtocolError("unexpected SSE data after [DONE]");
         }
-        eventCount += 1;
-        if (eventCount > maxEvents) {
-            throw new ProtocolError(`SSE stream exceeded max events (${maxEvents})`);
+        this.eventCount += 1;
+        if (this.eventCount > this.maxEvents) {
+            throw new ProtocolError(`SSE stream exceeded max events (${this.maxEvents})`);
         }
         if (trimmed === "[DONE]") {
-            sawDone = true;
-            opts.onProgress?.();
+            this.sawDone = true;
+            this.opts.onProgress?.();
             return;
         }
         let obj;
@@ -74,45 +83,45 @@ export async function parseChatSseStream(readable, opts = {}) {
         if (!isPlainObject(obj)) {
             throw new ProtocolError("SSE data payload must be a JSON object");
         }
-        const prevUsage = usage;
+        const prevUsage = this.usage;
         const norm = normalizeUsage(obj.usage);
         if (norm !== null)
-            usage = mergeUsage(usage, norm);
+            this.usage = mergeUsage(this.usage, norm);
         if (obj.error !== undefined && obj.error !== null && obj.error !== false) {
             const msg = isPlainObject(obj.error) && typeof obj.error.message === "string"
                 ? obj.error.message
                 : JSON.stringify(obj.error);
             throw new ProtocolError(`in-band SSE error: ${redact(msg).slice(0, 500)}`);
         }
-        const usageAdvanced = usageCountersAdvanced(prevUsage, usage);
+        const usageAdvanced = usageCountersAdvanced(prevUsage, this.usage);
         let sawSubstantive = usageAdvanced;
         if (Array.isArray(obj.choices) && obj.choices.length === 0) {
             if (sawSubstantive)
-                opts.onProgress?.();
+                this.opts.onProgress?.();
             return;
         }
         if (norm !== null && obj.choices === undefined) {
             if (sawSubstantive)
-                opts.onProgress?.();
+                this.opts.onProgress?.();
             return;
         }
         const choice = singleChoice(obj.choices);
-        const alreadyFinished = finishReason !== null;
+        const alreadyFinished = this.finishReason !== null;
         if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
             if (typeof choice.finish_reason !== "string" || choice.finish_reason === "") {
                 throw new ProtocolError("SSE finish_reason must be a non-empty string");
             }
-            if (finishReason !== null && finishReason !== choice.finish_reason) {
-                throw new ProtocolError(`conflicting SSE finish_reason: '${finishReason}' vs '${choice.finish_reason}'`);
+            if (this.finishReason !== null && this.finishReason !== choice.finish_reason) {
+                throw new ProtocolError(`conflicting SSE finish_reason: '${this.finishReason}' vs '${choice.finish_reason}'`);
             }
-            if (finishReason === null)
+            if (this.finishReason === null)
                 sawSubstantive = true;
-            finishReason = choice.finish_reason;
+            this.finishReason = choice.finish_reason;
         }
         const delta = choice.delta;
         if (delta === undefined || delta === null) {
             if (sawSubstantive)
-                opts.onProgress?.();
+                this.opts.onProgress?.();
             return;
         }
         if (!isPlainObject(delta)) {
@@ -129,17 +138,17 @@ export async function parseChatSseStream(readable, opts = {}) {
             throw new ProtocolError("SSE delta.content must be string or null");
         }
         if (typeof delta.content === "string") {
-            contentParts.push(delta.content);
+            this.contentParts.push(delta.content);
             if (delta.content !== "")
                 sawSubstantive = true;
         }
         if (typeof delta.reasoning_content === "string") {
-            reasoningParts.push(delta.reasoning_content);
+            this.reasoningParts.push(delta.reasoning_content);
             if (delta.reasoning_content !== "")
                 sawSubstantive = true;
         }
         if (typeof delta.reasoning === "string") {
-            reasoningParts.push(delta.reasoning);
+            this.reasoningParts.push(delta.reasoning);
             if (delta.reasoning !== "")
                 sawSubstantive = true;
         }
@@ -155,10 +164,10 @@ export async function parseChatSseStream(readable, opts = {}) {
                 if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0) {
                     throw new ProtocolError("SSE tool_call index must be a non-negative integer");
                 }
-                let cur = toolCallsByIndex.get(idx);
+                let cur = this.toolCallsByIndex.get(idx);
                 if (cur === undefined) {
                     cur = { index: idx, id: "", type: "function", function: { name: "", arguments: "" } };
-                    toolCallsByIndex.set(idx, cur);
+                    this.toolCallsByIndex.set(idx, cur);
                 }
                 if (tc.type !== undefined && tc.type !== null && tc.type !== "") {
                     if (tc.type !== "function") {
@@ -173,11 +182,11 @@ export async function parseChatSseStream(readable, opts = {}) {
                         if (cur.id !== "" && cur.id !== tc.id) {
                             throw new ProtocolError(`conflicting SSE tool_call id at index ${idx}`);
                         }
-                        const ownerIdx = toolCallIdToIndex.get(tc.id);
+                        const ownerIdx = this.toolCallIdToIndex.get(tc.id);
                         if (ownerIdx !== undefined && ownerIdx !== idx) {
                             throw new ProtocolError(`duplicate tool_call id '${tc.id}'`);
                         }
-                        toolCallIdToIndex.set(tc.id, idx);
+                        this.toolCallIdToIndex.set(tc.id, idx);
                         if (cur.id === "")
                             sawSubstantive = true;
                         cur.id = tc.id;
@@ -204,9 +213,9 @@ export async function parseChatSseStream(readable, opts = {}) {
                         if (typeof tc.function.arguments !== "string") {
                             throw new ProtocolError("SSE tool_call function.arguments must be a string");
                         }
-                        totalArgsBytes += Buffer.byteLength(tc.function.arguments, "utf8");
-                        if (totalArgsBytes > maxArgsBytes) {
-                            throw new ProtocolError(`SSE tool_call arguments exceeded ${maxArgsBytes} bytes`);
+                        this.totalArgsBytes += Buffer.byteLength(tc.function.arguments, "utf8");
+                        if (this.totalArgsBytes > this.maxArgsBytes) {
+                            throw new ProtocolError(`SSE tool_call arguments exceeded ${this.maxArgsBytes} bytes`);
                         }
                         cur.function.arguments += tc.function.arguments;
                         if (tc.function.arguments !== "")
@@ -216,12 +225,12 @@ export async function parseChatSseStream(readable, opts = {}) {
             }
         }
         if (sawSubstantive)
-            opts.onProgress?.();
-    };
-    const handleLine = (line) => {
-        rawLines.push(line);
+            this.opts.onProgress?.();
+    }
+    handleLine(line) {
+        this.rawLines.push(line);
         if (line === "") {
-            dispatchEvent();
+            this.dispatchEvent();
             return;
         }
         if (line.startsWith(":")) {
@@ -241,18 +250,18 @@ export async function parseChatSseStream(readable, opts = {}) {
                 value = value.slice(1);
         }
         if (field === "event") {
-            currentEvent = value.trim();
+            this.currentEvent = value.trim();
         }
         else if (field === "data") {
-            dataLines.push(value);
+            this.dataLines.push(value);
         }
-    };
-    const feedText = (decoded) => {
+    }
+    feedText(decoded) {
         if (decoded.length === 0)
             return;
         let pos = 0;
-        if (skipNextLf) {
-            skipNextLf = false;
+        if (this.skipNextLf) {
+            this.skipNextLf = false;
             if (decoded.charCodeAt(0) === 0x0a) {
                 pos = 1;
             }
@@ -268,142 +277,154 @@ export async function parseChatSseStream(readable, opts = {}) {
             }
             if (nl === -1) {
                 const seg = pos === 0 ? decoded : decoded.slice(pos);
-                lineBytes += Buffer.byteLength(seg, "utf8");
-                if (lineBytes > maxLineBytes) {
-                    throw new ProtocolError(`SSE line exceeded ${maxLineBytes} bytes`);
+                this.lineBytes += Buffer.byteLength(seg, "utf8");
+                if (this.lineBytes > this.maxLineBytes) {
+                    throw new ProtocolError(`SSE line exceeded ${this.maxLineBytes} bytes`);
                 }
-                lineParts.push(seg);
+                this.lineParts.push(seg);
                 break;
             }
             const seg = decoded.slice(pos, nl);
             if (seg.length > 0) {
-                lineBytes += Buffer.byteLength(seg, "utf8");
-                if (lineBytes > maxLineBytes) {
-                    throw new ProtocolError(`SSE line exceeded ${maxLineBytes} bytes`);
+                this.lineBytes += Buffer.byteLength(seg, "utf8");
+                if (this.lineBytes > this.maxLineBytes) {
+                    throw new ProtocolError(`SSE line exceeded ${this.maxLineBytes} bytes`);
                 }
-                lineParts.push(seg);
+                this.lineParts.push(seg);
             }
-            const line = lineParts.length === 0 ? "" : lineParts.length === 1 ? lineParts[0] : lineParts.join("");
-            lineParts = [];
-            lineBytes = 0;
+            const line = this.lineParts.length === 0 ? "" : this.lineParts.length === 1 ? this.lineParts[0] : this.lineParts.join("");
+            this.lineParts = [];
+            this.lineBytes = 0;
             if (decoded.charCodeAt(nl) === 0x0d) {
                 if (nl + 1 < decoded.length) {
                     pos = decoded.charCodeAt(nl + 1) === 0x0a ? nl + 2 : nl + 1;
                 }
                 else {
-                    skipNextLf = true;
+                    this.skipNextLf = true;
                     pos = nl + 1;
                 }
             }
             else {
                 pos = nl + 1;
             }
-            handleLine(line);
+            this.handleLine(line);
         }
-    };
-    const DRAIN_IDLE = Symbol("sse-drain-idle");
-    let pendingRead = null;
-    let finalizedEarly = false;
-    try {
-        for (;;) {
-            let readResult;
-            if (!sawDone) {
-                readResult = await reader.read();
-            }
-            else {
-                pendingRead = reader.read();
-                let immediate;
-                const idle = new Promise((resolve) => {
-                    immediate = setImmediate(() => resolve(DRAIN_IDLE));
-                });
-                let raced;
-                try {
-                    raced = await Promise.race([pendingRead, idle]);
-                }
-                finally {
-                    if (immediate !== undefined)
-                        clearImmediate(immediate);
-                }
-                if (raced === DRAIN_IDLE) {
-                    finalizedEarly = true;
-                    break;
-                }
-                pendingRead = null;
-                readResult = raced;
-            }
-            if (readResult.done)
-                break;
-            const value = readResult.value;
-            totalBytes += value.byteLength;
-            if (totalBytes > maxBodyBytes) {
-                throw new ProtocolError(`SSE response exceeded ${maxBodyBytes} bytes`);
-            }
-            let decoded;
-            try {
-                decoded = decoder.decode(value, { stream: true });
-            }
-            catch {
-                throw new ProtocolError("invalid UTF-8 in SSE stream");
-            }
-            feedText(decoded);
+    }
+    feed(value) {
+        this.totalBytes += value.byteLength;
+        if (this.totalBytes > this.maxBodyBytes) {
+            throw new ProtocolError(`SSE response exceeded ${this.maxBodyBytes} bytes`);
         }
+        let decoded;
+        try {
+            decoded = this.decoder.decode(value, { stream: true });
+        }
+        catch {
+            throw new ProtocolError("invalid UTF-8 in SSE stream");
+        }
+        this.feedText(decoded);
+    }
+    finish(finalizedEarly = false) {
         if (!finalizedEarly) {
             let tail;
             try {
-                tail = decoder.decode();
+                tail = this.decoder.decode();
             }
             catch {
                 throw new ProtocolError("invalid UTF-8 at end of SSE stream");
             }
-            feedText(tail);
+            this.feedText(tail);
         }
-        if (lineParts.length > 0) {
-            if (lineBytes > maxLineBytes) {
-                throw new ProtocolError(`SSE line exceeded ${maxLineBytes} bytes`);
+        if (this.lineParts.length > 0) {
+            if (this.lineBytes > this.maxLineBytes) {
+                throw new ProtocolError(`SSE line exceeded ${this.maxLineBytes} bytes`);
             }
-            const tailLine = lineParts.length === 1 ? lineParts[0] : lineParts.join("");
-            lineParts = [];
-            lineBytes = 0;
-            handleLine(tailLine);
+            const tailLine = this.lineParts.length === 1 ? this.lineParts[0] : this.lineParts.join("");
+            this.lineParts = [];
+            this.lineBytes = 0;
+            this.handleLine(tailLine);
         }
-        if (currentEvent === "error" || dataLines.length > 0) {
-            dispatchEvent();
+        if (this.currentEvent === "error" || this.dataLines.length > 0) {
+            this.dispatchEvent();
         }
-        if (finalizedEarly) {
+    }
+    async parse(readable) {
+        const reader = readable.getReader();
+        const DRAIN_IDLE = Symbol("sse-drain-idle");
+        let pendingRead = null;
+        let finalizedEarly = false;
+        try {
+            for (;;) {
+                let readResult;
+                if (!this.sawDone) {
+                    readResult = await reader.read();
+                }
+                else {
+                    pendingRead = reader.read();
+                    let immediate;
+                    const idle = new Promise((resolve) => {
+                        immediate = setImmediate(() => resolve(DRAIN_IDLE));
+                    });
+                    let raced;
+                    try {
+                        raced = await Promise.race([pendingRead, idle]);
+                    }
+                    finally {
+                        if (immediate !== undefined)
+                            clearImmediate(immediate);
+                    }
+                    if (raced === DRAIN_IDLE) {
+                        finalizedEarly = true;
+                        break;
+                    }
+                    pendingRead = null;
+                    readResult = raced;
+                }
+                if (readResult.done)
+                    break;
+                this.feed(readResult.value);
+            }
+            this.finish(finalizedEarly);
+            if (finalizedEarly) {
+                pendingRead?.catch(() => { });
+                await reader.cancel().catch(() => { });
+            }
+        }
+        catch (error) {
+            if (error instanceof ProtocolError)
+                error.usage = this.usage;
             pendingRead?.catch(() => { });
             await reader.cancel().catch(() => { });
+            throw error;
         }
+        const { sawDone, finishReason, usage, toolCallsByIndex, contentParts, reasoningParts, rawLines } = this;
+        if (!sawDone || finishReason === null) {
+            throw Object.assign(new ProtocolError("truncated SSE stream: require both [DONE] and finish_reason"), { usage });
+        }
+        const toolCalls = [...toolCallsByIndex.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, v]) => v);
+        try {
+            validateAssembledToolCalls(toolCalls, finishReason);
+        }
+        catch (error) {
+            if (error instanceof ProtocolError)
+                error.usage = usage;
+            throw error;
+        }
+        return {
+            content: contentParts.join(""),
+            reasoning: reasoningParts.join(""),
+            toolCalls,
+            finishReason,
+            usage,
+            sawDone,
+            rawSse: `${rawLines.join("\n")}\n`,
+        };
     }
-    catch (error) {
-        if (error instanceof ProtocolError)
-            error.usage = usage;
-        pendingRead?.catch(() => { });
-        await reader.cancel().catch(() => { });
-        throw error;
-    }
-    if (!sawDone || finishReason === null) {
-        throw Object.assign(new ProtocolError("truncated SSE stream: require both [DONE] and finish_reason"), { usage });
-    }
-    const toolCalls = [...toolCallsByIndex.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([, v]) => v);
-    try {
-        validateAssembledToolCalls(toolCalls, finishReason);
-    }
-    catch (error) {
-        if (error instanceof ProtocolError)
-            error.usage = usage;
-        throw error;
-    }
-    return {
-        content: contentParts.join(""),
-        reasoning: reasoningParts.join(""),
-        toolCalls,
-        finishReason,
-        usage,
-        sawDone,
-        rawSse: `${rawLines.join("\n")}\n`,
-    };
+}
+export async function parseChatSseStream(readable, opts = {}) {
+    return new SseStreamParser(opts).parse(readable);
 }
 export function parseNonStreamChatJson(body, redact) {
     if (!isPlainObject(body))

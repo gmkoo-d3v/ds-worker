@@ -1,6 +1,7 @@
+import { escapeRegExp } from "./platform/guards.mjs";
 import { stripNonReportContent } from "./outcome-markdown.mjs";
 export function heading(text) {
-    return `${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t\\r]*(\\n|$)`;
+    return `${escapeRegExp(text)}[ \\t\\r]*(\\n|$)`;
 }
 export function reportComplete(patterns, text) {
     return patterns.every((part) => new RegExp(`(^|\\n)[ \\t]*${part}`).test(text));

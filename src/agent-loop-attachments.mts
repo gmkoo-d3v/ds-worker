@@ -1,3 +1,4 @@
+import { hasGitSegment, stripDataVolumePrefix } from "./platform/path-match.mts";
 import { closeSync, constants, fstatSync, readSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -9,24 +10,13 @@ import {
   realHome,
   resolveStateDirFromSnapshot,
 } from "./config.mts";
-import { IS_WIN32, fold, openNoFollowSync, resolveHome } from "./io.mts";
+import { openNoFollowSync, resolveHome } from "./io.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "./sandbox.mts";
 import type { AttachedFile } from "./prompts.mts";
 import { RefusalError } from "./agent-loop-runtime.mts";
 
 const MAX_ATTACHMENT_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENTS_BYTES = 8 * 1024 * 1024;
-
-function hasGitSegment(path: string): boolean {
-  return path.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => {
-    if (seg === "") return false;
-    try {
-      return fold(seg) === ".git";
-    } catch {
-      return seg.toLowerCase() === ".git";
-    }
-  });
-}
 
 function collectAttachmentDenyRoots(): string[] {
   const roots = new Set<string>();
@@ -68,9 +58,7 @@ function collectAttachmentDenyRoots(): string[] {
 function attachmentPathVariants(filePath: string): string[] {
   const out = new Set<string>([filePath, resolve(filePath), canonicalPath(filePath)]);
   for (const candidate of [...out]) {
-    if (candidate.startsWith("/System/Volumes/Data/")) {
-      out.add(candidate.slice("/System/Volumes/Data".length));
-    }
+    out.add(stripDataVolumePrefix(candidate, { caseSensitive: true, requireTrailingSlash: true }));
   }
   return [...out];
 }
@@ -84,7 +72,7 @@ export function loadAttachmentsNoFollow(paths: string[]): AttachedFile[] {
       throw new RefusalError(`attachment path must not contain NUL bytes: ${filePath}`, 2);
     }
     const variants = attachmentPathVariants(filePath);
-    if (variants.some(hasGitSegment)) {
+    if (variants.some((path) => hasGitSegment(path, { fallbackLowercase: true }))) {
       throw new RefusalError(`attachment path inside .git is forbidden: ${filePath}`, 2);
     }
     if (overlapsPi(filePath) || variants.some((v) => overlapsPi(v))) {

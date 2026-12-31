@@ -1,6 +1,6 @@
-export function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
+import { escapeRegExp, isPlainObject } from "./platform/guards.mts";
+
+export { isPlainObject };
 
 type ParsedErrorDetail = {
   type: string;
@@ -107,10 +107,6 @@ const PARAM_END_BOUNDARY = String.raw`(?![a-z0-9_-]|\.[a-z0-9_-])`;
 const UNKNOWN_FIELD_REASON_RE =
   /\b(?:extra_forbidden|extra\s+inputs?(?:\s+(?:is|are)\s+not\s+(?:permitted|allowed))?|unknown(?:_(?:parameter|field|argument|key))?|unrecognized(?:_(?:parameter|field|argument|key))?|unexpected(?:_(?:parameter|field|argument|key))?|additional\s+propert(?:y|ies)\s+(?:is|are)\s+not\s+(?:allowed|permitted))\b/i;
 
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function isUnknownFieldReason(reason: string): boolean {
   if (STREAM_REJECT_REASON_RE.test(reason)) return false;
   if (/\b(?:unknown|unrecognized|unexpected)\s+value\b/i.test(reason)) return false;
@@ -119,7 +115,7 @@ function isUnknownFieldReason(reason: string): boolean {
 
 function matchesUnsupportedParamMessage(rawMessage: string, names: readonly string[]): boolean {
   const message = rawMessage.replace(/["'`]/g, "");
-  const escaped = [...names].sort((a, b) => b.length - a.length).map(escapeRegex);
+  const escaped = [...names].sort((a, b) => b.length - a.length).map(escapeRegExp);
   const param = String.raw`(?<![a-z0-9_.-])(?:${escaped.join("|")})${PARAM_END_BOUNDARY}`;
   const listPrefix = String.raw`(?:\s*:\s*(?:[a-z0-9_.-]{1,64}\s*,\s*){0,6}|\s+(?:is\s+|are\s+)?)`;
   const before = String.raw`\b(?:unknown|unrecognized|unsupported|unexpected|disallowed|forbidden|extra_forbidden|extra)\b(?:\s+(?:request\s+)?(?:parameter|argument|field|option|input|key)s?\b)?${listPrefix}${param}`;
@@ -304,4 +300,10 @@ export function normalizeRequestEffort(effort: string | undefined): string | und
   const trimmed = effort.trim();
   if (trimmed === "" || trimmed.toLowerCase() === "off") return undefined;
   return trimmed;
+}
+
+export function nextEffortFallback(active: string | undefined, status: number, error: string): string | undefined | null {
+  if (active === undefined || !isReasoningEffortUnsupportedError(status, error)) return null;
+  const lower = active.toLowerCase();
+  return lower === "max" || lower === "xhigh" ? "high" : undefined;
 }
