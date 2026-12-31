@@ -41,24 +41,24 @@ function serveCancellation(): void {
 
 if (IS_WIN32) serveCancellation();
 
-export async function requestDetachedCancel(runDir: string, run: string, pid: number): Promise<boolean> {
+export async function requestDetachedCancel(runDir: string, run: string, pid: number, until: number): Promise<boolean | null> {
   const file = join(runDir, ".cancel-" + pid);
   try {
     const stat = lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== 64) return false;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== 64) return null;
     const nonce = readFileSync(file, "utf8");
-    if (!/^[a-f0-9]{64}$/.test(nonce)) return false;
+    if (!/^[a-f0-9]{64}$/.test(nonce)) return null;
     return await new Promise<boolean>(resolve => {
       const socket = createConnection(controlPipe(nonce), () => socket.write(run + ":" + pid));
-      socket.setTimeout(1500, () => socket.destroy());
+      const timer = setTimeout(() => socket.destroy(), Math.min(1500, until - performance.now()));
       socket.once("error", () => resolve(false));
-      socket.once("close", () => resolve(false));
+      socket.once("close", () => { clearTimeout(timer); resolve(false); });
       socket.once("data", bytes => {
         resolve(bytes.toString() === "aborted");
         socket.destroy();
       });
     });
-  } catch { return false; }
+  } catch { return null; }
 }
 
 export function signalDetachedProcess(pid: number, sig: NodeJS.Signals): void {

@@ -280,26 +280,26 @@ export async function runCancel(
   }
 
   if (IS_WIN32) {
-    const signalled = await requestDetachedCancel(runDir, run, pid);
-    if (signalled) {
-      const until = performance.now() + 8500;
-      do {
-        await new Promise<void>(resolve => setTimeout(resolve, 75));
-        const state = verifyDetachedProcessIdentity(stateDir, runDir, { ...effectiveMeta, run }, env);
-        if (state === "dead" || state === "mismatch") {
-          const result = handleSignalResult(session, effectiveMeta, state, readCancelResult(true));
-          if (result !== null) return result;
-          const { lines } = readStderrLines(runDir, effectiveMeta, redact);
-          return publishStoppedResult(session, effectiveMeta, state, false, lines);
-        }
-      } while (performance.now() < until);
-    } else {
-      const postState = verifyDetachedProcessIdentity(stateDir, runDir, { ...effectiveMeta, run }, env);
-      if (postState !== "match") return handleUnmatchedProcess(session, effectiveMeta, postState);
-      const raced = readCancelResult(false);
-      if (raced.status === "ok") return emitAlreadyCompleted(raced.result, { signalled: false, pid });
-      if (raced.status === "publish_error") return emitPublishError(raced.error, { signalled: false, pid });
-    }
+    const until = performance.now() + CANCEL_WAIT_MS + 8500;
+    let signalled = false;
+    do {
+      const ack: boolean | null = signalled || await requestDetachedCancel(runDir, run, pid, until);
+      signalled = ack === true;
+      await new Promise<void>(resolve => setTimeout(resolve, 75));
+      const state = verifyDetachedProcessIdentity(stateDir, runDir, { ...effectiveMeta, run }, env);
+      if (!signalled) {
+        if (state !== "match") return handleUnmatchedProcess(session, effectiveMeta, state);
+        const raced = readCancelResult(false);
+        if (raced.status === "ok") return emitAlreadyCompleted(raced.result, { signalled: false, pid });
+        if (raced.status === "publish_error") return emitPublishError(raced.error, { signalled: false, pid });
+        if (ack === null) break;
+      } else if (state === "dead" || state === "mismatch") {
+        const result = handleSignalResult(session, effectiveMeta, state, readCancelResult(true));
+        if (result !== null) return result;
+        const { lines } = readStderrLines(runDir, effectiveMeta, redact);
+        return publishStoppedResult(session, effectiveMeta, state, false, lines);
+      }
+    } while (performance.now() < until);
     out.write(json ? formatJsonRedacted({
       schema_version: 2, run, state: "unconfirmed", signalled, stopped: false, pid,
     }, redact) : redact("run=" + run + " cancellation unconfirmed via worker control endpoint\n"));

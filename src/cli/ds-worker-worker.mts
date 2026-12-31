@@ -337,6 +337,7 @@ class WorkerRunCoordinator {
           finalSweepOk = false;
           finalSurvivors = [...new Set([...finalSurvivors, ...vRes.survivors, ...afterVerify.survivors])];
         }
+        if (vRes.launchError) errors.push(vRes.launchError);
         if (vRes.sandboxRefused) {
           givenUp = "sandbox";
           errors.push(redact(vRes.output.trim() || "verify sandbox not applied"));

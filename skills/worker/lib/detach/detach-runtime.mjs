@@ -34,20 +34,20 @@ function serveCancellation() {
 }
 if (IS_WIN32)
     serveCancellation();
-export async function requestDetachedCancel(runDir, run, pid) {
+export async function requestDetachedCancel(runDir, run, pid, until) {
     const file = join(runDir, ".cancel-" + pid);
     try {
         const stat = lstatSync(file);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== 64)
-            return false;
+            return null;
         const nonce = readFileSync(file, "utf8");
         if (!/^[a-f0-9]{64}$/.test(nonce))
-            return false;
+            return null;
         return await new Promise(resolve => {
             const socket = createConnection(controlPipe(nonce), () => socket.write(run + ":" + pid));
-            socket.setTimeout(1500, () => socket.destroy());
+            const timer = setTimeout(() => socket.destroy(), Math.min(1500, until - performance.now()));
             socket.once("error", () => resolve(false));
-            socket.once("close", () => resolve(false));
+            socket.once("close", () => { clearTimeout(timer); resolve(false); });
             socket.once("data", bytes => {
                 resolve(bytes.toString() === "aborted");
                 socket.destroy();
@@ -55,7 +55,7 @@ export async function requestDetachedCancel(runDir, run, pid) {
         });
     }
     catch {
-        return false;
+        return null;
     }
 }
 export function signalDetachedProcess(pid, sig) {

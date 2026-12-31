@@ -34,6 +34,7 @@ export type BashToolResult = {
   timedOut: boolean;
   interrupted: boolean;
   sandboxRefused?: boolean;
+  launchError?: string;
   stdoutPath?: string;
   stderrPath?: string;
 };
@@ -266,7 +267,10 @@ export async function runBashInHands(
   const start = IS_WIN32
     ? startWin32Bash(ctx, command, scriptPath)
     : startPosixBash(ctx, command, scriptPath, opts, useOsSandbox, isBwrap);
-  if ("ok" in start) return start;
+  if ("ok" in start) {
+    writeBashLogs(ctx, opts, "", start.output);
+    return start.interrupted || start.timedOut ? start : { ...start, launchError: ctx.redact(start.output.trim()) };
+  }
   const { child, owner, spawnEpochMs } = start;
 
   const runner = new HandsCommandRunner(child, ctx, owner ? { kind: "job", owner, spawnEpochMs } : { kind: "bash", spawnEpochMs });

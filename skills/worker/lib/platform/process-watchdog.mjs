@@ -61,12 +61,14 @@ export async function runWithWatchdog(command, at, limits, cancel) {
         const errFd = openSync(at.stderr, "wx", 0o600);
         let child;
         let owner = null;
-        const env = at.exactEnv ? { ...(at.env ?? {}), PWD: at.cwd } : { ...process.env, ...at.env, PWD: at.cwd };
+        const inherited = at.exactEnv ? {} : process.env;
         try {
             if (IS_WIN32) {
                 try {
                     owner = launchWin32Job(command, {
-                        cwd: at.cwd, env, input: at.input, stdout: outFd, stderr: errFd, cancel, deadlineMs: limits.deadlineMs,
+                        cwd: at.cwd,
+                        env: [inherited, ...(at.env ? [{ PATH: undefined }, at.env] : []), { PWD: at.cwd }],
+                        input: at.input, stdout: outFd, stderr: errFd, cancel, deadlineMs: limits.deadlineMs,
                     });
                 }
                 catch (error) {
@@ -84,7 +86,7 @@ export async function runWithWatchdog(command, at, limits, cancel) {
                     detached: true,
                     windowsHide: true,
                     stdio: [at.input === undefined ? "ignore" : "pipe", outFd, errFd],
-                    env,
+                    env: { ...inherited, ...at.env, PWD: at.cwd },
                 });
         }
         finally {
