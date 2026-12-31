@@ -409,8 +409,10 @@ test("updateConfigFileAtomic returns post-rename writtenStat unaffected by post-
 
   // Chaining returned Stats as expectedStat must pass sameStat() (incl. post-rename ctimeMs).
   const s1 = updateConfigFileAtomic(file, new Map([["DS_MODEL", "step1"]]));
+  const ino1 = fs.lstatSync(file, { bigint: true }).ino;
   const s2 = updateConfigFileAtomic(file, new Map([["DS_EFFORT", "high"]]), { expectedStat: s1 });
-  assert.notEqual(s1.ino, s2.ino);
+  const ino2 = fs.lstatSync(file, { bigint: true }).ino;
+  assert.notEqual(ino1, ino2);
   assert.equal(readFileSync(file, "utf8"), "DS_MODEL=step1\nDS_EFFORT=high\n");
 
   // Competing write immediately after lock release must not alter the outer call's returned stat.

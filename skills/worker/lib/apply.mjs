@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fold, gitRaw, hasExactName, isFlagged, linkRisk, readBlobs, unreadable } from "./capture.mjs";
@@ -1793,6 +1793,44 @@ function remove(guard, change, hash, written, rescueDir, onMutated) {
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
+function toWin32LongPath(p) {
+    if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\"))
+        return p;
+    if (p.startsWith("\\\\"))
+        return `\\\\?\\UNC\\${p.slice(2)}`;
+    if (p.length >= 3 && p[1] === ":" && p[2] === "\\")
+        return `\\\\?\\${p}`;
+    return p;
+}
+function safeOccupancy(at) {
+    try {
+        return lstatSync(toWin32LongPath(at), { throwIfNoEntry: false }) !== undefined ? "present" : "absent";
+    }
+    catch {
+        return "unknown";
+    }
+}
+function lockEpochPath(locksDir, at) {
+    return join(dirname(locksDir), "lock-epochs", `${basename(at)}.epoch`);
+}
+function readLockEpoch(genPath) {
+    try {
+        const st = lstatSync(toWin32LongPath(genPath), { bigint: true, throwIfNoEntry: false });
+        if (st === undefined)
+            return "missing";
+        return `${st.dev}:${st.ino}:${st.size}`;
+    }
+    catch {
+        return undefined;
+    }
+}
+function bumpLockEpoch(genPath) {
+    try {
+        mkdirSync(toWin32LongPath(dirname(genPath)), { recursive: true, mode: 0o700 });
+        appendFileSync(toWin32LongPath(genPath), "1");
+    }
+    catch { }
+}
 function claim(locks, at, token, warnings, state) {
     let fresh = "";
     for (let i = 0; i < 8; i += 1) {
@@ -1810,23 +1848,22 @@ function claim(locks, at, token, warnings, state) {
     }
     if (fresh === "")
         throw new Error(`could not create unique lock staging folder in ${locks}`);
-    let renaming = false;
-    let preOccupied = false;
+    let renamed = false;
     try {
         chmodSync(fresh, 0o700);
         writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
         chmodSync(join(fresh, "pid"), 0o600);
-        renaming = true;
-        preOccupied = lstatSync(at, { throwIfNoEntry: false }) !== undefined;
-        renameSync(fresh, at);
-        return true;
-    }
-    catch (error) {
-        const postOccupied = renaming && lstatSync(at, { throwIfNoEntry: false }) !== undefined;
-        const left = removeRun(fresh);
-        if (left.length > 0)
-            warnings.push(`could not remove ${left.join(", ")}`);
-        if (renaming) {
+        const genPath = IS_WIN32 ? lockEpochPath(locks, at) : "";
+        const preGen = IS_WIN32 ? readLockEpoch(genPath) : undefined;
+        const preOccupied = IS_WIN32 ? safeOccupancy(at) : "absent";
+        try {
+            renameSync(fresh, at);
+            renamed = true;
+            if (IS_WIN32)
+                bumpLockEpoch(genPath);
+            return true;
+        }
+        catch (error) {
             const code = error.code;
             if (code === "EEXIST" || code === "ENOTEMPTY") {
                 if (state !== undefined)
@@ -1834,7 +1871,10 @@ function claim(locks, at, token, warnings, state) {
                 return false;
             }
             if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-                if (preOccupied || postOccupied) {
+                const postOccupied = safeOccupancy(at);
+                const postGen = readLockEpoch(genPath);
+                const epochChanged = preGen !== undefined && postGen !== undefined && preGen !== postGen;
+                if (preOccupied === "present" || postOccupied === "present" || epochChanged) {
                     if (state !== undefined)
                         state.observedContention = true;
                     return false;
@@ -1844,8 +1884,15 @@ function claim(locks, at, token, warnings, state) {
                     return false;
                 }
             }
+            throw error;
         }
-        throw error;
+    }
+    finally {
+        if (!renamed) {
+            const left = removeRun(fresh);
+            if (left.length > 0)
+                warnings.push(`could not remove ${left.join(", ")}`);
+        }
     }
 }
 function holder(path) {
@@ -1962,6 +2009,8 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
         if (claim(locks, path, token, warnings, claimState))
             return () => {
                 if (holder(path) === token) {
+                    if (IS_WIN32)
+                        bumpLockEpoch(lockEpochPath(locks, path));
                     const left = atomicReleaseLockDir(path);
                     if (left.length > 0)
                         throw new Error(`could not remove ${left.join(", ")}`);
@@ -1983,6 +2032,8 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
         }
         try {
             if (holder(path) === seen) {
+                if (IS_WIN32)
+                    bumpLockEpoch(lockEpochPath(locks, path));
                 const left = atomicReleaseLockDir(path);
                 if (left.length > 0) {
                     warnings.push(`could not remove ${left.join(", ")}`);
@@ -2004,7 +2055,7 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
             }
         }
     }
-    if (!claimState.observedContention && claimState.lastRenameErr !== undefined && lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+    if (!claimState.observedContention && claimState.lastRenameErr !== undefined && safeOccupancy(path) !== "present") {
         throw claimState.lastRenameErr;
     }
     throw held(path, false, lastSeenKind);
