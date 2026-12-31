@@ -1,3 +1,4 @@
+import { exactSnapshotStat } from "../config/config-paths.mjs";
 import { envValue } from "../platform/io.mjs";
 import { buildRedactor, collectSecretValues, isSecretLikeEnvName, normalizeEndpointForBinding, parseAllowDotenv, readConfigSnapshot, } from "../config/config.mjs";
 import { CONNECT_TOOLS, applyConnectAction } from "../connect/connect.mjs";
@@ -238,7 +239,7 @@ export function handleSaveRoute(ctx, res, body) {
     }
     const cleared = [];
     updateConfigFileAtomic(targetConfig, updates, {
-        expectedStat: snap.stat,
+        expectedStat: exactSnapshotStat(snap) ?? snap.stat,
         deletes,
         env: saveEnv,
         onClear: (note) => cleared.push(note),

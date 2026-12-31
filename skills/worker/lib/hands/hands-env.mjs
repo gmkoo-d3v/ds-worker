@@ -48,7 +48,7 @@ class HandsArtifactCache {
             ]
             : [
                 "helper-runner", "workspace/capture-serial",
-                "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/win32-job",
+                "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/win32-job", "platform/win32-job-runner",
                 "workspace/capture", "workspace/capture-git", "workspace/capture-ignore", "workspace/capture-diff", "workspace/capture-trees",
                 "workspace/isolated-copy", "workspace/isolated-copy-tree", "workspace/isolated-copy-git", "workspace/isolated-copy-run",
                 "platform/io", "platform/process-watchdog", "platform/process-sweep", "config/config",

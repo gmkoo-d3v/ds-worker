@@ -295,10 +295,14 @@ function checkDirectKeySecurity(file: string, stat: Stats): string | null {
   return validateConfigDirAncestors(dirname(isAbsolute(file) ? file : `${process.cwd()}/${file}`)) === null ? null : errMsg;
 }
 
-const snapshotStats = new WeakMap<Stats, BigIntStats>();
+const identityFields = ["dev", "ino", "uid", "mode", "size", "mtimeMs", "ctimeMs"] as const;
+const snapshotStats = new WeakMap<Stats, { exact: BigIntStats; original: Pick<Stats, typeof identityFields[number]> }>();
 
 export function exactSnapshotStat(snapshot: ConfigSnapshot): BigIntStats | undefined {
-  return snapshot.stat ? snapshotStats.get(snapshot.stat) : undefined;
+  const stat = snapshot.stat;
+  if (!stat) return undefined;
+  const saved = snapshotStats.get(stat);
+  return saved && identityFields.every(key => stat[key] === saved.original[key]) ? saved.exact : undefined;
 }
 
 export function readConfigSnapshotFrom(file: string): ConfigSnapshot {
@@ -322,7 +326,7 @@ export function readConfigSnapshotFrom(file: string): ConfigSnapshot {
   let text: string;
   try {
     stat = fstatSync(fd);
-    snapshotStats.set(stat, fstatSync(fd, { bigint: true }));
+    snapshotStats.set(stat, { exact: fstatSync(fd, { bigint: true }), original: { ...stat } });
     if (!stat.isFile()) {
       return { path: file, exists: true, entries, presentKeys, warnings, stat, hasDirectApiKey: false, error: `config file must be a regular file: ${file}` };
     }

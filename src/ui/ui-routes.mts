@@ -1,3 +1,4 @@
+import { exactSnapshotStat } from "../config/config-paths.mts";
 import { envValue } from "../platform/io.mts";
 import type { ServerResponse } from "node:http";
 import {
@@ -263,7 +264,7 @@ export function handleSaveRoute(
 
   const cleared: string[] = [];
   updateConfigFileAtomic(targetConfig, updates, {
-    expectedStat: snap.stat,
+    expectedStat: exactSnapshotStat(snap) ?? snap.stat,
     deletes,
     env: saveEnv,
     onClear: (note) => cleared.push(note),
