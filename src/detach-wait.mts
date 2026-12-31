@@ -1,0 +1,282 @@
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { buildSubcommandRedactor, formatJsonRedacted, maskFlag } from "./detach-command.mts";
+import type { SubcommandContext } from "./detach-command.mts";
+import { inspectDetachedRun } from "./detach-inspect.mts";
+import type { RunInspection } from "./detach-inspect.mts";
+import { isPidAlive } from "./detach-process.mts";
+import { MAX_TIMER_MS, computeElapsedSec, readStderrLines } from "./detach-progress.mts";
+import { DetachRefusalError, resolveDetachedRunDir } from "./detach-runs.mts";
+import { formatStatusText, statusPayload } from "./detach-status.mts";
+import { IS_WIN32 } from "./io.mts";
+import { exitWithFailOnVerdict } from "./outcome.mts";
+
+export const STILL_RUNNING_EXIT = 7;
+export const DEFAULT_WAIT_TIMEOUT_SEC = 120;
+export const DEFAULT_WAIT_POLL_MS = 250;
+export const MIN_WAIT_POLL_MS = 50;
+export const MAX_WAIT_POLL_MS = 5000;
+
+function parseWaitArgs(args: string[], ctx: SubcommandContext) {
+  let runArg = "";
+  let timeoutSec = DEFAULT_WAIT_TIMEOUT_SEC;
+  let pollMs = DEFAULT_WAIT_POLL_MS;
+  let json = false;
+  let failOnVerdictFlag = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "-h" || arg === "--help") {
+      if (ctx.onHelp) ctx.onHelp();
+      throw new DetachRefusalError("", 2);
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--fail-on-verdict") {
+      failOnVerdictFlag = true;
+    } else if (arg === "--timeout") {
+      const value = args[i + 1] ?? "";
+      if (!/^\d+$/.test(value)) {
+        throw new DetachRefusalError("wait: --timeout must be a non-negative integer (seconds)", 2);
+      }
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 0) {
+        throw new DetachRefusalError("wait: --timeout must be a valid non-negative integer", 2);
+      }
+      timeoutSec = n;
+      i += 1;
+    } else if (arg === "--poll-ms") {
+      const value = args[i + 1] ?? "";
+      if (!/^\d+$/.test(value)) {
+        throw new DetachRefusalError("wait: --poll-ms must be a whole number of milliseconds", 2);
+      }
+      const n = Number(value);
+      if (!Number.isSafeInteger(n)) {
+        throw new DetachRefusalError("wait: --poll-ms is out of range", 2);
+      }
+      pollMs = Math.min(MAX_WAIT_POLL_MS, Math.max(MIN_WAIT_POLL_MS, n));
+      i += 1;
+    } else if (arg.startsWith("-")) {
+      throw new DetachRefusalError(`wait: unknown option '${maskFlag(arg)}'`, 2);
+    } else if (runArg !== "") {
+      throw new DetachRefusalError("wait: give one run", 2);
+    } else {
+      runArg = arg;
+    }
+  }
+
+  if (runArg === "") {
+    throw new DetachRefusalError("wait: give the run ID or path", 2);
+  }
+  return { runArg, timeoutSec, pollMs, json, failOnVerdictFlag };
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolveSleep) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolveSleep();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, Math.min(ms, MAX_TIMER_MS));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function computeCompletedExit(insp: Extract<RunInspection, { state: "completed" }>, failOnVerdictFlag: boolean): number {
+  const enforce = failOnVerdictFlag || insp.meta?.fail_on_verdict === true;
+  return exitWithFailOnVerdict(insp.role, insp.exit, insp.outcome, insp.verdict, enforce);
+}
+
+function emitCompletedWaitOutput(
+  insp: Extract<RunInspection, { state: "completed" }>,
+  finalExit: number,
+  json: boolean,
+  redact: (s: string) => string,
+  out: Pick<NodeJS.WritableStream, "write">,
+  err: Pick<NodeJS.WritableStream, "write">,
+): void {
+  if (json) {
+    const payload = finalExit === insp.exit ? insp.result : { ...insp.result, exit: finalExit };
+    out.write(formatJsonRedacted(payload, redact));
+    return;
+  }
+  const text = typeof insp.result.text === "string" ? insp.result.text.replace(/\n+$/, "") : "";
+  if (text !== "") {
+    out.write(`${redact(text)}\n`);
+  }
+  if (Array.isArray(insp.result.errors)) {
+    for (const item of insp.result.errors) {
+      if (typeof item === "string" && item !== "") err.write(`${redact(item)}\n`);
+    }
+  }
+  let summary = `--\nrole=${insp.role} outcome=${insp.outcome} exit=${finalExit} run=${insp.run}`;
+  if (insp.verdict !== null) summary += ` verdict=${insp.verdict}`;
+  if (insp.changedFiles !== null) summary += `\nchanged_files=${insp.changedFiles.join(", ")}`;
+  if (insp.patch !== null) summary += `\npatch=${insp.patch}`;
+  err.write(`${redact(summary)}\n`);
+}
+
+export async function runWait(
+  stateDir: string,
+  args: string[],
+  ctx: SubcommandContext & { signal?: AbortSignal },
+): Promise<number> {
+  const { runArg, timeoutSec, pollMs, json, failOnVerdictFlag } = parseWaitArgs(args, ctx);
+  const out = ctx.stdout ?? process.stdout;
+  const err = ctx.stderr ?? process.stderr;
+  const env = ctx.env ?? process.env;
+
+  const waitAbort = new AbortController();
+  const onSignal = (): void => { waitAbort.abort(); };
+  const onExternalAbort = (): void => { waitAbort.abort(); };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  if (ctx.signal !== undefined) {
+    if (ctx.signal.aborted) waitAbort.abort();
+    else ctx.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const deadlineMs = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : Infinity;
+
+  try {
+    if (waitAbort.signal.aborted) {
+      const redact = buildSubcommandRedactor(ctx.snapshot, env, null);
+      if (json) {
+        out.write(formatJsonRedacted({
+          schema_version: 2,
+          run: runArg,
+          state: "running",
+          wait_cancelled: true,
+          exit: 130,
+        }, redact));
+      } else {
+        err.write(`ds-worker: wait cancelled (detached run ${runArg} was not signalled)\n`);
+      }
+      return 130;
+    }
+
+    const { run, runDir } = resolveDetachedRunDir(stateDir, runArg, ctx.cwd);
+    let winVerified: {
+      pid: number;
+      verifiedAtMs: number;
+      metaMtimeMs: number;
+      inspection: Extract<RunInspection, { state: "running" }>;
+      redact: (s: string) => string;
+    } | null = null;
+    const resultPath = join(runDir, "result.json");
+    const metaPath = join(runDir, "detached.json");
+
+    for (;;) {
+      let cachedResult: { inspection: RunInspection; redact: (s: string) => string } | null = null;
+      if (IS_WIN32 && winVerified !== null) {
+        const hasResult = existsSync(resultPath);
+        const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+        const alive = isPidAlive(winVerified.pid);
+        const nowMs = Date.now();
+        const needsRefresh = nowMs - winVerified.verifiedAtMs >= 5_000
+          && (!Number.isFinite(deadlineMs) || deadlineMs - nowMs > 1500);
+        if (!hasResult && alive && curMetaMtime === winVerified.metaMtimeMs && !needsRefresh) {
+          cachedResult = { inspection: winVerified.inspection, redact: winVerified.redact };
+        } else {
+          winVerified = null;
+        }
+      }
+      const { inspection, redact } = cachedResult ?? (() => {
+        const remainingForInspect = Number.isFinite(deadlineMs) ? Math.max(1, deadlineMs - Date.now()) : undefined;
+        const res = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env, remainingForInspect);
+        if (IS_WIN32 && res.inspection.state === "running" && res.inspection.pid !== null) {
+          const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+          winVerified = {
+            pid: res.inspection.pid,
+            verifiedAtMs: Date.now(),
+            metaMtimeMs: curMetaMtime,
+            inspection: res.inspection,
+            redact: res.redact,
+          };
+        }
+        return res;
+      })();
+
+      if (inspection.state === "completed") {
+        const finalExit = computeCompletedExit(inspection, failOnVerdictFlag);
+        emitCompletedWaitOutput(inspection, finalExit, json, redact, out, err);
+        return finalExit;
+      }
+
+      if (inspection.state === "crashed") {
+        if (json) {
+          out.write(formatJsonRedacted(statusPayload(inspection), redact));
+        } else {
+          out.write(formatStatusText(inspection, redact));
+        }
+        return 1;
+      }
+
+      const refreshCached = (insp: Extract<RunInspection, { state: "running" }>): Extract<RunInspection, { state: "running" }> => {
+        if (cachedResult === null) return insp;
+        const { stderrLog, lines, lastProgress } = readStderrLines(runDir, insp.meta, redact);
+        return {
+          ...insp,
+          elapsedSec: computeElapsedSec(insp.startedAt, Date.now()),
+          stderrLog,
+          stderrTail: lines,
+          lastProgress,
+        };
+      };
+
+      if (waitAbort.signal.aborted) {
+        const cur = refreshCached(inspection);
+        if (json) {
+          out.write(formatJsonRedacted({
+            schema_version: 2,
+            run: cur.run,
+            state: "running",
+            wait_cancelled: true,
+            pid: cur.pid,
+            elapsed_sec: cur.elapsedSec,
+            last_progress: cur.lastProgress,
+            exit: 130,
+          }, redact));
+        } else {
+          err.write(`ds-worker: wait cancelled (detached run ${cur.run} pid=${cur.pid} is still running)\n`);
+        }
+        return 130;
+      }
+
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        const cur = refreshCached(inspection);
+        if (json) {
+          out.write(formatJsonRedacted({
+            schema_version: 2,
+            run: cur.run,
+            state: "running",
+            role: cur.role,
+            pid: cur.pid,
+            elapsed_sec: cur.elapsedSec,
+            last_progress: cur.lastProgress,
+            stderr_tail: cur.stderrTail,
+            stderr_log: cur.stderrLog,
+            result_path: cur.resultPath,
+          }, redact));
+        } else {
+          const elapsed = cur.elapsedSec === null ? "?" : `${cur.elapsedSec}s`;
+          const progressSuffix = cur.lastProgress !== null ? ` | ${cur.lastProgress}` : "";
+          out.write(redact(`run=${cur.run} state=running pid=${cur.pid} elapsed=${elapsed}${progressSuffix}\n`));
+        }
+        return STILL_RUNNING_EXIT;
+      }
+
+      await sleepAbortable(Math.min(pollMs, remaining), waitAbort.signal);
+    }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (ctx.signal !== undefined) {
+      ctx.signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
