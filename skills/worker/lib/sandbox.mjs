@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalPath, pathsOverlap, realHome } from "./config.mjs";
-import { findOnPath, foldPath, resolveGitBashPath } from "./io.mjs";
+import { findOnPath, foldPath, resolveGitBashPath, stripTrailingSep } from "./io.mjs";
 import { DeadlineExceeded } from "./process-watchdog.mjs";
 const LAUNCHER = "/usr/bin/sandbox-exec";
 const PROBE_TIMEOUT = 10000;
@@ -270,6 +270,7 @@ export function deriveToolchains(opts) {
     }
     for (const bin of resolvedBins) {
         const realBin = safeRealpath(bin);
+        const realBinDir = stripTrailingSep(safeRealpath(dirname(bin)));
         if (isInsideFixedRoots(bin, platform) && isInsideFixedRoots(realBin, platform)) {
             continue;
         }
@@ -281,9 +282,8 @@ export function deriveToolchains(opts) {
             const isUserLocalRoot = localRoots.has(foldPath(prefix)) || localRoots.has(foldPath(prefixReal));
             if (isUserLocalRoot) {
                 rootsToAdd.push(safeRealpath(join(prefix, "lib", "node_modules")));
-                const binDir = dirname(bin);
-                if (!isInsideFixedRoots(binDir, platform))
-                    rootsToAdd.push(binDir);
+                if (!isInsideFixedRoots(realBinDir, platform))
+                    rootsToAdd.push(realBinDir);
             }
             else {
                 rootsToAdd.push(prefix);
@@ -303,6 +303,8 @@ export function deriveToolchains(opts) {
                     picked = parent;
                 else
                     picked = startDir;
+                if (isUserLocalRoot && !isInsideFixedRoots(realBinDir, platform))
+                    rootsToAdd.push(realBinDir);
             }
             else {
                 picked = startDir;
@@ -332,6 +334,7 @@ export function buildSanitizedPath(opts) {
     const tmpCan = opts.tmpDir ? safeRealpath(opts.tmpDir) : "";
     const fakeHomeCan = opts.fakeHome ? safeRealpath(opts.fakeHome) : "";
     const shimsCan = opts.shimsDir ? safeRealpath(opts.shimsDir) : "";
+    const extraRootsCan = opts.extraRoots.map((r) => stripTrailingSep(safeRealpath(r)));
     const keyOf = (dir) => (isWin ? foldPath(dir) : dir);
     const add = (dir, trustedShim = false) => {
         if (!dir || !isAbsolute(dir) || SBPL_CTRL_RE.test(dir))
@@ -353,7 +356,7 @@ export function buildSanitizedPath(opts) {
                 return;
             if (opts.seatbeltActive) {
                 const okFixed = isInsideFixedRoots(dir, platform) && isInsideFixedRoots(can, platform);
-                const okExtra = opts.extraRoots.some((r) => isInsideOrEqual(can, r) && isInsideOrEqual(dir, r));
+                const okExtra = extraRootsCan.some((r) => isInsideOrEqual(can, r) && isInsideOrEqual(dir, r));
                 if (!okFixed && !okExtra)
                     return;
             }
@@ -367,7 +370,7 @@ export function buildSanitizedPath(opts) {
     if (opts.shimsDir)
         add(opts.shimsDir, true);
     for (const bin of opts.resolvedBins)
-        add(dirname(bin));
+        add(stripTrailingSep(safeRealpath(dirname(bin))));
     if (isWin) {
         const gitBash = resolveGitBashPath();
         if (gitBash !== null) {
@@ -391,8 +394,24 @@ export function buildSanitizedPath(opts) {
         }
         return out.join(";");
     }
-    for (const root of opts.extraRoots)
-        add(join(root, "bin"));
+    for (const root of opts.extraRoots) {
+        const rootCan = stripTrailingSep(safeRealpath(root));
+        if (basename(rootCan) === "bin") {
+            add(rootCan);
+        }
+        else {
+            const binDir = join(rootCan, "bin");
+            let isDir = false;
+            try {
+                isDir = lstatSync(binDir).isDirectory();
+            }
+            catch {
+                isDir = false;
+            }
+            if (isDir)
+                add(binDir);
+        }
+    }
     for (const sys of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) {
         if (!seen.has(sys)) {
             seen.add(sys);

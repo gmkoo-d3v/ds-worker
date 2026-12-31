@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
   FIXED_LINUX_SYSTEM_READ_ROOTS,
   ToolchainRefusalError,
@@ -202,6 +202,103 @@ test("deriveToolchains refuses ~/.local/lib/node_modules symlinked into ~/.local
       ToolchainRefusalError,
     );
   });
+});
+
+test("deriveToolchains handles symlinked ~/.local -> ../pkg npm prefix and builds bwrap PATH with real bin dir", async () => {
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  const osCjs = req("node:os") as typeof import("node:os");
+  const realInfo = osCjs.userInfo();
+  const origUserInfo = osCjs.userInfo;
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-unit-local-link-")));
+  const caseHome = join(root, "home");
+  const casePkg = join(root, "pkg");
+  const realPkgBin = join(casePkg, "bin");
+  const nmRoot = join(casePkg, "lib", "node_modules");
+  const tsBinDir = join(nmRoot, "typescript", "bin");
+  const tsTarget = join(tsBinDir, "tsc");
+  const scopedPkg = join(nmRoot, "@typescript", "typescript-linux-x64");
+  mkdirSync(caseHome, { recursive: true });
+  mkdirSync(realPkgBin, { recursive: true });
+  mkdirSync(tsBinDir, { recursive: true });
+  mkdirSync(scopedPkg, { recursive: true });
+  mkdirSync(join(casePkg, "share"), { recursive: true });
+  writeFileSync(join(casePkg, "share", "secret.txt"), "secret\n");
+  writeFileSync(tsTarget, "#!/bin/sh\n");
+  chmodSync(tsTarget, 0o755);
+  writeFileSync(join(scopedPkg, "package.json"), "{}\n");
+  if (process.platform === "win32") {
+    symlinkSync(casePkg, join(caseHome, ".local"), "junction");
+    symlinkSync(tsBinDir, join(realPkgBin, "tsc"), "junction");
+  } else {
+    symlinkSync("../pkg", join(caseHome, ".local"));
+    symlinkSync("../lib/node_modules/typescript/bin/tsc", join(realPkgBin, "tsc"));
+  }
+  const tscPath = join(caseHome, ".local", "bin", "tsc");
+  const defaultState = join(caseHome, ".local", "state", "ds-worker");
+  const externalState = join(root, "external-state");
+  mkdirSync(defaultState, { recursive: true });
+  mkdirSync(externalState, { recursive: true });
+  osCjs.userInfo = (() => ({ ...realInfo, homedir: caseHome })) as typeof osCjs.userInfo;
+  syncBuiltinESMExports();
+  try {
+    for (const stateDir of [defaultState, externalState]) {
+      for (const pathVariant of [join(caseHome, ".local", "bin"), `${join(caseHome, ".local", "bin")}/`]) {
+        const envPath = process.platform === "win32" ? pathVariant : `${pathVariant}:/usr/bin:/bin`;
+        const tc = deriveToolchains({ stateDir, execPath: tscPath, envPath, platform: "linux" });
+        assert.ok(tc.extraRoots.includes(realPkgBin), JSON.stringify(tc.extraRoots));
+        assert.ok(tc.extraRoots.includes(nmRoot), JSON.stringify(tc.extraRoots));
+        assert.equal(tc.extraRoots.includes(casePkg), false);
+        assert.equal(tc.extraRoots.includes(join(caseHome, ".local")), false);
+        assert.equal(tc.extraRoots.includes(join(casePkg, "share")), false);
+        assert.equal(tc.extraRoots.includes(join(caseHome, ".local", "share")), false);
+        assert.equal(tc.extraRoots.some((r) => r.endsWith(`${sep}bin${sep}bin`)), false);
+        const sanitized = buildSanitizedPath({
+          resolvedBins: tc.resolvedBins,
+          extraRoots: tc.extraRoots,
+          seatbeltActive: true,
+          platform: "linux",
+        });
+        assert.ok(sanitized.includes(realPkgBin), sanitized);
+        assert.equal(sanitized.includes(`${realPkgBin}${sep}bin`), false, sanitized);
+        assert.equal(sanitized.includes(`${nmRoot}${sep}bin`), false, sanitized);
+        if (process.platform !== "win32") {
+          const runDir = join(stateDir, "runs", "r1");
+          const workDir = join(runDir, "work");
+          const tmpDir = join(runDir, "tmp");
+          const fakeHome = join(runDir, "home");
+          for (const d of [runDir, workDir, tmpDir, fakeHome]) mkdirSync(d, { recursive: true });
+          const built = buildBwrapSandboxCommand(["/bin/bash", "-c", "tsc --version"], {
+            kind: "worker",
+            stateDir,
+            runDir,
+            workDir,
+            tmpDir,
+            fakeHome,
+            cwd: workDir,
+            bwrapPath: "/usr/bin/bwrap",
+            extraRoots: tc.extraRoots,
+            resolvedBins: tc.resolvedBins,
+          });
+          let pathVal = "";
+          for (let i = 0; i < built.command.length; i += 1) {
+            if (built.command[i] === "--setenv" && built.command[i + 1] === "PATH") {
+              pathVal = built.command[i + 2] ?? "";
+            }
+          }
+          assert.ok(pathVal.includes(realPkgBin), pathVal);
+          assert.equal(pathVal.includes(`${realPkgBin}${sep}bin`), false, pathVal);
+          assert.equal(pathVal.includes(`${nmRoot}${sep}bin`), false, pathVal);
+          assert.ok((built.env.PATH ?? "").includes(realPkgBin));
+          assert.equal((built.env.PATH ?? "").includes(`${realPkgBin}${sep}bin`), false);
+        }
+      }
+    }
+  } finally {
+    osCjs.userInfo = origUserInfo;
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("deriveToolchains short-circuits fixed system roots and rejects broad/sensitive ancestors", { skip: process.platform === "win32" }, () => {
