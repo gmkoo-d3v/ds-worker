@@ -1,10 +1,9 @@
 import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { IS_WIN32 } from "./io.mjs";
-import { buildV3SandboxCommand, bwrapStatusHasChildPid, ensureMktempShim, isOsSandboxSupportedPlatform, launchRefusal, sandboxBackendForPlatform, } from "./sandbox.mjs";
+import { buildV3SandboxCommand, ensureMktempShim, isOsSandboxSupportedPlatform, sandboxBackendForPlatform, } from "./sandbox.mjs";
 import { MAX_HANDS_REQ_BYTES, MAX_TOOL_OUTPUT_BYTES, truncateUtf8 } from "./tools.mjs";
 import { resolveBuiltModule, trustedRunnerFiles, getCachedToolchains, buildNonSandboxEnv, pickShortWin32SpawnCwd, } from "./hands-env.mjs";
-import { readStreamBounded, waitAndSweep } from "./hands-process.mjs";
+import { HandsCommandRunner } from "./hands-command.mjs";
 const MAX_IPC_RES_BYTES = 1024 * 1024;
 const SEARCH_TOOL_HARD_TIMEOUT_MS = 15_000;
 function fileToolCommand(ctx, toolName, useOsSandbox, isBwrap) {
@@ -94,23 +93,8 @@ export async function runFileToolInHands(ctx, toolName, args) {
     child.once("error", (err) => {
         spawnErr = err;
     });
-    if (child.pid !== undefined) {
-        ctx.leaders?.add(child.pid);
-        if (IS_WIN32)
-            ctx.leaderStarts?.set(child.pid, `floor:${spawnEpochMs}`);
-    }
-    const fd3 = child.stdio[3];
-    const fd4 = isBwrap ? child.stdio[4] : null;
-    const fd3Read = fd3 ? readStreamBounded(fd3, MAX_IPC_RES_BYTES) : null;
-    const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
-    const stderrRead = child.stderr ? readStreamBounded(child.stderr, 64 * 1024) : null;
-    const streams = [];
-    if (fd3Read)
-        streams.push(fd3Read);
-    if (fd4Read)
-        streams.push(fd4Read);
-    if (stderrRead)
-        streams.push(stderrRead);
+    const runner = new HandsCommandRunner(child, ctx, { kind: "file", spawnEpochMs });
+    const { fd3Read, fd4Read, errRead: stderrRead } = runner.readIpc(isBwrap, MAX_IPC_RES_BYTES);
     if (child.stdin) {
         child.stdin.on("error", () => { });
         child.stdin.end(reqJson);
@@ -120,25 +104,8 @@ export async function runFileToolInHands(ctx, toolName, args) {
     const effectiveDeadline = ctx.deadlineMs === undefined
         ? toolDeadline
         : (toolDeadline === undefined ? ctx.deadlineMs : Math.min(ctx.deadlineMs, toolDeadline));
-    const waited = await waitAndSweep(child, {
-        deadlineMs: effectiveDeadline,
-        cancel: ctx.cancel,
-        forceFullSweep: false,
-        streams,
-        leaderStarts: ctx.leaderStarts,
-    });
-    if (IS_WIN32 && child.pid !== undefined) {
-        if (waited.sweepOk) {
-            ctx.leaders?.delete(child.pid);
-            ctx.leaderStarts?.delete(child.pid);
-        }
-        else {
-            const prev = ctx.leaderStarts?.get(child.pid);
-            if (prev !== undefined && prev.split(":").length === 2) {
-                ctx.leaderStarts?.set(child.pid, `${prev}:${Date.now()}`);
-            }
-        }
-    }
+    const waited = await runner.wait(effectiveDeadline);
+    runner.reconcileLeader(waited.sweepOk);
     const errBuf = stderrRead ? await stderrRead.done : Buffer.alloc(0);
     const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
     if (spawnErr !== null) {
@@ -151,7 +118,7 @@ export async function runFileToolInHands(ctx, toolName, args) {
         };
     }
     const refusal = useOsSandbox
-        ? launchRefusal(waited.exitCode, errBuf.toString("utf8"), process.platform, isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined)
+        ? HandsCommandRunner.refusal(waited.exitCode, errBuf.toString("utf8"), isBwrap, statusBuf.toString("utf8"))
         : null;
     if (refusal !== null) {
         return {

@@ -1,3 +1,4 @@
+import { remainingMs as timeRemaining } from "./platform/guards.mts";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -31,10 +32,7 @@ export class RepoRefusalError extends Error {
 const NO_PUSH = IS_WIN32 ? "file:////./NUL/ds-worker-copy" : "/dev/null/ds-worker-copy";
 
 function remainingMs(deadlineMs?: number): number | undefined {
-  if (deadlineMs === undefined) return undefined;
-  const left = deadlineMs - performance.now();
-  if (left <= 0) throw new DeadlineExceeded("max-runtime exceeded while preparing run");
-  return Math.max(1, Math.floor(left));
+  return timeRemaining(deadlineMs, "max-runtime exceeded while preparing run", (message) => new DeadlineExceeded(message));
 }
 
 function throwIfGitTimedOut(error: unknown, deadlineMs?: number): void {

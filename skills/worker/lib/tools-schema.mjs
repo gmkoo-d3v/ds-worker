@@ -1,3 +1,4 @@
+import { isPlainObject } from "./platform/guards.mjs";
 export const TOOL_NAMES_READER = ["read", "grep", "glob", "list"];
 export const TOOL_NAMES_WORKER = ["read", "grep", "glob", "list", "edit", "write", "bash"];
 export const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
@@ -132,9 +133,6 @@ export function getToolDefinitions(role) {
         },
     ];
     return all.filter((t) => allowed.has(t.function.name));
-}
-function isPlainObject(v) {
-    return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 export function validateToolCallArgs(role, name, rawArgs) {
     const allowed = allowedToolsForRole(role);

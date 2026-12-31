@@ -25,50 +25,91 @@ export type HandsContext = {
   redact: (s: string) => string;
 };
 
-const resolvedModuleCache = new Map<string, string>();
-const trustedFilesCache = new Map<string, string[]>();
-const toolchainCache = new Map<string, { extraRoots: string[]; resolvedBins: string[] }>();
+class HandsArtifactCache {
+  private readonly resolvedModuleCache = new Map<string, string>();
+  private readonly trustedFilesCache = new Map<string, string[]>();
+  private readonly toolchainCache = new Map<string, { extraRoots: string[]; resolvedBins: string[] }>();
+
+  private readonly derive: typeof deriveToolchains;
+
+  constructor(derive = deriveToolchains) {
+    this.derive = derive;
+  }
+
+  clear(): void {
+    this.resolvedModuleCache.clear();
+    this.trustedFilesCache.clear();
+    this.toolchainCache.clear();
+  }
+
+  resolveBuiltModule(name: string): string {
+    const cached = this.resolvedModuleCache.get(name);
+    if (cached !== undefined) return cached;
+    const candidates = [
+      `./${name}.mjs`,
+      `../skills/worker/lib/${name}.mjs`,
+      `../../../skills/worker/lib/${name}.mjs`,
+      `../../../../skills/worker/lib/${name}.mjs`,
+    ];
+    for (const rel of candidates) {
+      const p = fileURLToPath(new URL(rel, import.meta.url));
+      if (existsSync(p)) {
+        const real = realpathSync.native(p);
+        this.resolvedModuleCache.set(name, real);
+        return real;
+      }
+    }
+    return fileURLToPath(new URL(`./${name}.mjs`, import.meta.url));
+  }
+
+  trustedRunnerFiles(entry: "hands-runner" | "helper-runner"): string[] {
+    const cached = this.trustedFilesCache.get(entry);
+    if (cached !== undefined) return cached;
+    const names = entry === "hands-runner"
+      ? [
+          "hands-runner", "tools", "tools-schema", "tools-paths", "tools-fs", "tools-search", "io",
+          "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match",
+        ]
+      : [
+          "helper-runner", "capture-serial",
+          "platform/fs-retry", "platform/guards", "platform/ipc", "platform/path-match", "platform/process-probe",
+          "capture", "capture-git", "capture-ignore", "capture-diff", "capture-trees",
+          "isolated-copy", "isolated-copy-tree", "isolated-copy-git", "isolated-copy-run",
+          "io", "process-watchdog", "process-sweep", "config",
+          "config-schema", "config-secrets", "config-paths", "config-policy", "config-resolve",
+        ];
+    const files: string[] = [];
+    for (const n of names) {
+      const p = this.resolveBuiltModule(n);
+      if (existsSync(p)) files.push(p);
+    }
+    const result = [...new Set(files)];
+    this.trustedFilesCache.set(entry, result);
+    return result;
+  }
+
+  getCachedToolchains(
+    stateDir: string,
+    activeConfigPath?: string,
+    platform: NodeJS.Platform = process.platform,
+  ): { extraRoots: string[]; resolvedBins: string[] } {
+    const key = `${platform}\0${stateDir}\0${activeConfigPath ?? ""}\0${process.env.PATH ?? ""}\0${process.execPath}`;
+    const cached = this.toolchainCache.get(key);
+    if (cached !== undefined) return cached;
+    const tc = this.derive({ stateDir, activeConfigPath, platform });
+    this.toolchainCache.set(key, tc);
+    return tc;
+  }
+}
+
+const artifacts = new HandsArtifactCache();
 
 export function resolveBuiltModule(name: string): string {
-  const cached = resolvedModuleCache.get(name);
-  if (cached !== undefined) return cached;
-  const candidates = [
-    `./${name}.mjs`,
-    `../skills/worker/lib/${name}.mjs`,
-    `../../../skills/worker/lib/${name}.mjs`,
-    `../../../../skills/worker/lib/${name}.mjs`,
-  ];
-  for (const rel of candidates) {
-    const p = fileURLToPath(new URL(rel, import.meta.url));
-    if (existsSync(p)) {
-      const real = realpathSync.native(p);
-      resolvedModuleCache.set(name, real);
-      return real;
-    }
-  }
-  return fileURLToPath(new URL(`./${name}.mjs`, import.meta.url));
+  return artifacts.resolveBuiltModule(name);
 }
 
 export function trustedRunnerFiles(entry: "hands-runner" | "helper-runner"): string[] {
-  const cached = trustedFilesCache.get(entry);
-  if (cached !== undefined) return cached;
-  const names = entry === "hands-runner"
-    ? ["hands-runner", "tools", "tools-schema", "tools-paths", "tools-fs", "tools-search", "io"]
-    : [
-        "helper-runner",
-        "capture", "capture-git", "capture-ignore", "capture-diff", "capture-trees",
-        "isolated-copy", "isolated-copy-tree", "isolated-copy-git", "isolated-copy-run",
-        "io", "process-watchdog", "process-sweep", "config",
-        "config-schema", "config-secrets", "config-paths", "config-policy", "config-resolve",
-      ];
-  const files: string[] = [];
-  for (const n of names) {
-    const p = resolveBuiltModule(n);
-    if (existsSync(p)) files.push(p);
-  }
-  const result = [...new Set(files)];
-  trustedFilesCache.set(entry, result);
-  return result;
+  return artifacts.trustedRunnerFiles(entry);
 }
 
 export function getCachedToolchains(
@@ -76,12 +117,7 @@ export function getCachedToolchains(
   activeConfigPath?: string,
   platform: NodeJS.Platform = process.platform,
 ): { extraRoots: string[]; resolvedBins: string[] } {
-  const key = `${platform}\0${stateDir}\0${activeConfigPath ?? ""}\0${process.env.PATH ?? ""}\0${process.execPath}`;
-  const cached = toolchainCache.get(key);
-  if (cached !== undefined) return cached;
-  const tc = deriveToolchains({ stateDir, activeConfigPath, platform });
-  toolchainCache.set(key, tc);
-  return tc;
+  return artifacts.getCachedToolchains(stateDir, activeConfigPath, platform);
 }
 
 export function buildNonSandboxEnv(ctx: HandsContext): Record<string, string> {

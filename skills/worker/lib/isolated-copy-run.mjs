@@ -49,39 +49,30 @@ export function stateChild(stateDir, name, create = false) {
 export function allocateRunPath(stateDir) {
     return join(realpathSync.native(stateChild(stateDir, "runs", true)), `${runStamp()}-worker`);
 }
-export function prepareRunInto(run, stateDir, dir, protectedExtra = [], deadlineMs) {
-    checkDeadline(deadlineMs);
-    const source = realpathSync.native(dir);
-    const top = sourceTop(source, deadlineMs);
-    const target = top ?? source;
-    if (writerRefusal(target))
-        throw new Error(`${target}, the folder it would copy, is the home folder or above it`);
-    if (overlapsPi(target))
-        throw new Error(`${target}, the folder it would copy, overlaps ~/.pi`);
-    const targetCan = canonicalPath(target);
-    if (pathsOverlap(targetCan, canonicalPath(stateDir)))
-        throw new Error(`${target}, the folder it would copy, overlaps DS_STATE_DIR (${stateDir})`);
-    for (const prot of protectedExtra) {
-        if (pathsOverlap(targetCan, canonicalPath(prot)))
-            throw new Error(`${target}, the folder it would copy, overlaps protected path (${prot})`);
+const workspaceOps = {
+    copyTree, scanTree, removeRun, sourceTop, workGit, userExclude, mustGit, moveDirCrossDevice,
+    pathsOverlap, canonicalPath, overlapsPi,
+};
+class IsolatedWorkspace {
+    run;
+    stateDir;
+    ops;
+    constructor(run, stateDir, ops = workspaceOps) {
+        this.run = run;
+        this.stateDir = stateDir;
+        this.ops = ops;
     }
-    const prefix = relative(target, source);
-    mkdirSync(run, { mode: 0o700 });
-    try {
-        chmodSync(run, 0o700);
-        const base = join(run, "base");
-        const work = join(run, "work");
-        const excluded = copyTree(target, base, [realpathSync.native(stateDir)], deadlineMs);
-        copyTree(base, work, [], deadlineMs);
-        for (const name of ["tmp", "home"])
-            mkdirSync(join(run, name), { mode: 0o700 });
-        const privGit = join(run, "private.git");
+    cleanup() {
+        this.ops.removeRun(this.run);
+    }
+    initializeGit(deadlineMs) {
+        const privGit = join(this.run, "private.git");
         if (IS_WIN32 && privGit.length >= 200) {
             const tmpPriv = mkdtempSync(join(tmpdir(), "ds-priv-"));
             try {
                 const stagedPriv = join(tmpPriv, "private.git");
-                mustGit(stagedPriv, ["init", "-q", "--bare"], deadlineMs);
-                moveDirCrossDevice(stagedPriv, privGit);
+                this.ops.mustGit(stagedPriv, ["init", "-q", "--bare"], deadlineMs);
+                this.ops.moveDirCrossDevice(stagedPriv, privGit);
             }
             finally {
                 try {
@@ -91,22 +82,55 @@ export function prepareRunInto(run, stateDir, dir, protectedExtra = [], deadline
             }
         }
         else {
-            mustGit(privGit, ["init", "-q", "--bare"], deadlineMs);
+            this.ops.mustGit(privGit, ["init", "-q", "--bare"], deadlineMs);
         }
-        if (top !== null) {
-            mkdirSync(join(run, "private.git", "info"), { recursive: true });
-            writeFileSync(join(run, "private.git", "info", "exclude"), userExclude(target, deadlineMs), { mode: 0o600 });
-            workGit(target, run, work, deadlineMs);
+    }
+    prepare(dir, protectedExtra, deadlineMs) {
+        const { run, stateDir } = this;
+        checkDeadline(deadlineMs);
+        const source = realpathSync.native(dir);
+        const top = this.ops.sourceTop(source, deadlineMs);
+        const target = top ?? source;
+        if (writerRefusal(target))
+            throw new Error(`${target}, the folder it would copy, is the home folder or above it`);
+        if (this.ops.overlapsPi(target))
+            throw new Error(`${target}, the folder it would copy, overlaps ~/.pi`);
+        const targetCan = this.ops.canonicalPath(target);
+        if (this.ops.pathsOverlap(targetCan, this.ops.canonicalPath(stateDir)))
+            throw new Error(`${target}, the folder it would copy, overlaps DS_STATE_DIR (${stateDir})`);
+        for (const prot of protectedExtra) {
+            if (this.ops.pathsOverlap(targetCan, this.ops.canonicalPath(prot)))
+                throw new Error(`${target}, the folder it would copy, overlaps protected path (${prot})`);
         }
-        const cwd = join(work, prefix);
-        if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
-            throw new Error(`${prefix} was not copied`);
-        return { run, work, cwd, base, before: scanTree(work, [], deadlineMs).scan, excluded, target, prefix, ignoreRules: top !== null };
+        const prefix = relative(target, source);
+        mkdirSync(run, { mode: 0o700 });
+        try {
+            chmodSync(run, 0o700);
+            const base = join(run, "base");
+            const work = join(run, "work");
+            const excluded = this.ops.copyTree(target, base, [realpathSync.native(stateDir)], deadlineMs);
+            this.ops.copyTree(base, work, [], deadlineMs);
+            for (const name of ["tmp", "home"])
+                mkdirSync(join(run, name), { mode: 0o700 });
+            this.initializeGit(deadlineMs);
+            if (top !== null) {
+                mkdirSync(join(run, "private.git", "info"), { recursive: true });
+                writeFileSync(join(run, "private.git", "info", "exclude"), this.ops.userExclude(target, deadlineMs), { mode: 0o600 });
+                this.ops.workGit(target, run, work, deadlineMs);
+            }
+            const cwd = join(work, prefix);
+            if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+                throw new Error(`${prefix} was not copied`);
+            return { run, work, cwd, base, before: this.ops.scanTree(work, [], deadlineMs).scan, excluded, target, prefix, ignoreRules: top !== null };
+        }
+        catch (error) {
+            this.cleanup();
+            throw error;
+        }
     }
-    catch (error) {
-        removeRun(run);
-        throw error;
-    }
+}
+export function prepareRunInto(run, stateDir, dir, protectedExtra = [], deadlineMs) {
+    return new IsolatedWorkspace(run, stateDir).prepare(dir, protectedExtra, deadlineMs);
 }
 export function prepareRun(stateDir, dir, protectedExtra = [], deadlineMs) {
     const run = allocateRunPath(stateDir);

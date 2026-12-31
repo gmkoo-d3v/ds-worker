@@ -1,5 +1,6 @@
+import { FsRetry, WIN_RENAME_BASIC_POLICY } from "./platform/fs-retry.mjs";
 import { randomBytes, createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, readlinkSync, readSync, renameSync, rmSync, writeFileSync, } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, readlinkSync, readSync, rmSync, writeFileSync, } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { IS_WIN32, absent, openNoFollowSync } from "./io.mjs";
 import { candidates, scanTree } from "./isolated-copy-tree.mjs";
@@ -99,9 +100,7 @@ function pathStatMeta(abs) {
         throw error;
     }
 }
-function sleepSyncMs(ms) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
+const retry = new FsRetry();
 function writeFileAtomic(dest, bytes, mode) {
     const dir = dirname(dest);
     const tmp = join(dir, `.${randomBytes(8).toString("hex")}.tmp`);
@@ -113,21 +112,12 @@ function writeFileAtomic(dest, bytes, mode) {
     finally {
         closeSync(fd);
     }
-    const maxAttempts = IS_WIN32 ? 3 : 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        try {
-            renameSync(tmp, dest);
-            return;
-        }
-        catch (error) {
-            const code = error?.code;
-            if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
-                sleepSyncMs(20);
-                continue;
-            }
-            rmSync(tmp, { force: true });
-            throw error;
-        }
+    try {
+        retry.rename(tmp, dest, WIN_RENAME_BASIC_POLICY);
+    }
+    catch (error) {
+        rmSync(tmp, { force: true });
+        throw error;
     }
 }
 function compareUnchangedPaths(work, base, postScan2, baseScan, changed, ignored, refused, deadlineMs) {

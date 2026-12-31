@@ -1,3 +1,4 @@
+import { escapeRegExp } from "./platform/guards.mjs";
 import { lstatSync, readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fold, foldPath } from "./io.mjs";
@@ -58,7 +59,7 @@ export function globToRegex(rawPattern) {
         if (ch === "{") {
             const close = pattern.indexOf("}", i + 1);
             if (close > i) {
-                const alts = pattern.slice(i + 1, close).split(",").map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+                const alts = pattern.slice(i + 1, close).split(",").map(escapeRegExp);
                 out += `(?:${alts.join("|")})`;
                 i = close + 1;
                 continue;
@@ -72,7 +73,7 @@ export function globToRegex(rawPattern) {
                 continue;
             }
         }
-        out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        out += escapeRegExp(ch);
         i += 1;
     }
     out += "$";

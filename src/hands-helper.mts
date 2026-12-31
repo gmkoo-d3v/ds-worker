@@ -5,16 +5,14 @@ import { configPath, sandboxPolicy } from "./config.mts";
 import { DeadlineExceeded } from "./process-watchdog.mts";
 import {
   buildV3SandboxCommand,
-  bwrapStatusHasChildPid,
   isOsSandboxSupportedPlatform,
-  launchRefusal,
   sandboxBackendForPlatform,
 } from "./sandbox.mts";
 import { capture, captureVerifyChanges, type VerifyChanges } from "./capture.mts";
 import { removeRun, type Excluded, type Scan } from "./isolated-copy.mts";
-import { deserializeCapture, serializeCapture, type SerializedCapture } from "./helper-runner.mts";
+import { deserializeCapture, serializeCapture, type SerializedCapture } from "./capture-serial.mts";
 import { type HandsContext, resolveBuiltModule, trustedRunnerFiles, getCachedToolchains } from "./hands-env.mts";
-import { type BoundedReader, readStreamBounded, waitAndSweep } from "./hands-process.mts";
+import { HandsCommandRunner } from "./hands-command.mts";
 
 const MAX_HELPER_RES_BYTES = 16 * 1024 * 1024;
 
@@ -81,12 +79,7 @@ export function removeRunInHelperSandboxSync(
   });
   if (res.error) throw res.error;
   const statusRaw = isBwrap && res.output?.[4] ? res.output[4].toString() : "";
-  const refusal = launchRefusal(
-    res.status,
-    res.stderr?.toString() ?? "",
-    process.platform,
-    isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusRaw) } : undefined,
-  );
+  const refusal = HandsCommandRunner.refusal(res.status, res.stderr?.toString() ?? "", isBwrap, statusRaw);
   if (refusal) throw new HelperLaunchRefusal(refusal);
   if (res.status !== 0 || !res.output[3]?.length) throw new Error(`remove-run helper failed (exit ${res.status ?? "?"})`);
   const reply = JSON.parse(res.output[3].toString()) as { ok: boolean; remaining?: unknown; error?: string };
@@ -132,15 +125,8 @@ export async function runHelperInSandbox<T>(
     env: { ...built.env, PWD: ctx.runDir },
   });
 
-  const fd3 = child.stdio[3] as NodeJS.ReadableStream | null;
-  const fd4 = isBwrap ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
-  const fd3Read = fd3 ? readStreamBounded(fd3, MAX_HELPER_RES_BYTES) : null;
-  const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
-  const errRead = child.stderr ? readStreamBounded(child.stderr, 64 * 1024) : null;
-  const streams: BoundedReader[] = [];
-  if (fd3Read) streams.push(fd3Read);
-  if (fd4Read) streams.push(fd4Read);
-  if (errRead) streams.push(errRead);
+  const runner = new HandsCommandRunner(child, ctx, { kind: "helper" });
+  const { fd3Read, fd4Read, errRead } = runner.readIpc(isBwrap, MAX_HELPER_RES_BYTES);
 
   if (child.stdin) {
     child.stdin.on("error", () => {});
@@ -148,21 +134,11 @@ export async function runHelperInSandbox<T>(
     child.stdin.end(JSON.stringify({ ...payload, deadlineMs: undefined, remainingMs }));
   }
 
-  const waited = await waitAndSweep(child, {
-    deadlineMs: ctx.deadlineMs,
-    cancel: ctx.cancel,
-    forceFullSweep: true,
-    streams,
-  });
+  const waited = await runner.wait(ctx.deadlineMs);
 
   const errBuf = errRead ? await errRead.done : Buffer.alloc(0);
   const statusBuf = fd4Read ? await fd4Read.done : Buffer.alloc(0);
-  const refusal = launchRefusal(
-    waited.exitCode,
-    errBuf.toString("utf8"),
-    process.platform,
-    isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined,
-  );
+  const refusal = HandsCommandRunner.refusal(waited.exitCode, errBuf.toString("utf8"), isBwrap, statusBuf.toString("utf8"));
   if (refusal !== null) throw new HelperLaunchRefusal(ctx.redact(refusal), waited.sweepOk, waited.survivors);
   if (!waited.sweepOk) {
     throw new HelperSweepError(op, waited.survivors);

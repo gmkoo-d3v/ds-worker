@@ -1,3 +1,4 @@
+import { FsRetry, WIN_RENAME_BASIC_POLICY } from "./platform/fs-retry.mts";
 import { randomBytes, createHash } from "node:crypto";
 import {
   closeSync,
@@ -8,7 +9,6 @@ import {
   lstatSync,
   readlinkSync,
   readSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -124,9 +124,7 @@ function pathStatMeta(abs: string): string {
   }
 }
 
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
+const retry = new FsRetry();
 
 function writeFileAtomic(dest: string, bytes: Buffer, mode: number): void {
   const dir = dirname(dest);
@@ -138,20 +136,11 @@ function writeFileAtomic(dest: string, bytes: Buffer, mode: number): void {
   } finally {
     closeSync(fd);
   }
-  const maxAttempts = IS_WIN32 ? 3 : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    try {
-      renameSync(tmp, dest);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
-        sleepSyncMs(20);
-        continue;
-      }
-      rmSync(tmp, { force: true });
-      throw error;
-    }
+  try {
+    retry.rename(tmp, dest, WIN_RENAME_BASIC_POLICY);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
   }
 }
 

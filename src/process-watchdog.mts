@@ -1,3 +1,4 @@
+import { waitAtMost } from "./platform/guards.mts";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
@@ -53,16 +54,6 @@ export function armDeadlineTimer(deadlineMs: number, onExpire: () => void): () =
 
 function close(fd: number): void {
   try { closeSync(fd); } catch {}
-}
-
-function waitAtMost(done: Promise<void>, ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(ms))));
-    void done.then(() => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
 }
 
 export async function runWithWatchdog(command: string[], at: At, limits: Limits, cancel: AbortSignal): Promise<WatchdogResult> {
@@ -152,7 +143,7 @@ async function watch(child: ChildProcess, outFd: number, at: At, limits: Limits,
         ? Math.min(200, Math.max(1, Math.floor(effectiveDeadlineMs - now)))
         : 200;
       const wake = new Promise<void>((resolve) => { notifyWake = resolve; });
-      await waitAtMost(wake, sleepMs);
+      await waitAtMost(wake, sleepMs, { maxMs: MAX_TIMEOUT_MS });
     }
   } catch (error) {
     failure = { error };
@@ -197,7 +188,7 @@ async function end(pid: number, exit: Exit, forced: boolean): Promise<SweepResul
     for (let i = 0; i < 30 && !exit.exited; i += 1) await sleep(100);
   }
   const result = await sweep(pid, snapshot, () => !exit.exited);
-  if (!exit.exited) await waitAtMost(exit.done, 2000);
+  if (!exit.exited) await waitAtMost(exit.done, 2000, { maxMs: MAX_TIMEOUT_MS });
   if (!exit.exited) {
     process.stderr.write(`ds-worker: process ${pid} did not report its end: check that it has stopped\n`);
     return {

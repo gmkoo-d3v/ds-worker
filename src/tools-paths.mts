@@ -1,13 +1,14 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { hasGitSegment, safeRealpathOrCanonical } from "./platform/path-match.mts";
+import { lstatSync, mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { IS_WIN32, absent, canonicalPath, fold, foldPath, isInvalidWin32Segment } from "./io.mts";
+import { IS_WIN32, absent, fold, foldPath, isInvalidWin32Segment } from "./io.mts";
 
 function normalizeWin32Seg(seg: string): string {
   return IS_WIN32 ? seg.split(":")[0]!.replace(/[. ]+$/, "") : seg;
 }
 
 export function hasGitComponent(relPath: string): boolean {
-  return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && fold(normalizeWin32Seg(seg)) === ".git");
+  return hasGitSegment(relPath, { normalizeWin32: IS_WIN32 });
 }
 
 const ALLOWED_DOTENV_TEMPLATES = new Set([
@@ -61,11 +62,7 @@ export function projectSecretBlockedMessage(displayPath: string): string {
 }
 
 export function safeRealpath(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return canonicalPath(path);
-  }
+  return safeRealpathOrCanonical(path);
 }
 
 export function relativeWithinRoot(target: string, root: string): string | null {

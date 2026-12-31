@@ -1,3 +1,4 @@
+import { ProcessProbe } from "./platform/process-probe.mjs";
 import { spawnSync } from "node:child_process";
 import { IS_WIN32 } from "./io.mjs";
 const DARWIN = String.raw `open(my $ps, "-|", "ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart=") or exit 1;
@@ -32,6 +33,7 @@ export function parseTable(text) {
     }
     return rows.length > 0 ? { rows, degraded, malformed } : null;
 }
+const probe = new ProcessProbe();
 export function killProcessTreeWin32(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid)
         return;
@@ -40,15 +42,7 @@ export function killProcessTreeWin32(pid) {
         stdio: "ignore",
         timeout: 3000,
     });
-    let stillAlive = false;
-    try {
-        process.kill(pid, 0);
-        stillAlive = true;
-    }
-    catch (error) {
-        stillAlive = error?.code === "EPERM";
-    }
-    if (stillAlive) {
+    if (probe.isAlive(pid, { maxPid: Number.MAX_SAFE_INTEGER, onlyEpermCountsAlive: true })) {
         try {
             process.kill(pid, "SIGKILL");
         }
@@ -206,8 +200,6 @@ export function snapshotOf(leader) {
     const byPid = new Map(table.rows.map((row) => [row.pid, row]));
     return new Map(targets(table.rows, leader, new Map()).map((pid) => [pid, byPid.get(pid)?.started ?? ""]));
 }
-// Recheck all detached groups in one table immediately before freezing Stage A.
-// Never signal a historical PID here. An unconfirmed group blocks capture.
 export function finalSweep(leaders, leaderStarts, timeout = LIST_TIMEOUT) {
     if (leaders.size === 0)
         return { ok: true, survivors: [] };
@@ -323,7 +315,6 @@ export async function sweep(leader, snapshot, leaderAlive) {
         }
         const table = look(round === 0 ? LIST_TIMEOUT : remaining);
         if (table?.malformed) {
-            // Never select signal targets from an incomplete listing.
             return { ok: false, survivors: round === 0 ? [leader] : killed };
         }
         if (table === null && round > 0) {
@@ -334,7 +325,6 @@ export async function sweep(leader, snapshot, leaderAlive) {
             if (!warnedList)
                 process.stderr.write("ds-worker: cannot list processes here: check that child processes have really stopped\n");
             warnedList = true;
-            // An exited leader's numeric id may already belong to an unrelated group.
             if (isAlive()) {
                 if (IS_WIN32) {
                     killProcessTreeWin32(leader);

@@ -1,3 +1,4 @@
+import { ProcessProbe } from "./platform/process-probe.mts";
 import { spawnSync } from "node:child_process";
 import { IS_WIN32 } from "./io.mts";
 
@@ -38,6 +39,8 @@ export function parseTable(text: string): Table | null {
   return rows.length > 0 ? { rows, degraded, malformed } : null;
 }
 
+const probe = new ProcessProbe();
+
 export function killProcessTreeWin32(pid: number): void {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
   spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
@@ -45,14 +48,7 @@ export function killProcessTreeWin32(pid: number): void {
     stdio: "ignore",
     timeout: 3000,
   });
-  let stillAlive = false;
-  try {
-    process.kill(pid, 0);
-    stillAlive = true;
-  } catch (error) {
-    stillAlive = (error as NodeJS.ErrnoException | null)?.code === "EPERM";
-  }
-  if (stillAlive) {
+  if (probe.isAlive(pid, { maxPid: Number.MAX_SAFE_INTEGER, onlyEpermCountsAlive: true })) {
     try { process.kill(pid, "SIGKILL"); } catch {}
   }
 }
@@ -211,8 +207,6 @@ export function snapshotOf(leader: number): Snapshot {
 
 export type SweepResult = { ok: boolean; survivors: number[] };
 
-// Recheck all detached groups in one table immediately before freezing Stage A.
-// Never signal a historical PID here. An unconfirmed group blocks capture.
 export function finalSweep(
   leaders: ReadonlySet<number>,
   leaderStarts?: ReadonlyMap<number, string>,
@@ -324,7 +318,6 @@ export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boo
     }
     const table = look(round === 0 ? LIST_TIMEOUT : remaining);
     if (table?.malformed) {
-      // Never select signal targets from an incomplete listing.
       return { ok: false, survivors: round === 0 ? [leader] : killed };
     }
     if (table === null && round > 0) {
@@ -334,7 +327,6 @@ export async function sweep(leader: number, snapshot: Snapshot, leaderAlive: boo
     if (table === null) {
       if (!warnedList) process.stderr.write("ds-worker: cannot list processes here: check that child processes have really stopped\n");
       warnedList = true;
-      // An exited leader's numeric id may already belong to an unrelated group.
       if (isAlive()) {
         if (IS_WIN32) {
           killProcessTreeWin32(leader);

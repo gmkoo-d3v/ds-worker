@@ -1,3 +1,4 @@
+import { FsRetry, sleepSyncMs, WIN_UNLINK_TREE_POLICY } from "./platform/fs-retry.mts";
 import {
   type BigIntStats,
   chmodSync,
@@ -9,7 +10,6 @@ import {
   readlinkSync,
   rmdirSync,
   symlinkSync,
-  unlinkSync,
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { IS_WIN32, absent, fold, realPath } from "./io.mts";
@@ -210,9 +210,7 @@ export function candidates(before: Scan, after: Scan): string[] {
   return out.sort((x, y) => Buffer.compare(Buffer.from(x, "utf8"), Buffer.from(y, "utf8")));
 }
 
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
+const retry = new FsRetry();
 
 const RUN_METADATA_FILES = new Set([
   "lifecycle.json",
@@ -262,26 +260,7 @@ function removeEntry(path: string | Buffer, keepRoot = false, deferMetadata = fa
   }
   if (!stat.isDirectory()) {
     if (keepRoot) return [entryName(path)];
-    try {
-      unlinkSync(path);
-      return [];
-    } catch (error) {
-      if (absent(error)) return [];
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-        try { chmodSync(path, 0o666); } catch {}
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            unlinkSync(path);
-            return [];
-          } catch (retryErr) {
-            if (absent(retryErr)) return [];
-            if (attempt < 2) sleepSyncMs(20);
-          }
-        }
-      }
-      return [entryName(path)];
-    }
+    return retry.unlinkBestEffort(path, WIN_UNLINK_TREE_POLICY) ? [] : [entryName(path)];
   }
   try { chmodSync(path, 0o700); } catch {}
   let names: Buffer[];

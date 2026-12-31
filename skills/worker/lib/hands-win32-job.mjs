@@ -131,8 +131,6 @@ const WIN32_JOB_RUNNER_CS = [
     "  }",
     "}",
 ].join("\n");
-let sessionWin32JobRunner = null;
-let sessionWin32JobRunnerExitRegistered = false;
 function verifyWin32JobRunnerCache(entry) {
     try {
         const st = lstatSync(entry.exePath);
@@ -145,73 +143,89 @@ function verifyWin32JobRunnerCache(entry) {
         return false;
     }
 }
-export function ensureWin32JobRunnerExe() {
-    if (sessionWin32JobRunner !== null) {
-        if (verifyWin32JobRunnerCache(sessionWin32JobRunner)) {
-            return { dir: sessionWin32JobRunner.dir, exePath: sessionWin32JobRunner.exePath };
-        }
-        const staleDir = sessionWin32JobRunner.dir;
-        sessionWin32JobRunner = null;
-        try {
-            rmSync(staleDir, { recursive: true, force: true });
-        }
-        catch { }
-    }
-    const winDir = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
-    const cscCandidates = [
-        join(winDir, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
-        join(winDir, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
-    ];
-    const cscExe = cscCandidates.find((p) => existsSync(p));
-    if (!cscExe) {
-        throw new Error("csc.exe not found for Win32 Job Object runner");
-    }
-    const dir = mkdtempSync(join(tmpdir(), "ds-win-job-"));
-    const csPath = join(dir, `runner-${randomBytes(8).toString("hex")}.cs`);
-    const exePath = join(dir, `runner-${randomBytes(12).toString("hex")}.exe`);
-    let compiled = false;
-    try {
-        writeFileSync(csPath, WIN32_JOB_RUNNER_CS, "utf8");
-        const res = spawnSync(cscExe, ["/nologo", "/optimize+", `/out:${exePath}`, csPath], {
+const cscCompiler = {
+    findCompiler() {
+        const winDir = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+        const cscCandidates = [
+            join(winDir, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
+            join(winDir, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
+        ];
+        return cscCandidates.find((p) => existsSync(p));
+    },
+    compile(cscExe, csPath, exePath) {
+        return spawnSync(cscExe, ["/nologo", "/optimize+", `/out:${exePath}`, csPath], {
             encoding: "utf8",
             windowsHide: true,
             timeout: 20_000,
         });
-        if (res.status !== 0 || !existsSync(exePath)) {
-            throw new Error(`csc.exe failed (${res.status}): ${(res.stderr || res.stdout || "").trim()}`);
-        }
-        const st = lstatSync(exePath);
-        if (st.isSymbolicLink() || !st.isFile() || st.size === 0) {
-            throw new Error("compiled Win32 Job Object runner failed integrity check");
-        }
-        const sha256 = createHash("sha256").update(readFileSync(exePath)).digest("hex");
-        sessionWin32JobRunner = { dir, exePath, sha256 };
-        if (!sessionWin32JobRunnerExitRegistered) {
-            sessionWin32JobRunnerExitRegistered = true;
-            process.once("exit", () => {
-                const cur = sessionWin32JobRunner;
-                sessionWin32JobRunner = null;
-                if (cur !== null) {
-                    try {
-                        rmSync(cur.dir, { recursive: true, force: true });
-                    }
-                    catch { }
-                }
-            });
-        }
-        compiled = true;
-        return { dir, exePath };
+    },
+};
+class Win32JobRunner {
+    entry = null;
+    exitRegistered = false;
+    compiler;
+    constructor(compiler = cscCompiler) {
+        this.compiler = compiler;
     }
-    finally {
-        try {
-            unlinkSync(csPath);
-        }
-        catch { }
-        if (!compiled) {
+    dispose() {
+        const current = this.entry;
+        this.entry = null;
+        if (current) {
             try {
-                rmSync(dir, { recursive: true, force: true });
+                rmSync(current.dir, { recursive: true, force: true });
             }
             catch { }
         }
     }
+    ensure() {
+        if (this.entry !== null) {
+            if (verifyWin32JobRunnerCache(this.entry)) {
+                return { dir: this.entry.dir, exePath: this.entry.exePath };
+            }
+            this.dispose();
+        }
+        const cscExe = this.compiler.findCompiler();
+        if (!cscExe) {
+            throw new Error("csc.exe not found for Win32 Job Object runner");
+        }
+        const dir = mkdtempSync(join(tmpdir(), "ds-win-job-"));
+        const csPath = join(dir, `runner-${randomBytes(8).toString("hex")}.cs`);
+        const exePath = join(dir, `runner-${randomBytes(12).toString("hex")}.exe`);
+        let compiled = false;
+        try {
+            writeFileSync(csPath, WIN32_JOB_RUNNER_CS, "utf8");
+            const res = this.compiler.compile(cscExe, csPath, exePath);
+            if (res.status !== 0 || !existsSync(exePath)) {
+                throw new Error(`csc.exe failed (${res.status}): ${(res.stderr || res.stdout || "").trim()}`);
+            }
+            const st = lstatSync(exePath);
+            if (st.isSymbolicLink() || !st.isFile() || st.size === 0) {
+                throw new Error("compiled Win32 Job Object runner failed integrity check");
+            }
+            const sha256 = createHash("sha256").update(readFileSync(exePath)).digest("hex");
+            this.entry = { dir, exePath, sha256 };
+            if (!this.exitRegistered) {
+                this.exitRegistered = true;
+                process.once("exit", () => this.dispose());
+            }
+            compiled = true;
+            return { dir, exePath };
+        }
+        finally {
+            try {
+                unlinkSync(csPath);
+            }
+            catch { }
+            if (!compiled) {
+                try {
+                    rmSync(dir, { recursive: true, force: true });
+                }
+                catch { }
+            }
+        }
+    }
+}
+const jobRunner = new Win32JobRunner();
+export function ensureWin32JobRunnerExe() {
+    return jobRunner.ensure();
 }

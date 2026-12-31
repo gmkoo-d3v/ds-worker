@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync, } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, } from "node:fs";
 import { dirname, join } from "node:path";
 import { IS_WIN32, openNoFollowSync, resolveGitBashPath } from "./io.mjs";
-import { buildV3SandboxCommand, bwrapStatusHasChildPid, ensureMktempShim, isOsSandboxSupportedPlatform, launchRefusal, sandboxBackendForPlatform, } from "./sandbox.mjs";
+import { buildV3SandboxCommand, ensureMktempShim, isOsSandboxSupportedPlatform, sandboxBackendForPlatform, } from "./sandbox.mjs";
 import { MAX_TOOL_OUTPUT_BYTES, truncateUtf8 } from "./tools.mjs";
 import { getCachedToolchains, buildNonSandboxEnv } from "./hands-env.mjs";
-import { readStreamBounded, waitAndSweep } from "./hands-process.mjs";
+import { HandsCommandRunner } from "./hands-command.mjs";
+import { writeAllSync } from "./platform/fs-retry.mjs";
 import { ensureWin32JobRunnerExe } from "./hands-win32-job.mjs";
 const MAX_BASH_LOG_READ_BYTES = 2 * 1024 * 1024;
 export function formatBashToolOutput(combined, exitCode, timedOut, interrupted) {
@@ -31,9 +32,7 @@ export function formatBashToolOutput(combined, exitCode, timedOut, interrupted) 
 function writeScript(fd, command) {
     try {
         const buf = Buffer.from(command, "utf8");
-        let off = 0;
-        while (off < buf.length)
-            off += writeSync(fd, buf, off, buf.length - off);
+        writeAllSync(fd, buf);
     }
     finally {
         closeSync(fd);
@@ -222,37 +221,19 @@ export async function runBashInHands(ctx, command, opts = {}) {
     if ("ok" in start)
         return start;
     const { child, winJobStatusPath, spawnEpochMs } = start;
-    if (child.pid !== undefined) {
-        ctx.leaders?.add(child.pid);
-        if (IS_WIN32)
-            ctx.leaderStarts?.set(child.pid, `floor:${spawnEpochMs}`);
-    }
+    const runner = new HandsCommandRunner(child, ctx, { kind: "bash", spawnEpochMs });
     let effectiveDeadline = ctx.deadlineMs;
     if (opts.timeoutSec !== undefined && opts.timeoutSec > 0) {
         const toolDeadline = performance.now() + opts.timeoutSec * 1000;
         effectiveDeadline = effectiveDeadline === undefined ? toolDeadline : Math.min(effectiveDeadline, toolDeadline);
     }
-    const outRead = child.stdout ? readStreamBounded(child.stdout, MAX_BASH_LOG_READ_BYTES) : null;
-    const errRead = child.stderr ? readStreamBounded(child.stderr, MAX_BASH_LOG_READ_BYTES) : null;
-    const fd4 = isBwrap ? child.stdio[4] : null;
-    const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
-    const streams = [];
-    if (outRead)
-        streams.push(outRead);
-    if (errRead)
-        streams.push(errRead);
-    if (fd4Read)
-        streams.push(fd4Read);
+    const outRead = runner.read(child.stdout, MAX_BASH_LOG_READ_BYTES);
+    const errRead = runner.read(child.stderr, MAX_BASH_LOG_READ_BYTES);
+    const fd4Read = runner.readStatus(isBwrap);
     let waited;
     let winJobStatus = null;
     try {
-        waited = await waitAndSweep(child, {
-            deadlineMs: effectiveDeadline,
-            cancel: ctx.cancel,
-            forceFullSweep: true,
-            streams,
-            leaderStarts: ctx.leaderStarts,
-        });
+        waited = await runner.wait(effectiveDeadline);
         if (IS_WIN32 && winJobStatusPath !== null && existsSync(winJobStatusPath)) {
             try {
                 winJobStatus = JSON.parse(readFileSync(winJobStatusPath, "utf8"));
@@ -282,13 +263,10 @@ export async function runBashInHands(ctx, command, opts = {}) {
     const combinedWithRawCode = IS_WIN32 && rawCode !== code
         ? `${combined}${combined === "" || combined.endsWith("\n") ? "" : "\n"}[win32_raw_exit_code: ${rawCode}]`
         : combined;
-    const refused = useOsSandbox && launchRefusal(waited.exitCode, rawErr, process.platform, isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined) !== null;
+    const refused = useOsSandbox && HandsCommandRunner.refusal(waited.exitCode, rawErr, isBwrap, statusBuf.toString("utf8")) !== null;
     const output = formatBashToolOutput(combinedWithRawCode, code, waited.timedOut, waited.interrupted);
     if (IS_WIN32 && winJobStatus !== null && typeof winJobStatus.spawnError === "number" && winJobStatus.spawnError !== 0 && combined === "") {
-        if (IS_WIN32 && child.pid !== undefined) {
-            ctx.leaders?.delete(child.pid);
-            ctx.leaderStarts?.delete(child.pid);
-        }
+        runner.reconcileLeader(true);
         return {
             ok: false,
             exitCode: 127,
@@ -299,7 +277,7 @@ export async function runBashInHands(ctx, command, opts = {}) {
             interrupted: false,
         };
     }
-    const { sweepOk, survivors } = reconcileBashSweep(ctx, child, waited, winJobStatus);
+    const { sweepOk, survivors } = reconcileBashSweep(runner, waited, winJobStatus);
     return {
         ok: !waited.interrupted && !waited.timedOut && code === 0,
         exitCode: code,
@@ -313,7 +291,8 @@ export async function runBashInHands(ctx, command, opts = {}) {
         stderrPath: opts.stderrLogPath,
     };
 }
-function reconcileBashSweep(ctx, child, waited, winJobStatus) {
+function reconcileBashSweep(runner, waited, winJobStatus) {
+    const { child } = runner;
     let finalSweepOk = waited.sweepOk;
     let finalSurvivors = waited.survivors;
     if (IS_WIN32 && !waited.timedOut && !waited.interrupted) {
@@ -333,17 +312,6 @@ function reconcileBashSweep(ctx, child, waited, winJobStatus) {
     if (!finalSweepOk && finalSurvivors.length === 0) {
         finalSurvivors = [child.pid !== undefined && child.pid > 0 ? child.pid : process.pid];
     }
-    if (IS_WIN32 && child.pid !== undefined) {
-        if (finalSweepOk && (waited.timedOut || waited.interrupted || winJobStatus?.sweepOk === true)) {
-            ctx.leaders?.delete(child.pid);
-            ctx.leaderStarts?.delete(child.pid);
-        }
-        else {
-            const prev = ctx.leaderStarts?.get(child.pid);
-            if (prev !== undefined && prev.split(":").length === 2) {
-                ctx.leaderStarts?.set(child.pid, `${prev}:${Date.now()}`);
-            }
-        }
-    }
+    runner.reconcileLeader(finalSweepOk && (waited.timedOut || waited.interrupted || winJobStatus?.sweepOk === true));
     return { sweepOk: finalSweepOk, survivors: finalSurvivors };
 }

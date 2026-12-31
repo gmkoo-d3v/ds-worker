@@ -1,3 +1,4 @@
+import { FsRetry, WIN_RENAME_BASIC_POLICY, writeAllSync } from "./platform/fs-retry.mts";
 import {
   closeSync,
   constants,
@@ -5,9 +6,7 @@ import {
   fstatSync,
   lstatSync,
   readSync,
-  renameSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { IS_WIN32, absent, openNoFollowSync } from "./io.mts";
@@ -67,9 +66,7 @@ export function isBinaryBuffer(buf: Buffer): boolean {
   return false;
 }
 
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
+const retry = new FsRetry();
 
 function atomicWriteFile(abs: string, data: Buffer, mode: number): void {
   const dir = dirname(abs);
@@ -86,10 +83,7 @@ function atomicWriteFile(abs: string, data: Buffer, mode: number): void {
   }
   if (fd < 0) throw new Error("failed to create unique temp file");
   try {
-    let off = 0;
-    while (off < data.length) {
-      off += writeSync(fd, data, off, data.length - off);
-    }
+    writeAllSync(fd, data);
     if (!IS_WIN32) fchmodSync(fd, mode);
   } catch (error) {
     closeSync(fd);
@@ -97,20 +91,11 @@ function atomicWriteFile(abs: string, data: Buffer, mode: number): void {
     throw error;
   }
   closeSync(fd);
-  const maxAttempts = IS_WIN32 ? 3 : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    try {
-      renameSync(tmp, abs);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
-        sleepSyncMs(20);
-        continue;
-      }
-      try { unlinkSync(tmp); } catch {}
-      throw error;
-    }
+  try {
+    retry.rename(tmp, abs, WIN_RENAME_BASIC_POLICY);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch {}
+    throw error;
   }
 }
 

@@ -1,3 +1,4 @@
+import { isPlainObject } from "./platform/guards.mts";
 import type { V3Role } from "./config.mts";
 import type { ToolDefinition } from "./http-client.mts";
 
@@ -137,10 +138,6 @@ export function getToolDefinitions(role: V3Role): ToolDefinition[] {
     },
   ];
   return all.filter((t) => allowed.has(t.function.name));
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
 export function validateToolCallArgs(

@@ -1,4 +1,5 @@
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, readSync, renameSync, unlinkSync, writeSync, } from "node:fs";
+import { FsRetry, WIN_RENAME_BASIC_POLICY, writeAllSync } from "./platform/fs-retry.mjs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, readSync, unlinkSync, } from "node:fs";
 import { dirname, join } from "node:path";
 import { IS_WIN32, absent, openNoFollowSync } from "./io.mjs";
 import { MAX_WRITE_BYTES, truncateUtf8 } from "./tools-schema.mjs";
@@ -53,9 +54,7 @@ export function isBinaryBuffer(buf) {
     }
     return false;
 }
-function sleepSyncMs(ms) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
+const retry = new FsRetry();
 function atomicWriteFile(abs, data, mode) {
     const dir = dirname(abs);
     let tmp = "";
@@ -74,10 +73,7 @@ function atomicWriteFile(abs, data, mode) {
     if (fd < 0)
         throw new Error("failed to create unique temp file");
     try {
-        let off = 0;
-        while (off < data.length) {
-            off += writeSync(fd, data, off, data.length - off);
-        }
+        writeAllSync(fd, data);
         if (!IS_WIN32)
             fchmodSync(fd, mode);
     }
@@ -90,24 +86,15 @@ function atomicWriteFile(abs, data, mode) {
         throw error;
     }
     closeSync(fd);
-    const maxAttempts = IS_WIN32 ? 3 : 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+        retry.rename(tmp, abs, WIN_RENAME_BASIC_POLICY);
+    }
+    catch (error) {
         try {
-            renameSync(tmp, abs);
-            return;
+            unlinkSync(tmp);
         }
-        catch (error) {
-            const code = error?.code;
-            if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY")) {
-                sleepSyncMs(20);
-                continue;
-            }
-            try {
-                unlinkSync(tmp);
-            }
-            catch { }
-            throw error;
-        }
+        catch { }
+        throw error;
     }
 }
 export function splitFileLines(text) {

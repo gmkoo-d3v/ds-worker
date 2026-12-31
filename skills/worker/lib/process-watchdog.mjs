@@ -1,3 +1,4 @@
+import { waitAtMost } from "./platform/guards.mjs";
 import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, fstatSync, openSync } from "node:fs";
 import { constants } from "node:os";
@@ -49,15 +50,6 @@ function close(fd) {
         closeSync(fd);
     }
     catch { }
-}
-function waitAtMost(done, ms) {
-    return new Promise((resolve) => {
-        const timer = setTimeout(resolve, Math.min(MAX_TIMEOUT_MS, Math.max(1, Math.floor(ms))));
-        void done.then(() => {
-            clearTimeout(timer);
-            resolve();
-        });
-    });
 }
 export async function runWithWatchdog(command, at, limits, cancel) {
     if (limits.deadlineMs !== undefined && performance.now() >= limits.deadlineMs) {
@@ -159,7 +151,7 @@ async function watch(child, outFd, at, limits, cancel) {
                 ? Math.min(200, Math.max(1, Math.floor(effectiveDeadlineMs - now)))
                 : 200;
             const wake = new Promise((resolve) => { notifyWake = resolve; });
-            await waitAtMost(wake, sleepMs);
+            await waitAtMost(wake, sleepMs, { maxMs: MAX_TIMEOUT_MS });
         }
     }
     catch (error) {
@@ -216,7 +208,7 @@ async function end(pid, exit, forced) {
     }
     const result = await sweep(pid, snapshot, () => !exit.exited);
     if (!exit.exited)
-        await waitAtMost(exit.done, 2000);
+        await waitAtMost(exit.done, 2000, { maxMs: MAX_TIMEOUT_MS });
     if (!exit.exited) {
         process.stderr.write(`ds-worker: process ${pid} did not report its end: check that it has stopped\n`);
         return {

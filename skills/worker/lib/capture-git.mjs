@@ -1,3 +1,4 @@
+import { remainingMs as timeRemaining } from "./platform/guards.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -98,10 +99,5 @@ export function must(gitDir, args, opts = {}) {
     return r.stdout;
 }
 export function remainingMs(deadlineMs) {
-    if (deadlineMs === undefined)
-        return undefined;
-    const left = deadlineMs - performance.now();
-    if (left <= 0)
-        throw new DeadlineExceeded("max-runtime exceeded during capture");
-    return Math.max(1, Math.floor(left));
+    return timeRemaining(deadlineMs, "max-runtime exceeded during capture", (message) => new DeadlineExceeded(message));
 }

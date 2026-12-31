@@ -1,9 +1,11 @@
-import { closeSync, readSync, realpathSync, writeSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { readBoundedFd, writeReply as writeIpcReply } from "./platform/ipc.mts";
 import { join } from "node:path";
 import { DeadlineExceeded } from "./process-watchdog.mts";
 import { fileURLToPath } from "node:url";
 import { capture, captureVerifyChanges } from "./capture.mts";
-import type { Capture, VerifyChanges } from "./capture.mts";
+import type { VerifyChanges } from "./capture.mts";
+import { type SerializedCapture, serializeCapture, deserializeCapture } from "./capture-serial.mts";
 import { foldPath } from "./io.mts";
 import { removeRun } from "./isolated-copy.mts";
 import type { Excluded, Scan } from "./isolated-copy.mts";
@@ -33,79 +35,10 @@ type RemoveRunReq = {
   scope?: "contents" | "copies";
 };
 
-export type SerializedCapture = {
-  changed: string[];
-  excluded: Excluded[];
-  postExcluded: Excluded[];
-  postExcludedMeta: Array<[string, string]>;
-  refusedMeta: Array<[string, string]>;
-  flagged: string[];
-  ignored: string[];
-  patch: string;
-  sha256: string;
-  baseTree: string;
-  workTree: string;
-  postScan: Array<[string, string]>;
-};
-
-export function serializeCapture(c: Capture): SerializedCapture {
-  return {
-    changed: c.changed,
-    excluded: c.excluded,
-    postExcluded: c.postExcluded,
-    postExcludedMeta: [...c.postExcludedMeta.entries()],
-    refusedMeta: [...c.refusedMeta.entries()],
-    flagged: c.flagged,
-    ignored: c.ignored,
-    patch: c.patch,
-    sha256: c.sha256,
-    baseTree: c.baseTree,
-    workTree: c.workTree,
-    postScan: [...c.postScan.entries()],
-  };
-}
-
-export function deserializeCapture(s: SerializedCapture): Capture {
-  return {
-    changed: s.changed,
-    excluded: s.excluded,
-    postExcluded: s.postExcluded,
-    postExcludedMeta: new Map(s.postExcludedMeta),
-    refusedMeta: new Map(s.refusedMeta),
-    flagged: s.flagged,
-    ignored: s.ignored,
-    patch: s.patch,
-    sha256: s.sha256,
-    baseTree: s.baseTree,
-    workTree: s.workTree,
-    postScan: new Map(s.postScan),
-  };
-}
-
-function readBoundedFd(fd: number, maxBytes: number): string {
-  const parts: Buffer[] = [];
-  const chunk = Buffer.alloc(64 * 1024);
-  let total = 0;
-  while (total <= maxBytes) {
-    const n = readSync(fd, chunk, 0, Math.min(chunk.length, maxBytes + 1 - total), null);
-    if (n === 0) break;
-    parts.push(Buffer.from(chunk.subarray(0, n)));
-    total += n;
-  }
-  if (total > maxBytes) throw new Error("helper request exceeds 16 MiB limit");
-  return Buffer.concat(parts).toString("utf8");
-}
+export { type SerializedCapture, serializeCapture, deserializeCapture };
 
 function writeReply(payload: Record<string, unknown>): void {
-  const buf = Buffer.from(JSON.stringify(payload), "utf8");
-  if (buf.length > MAX_RES_BYTES) {
-    throw new Error("helper response exceeds 16 MiB limit");
-  }
-  let off = 0;
-  while (off < buf.length) {
-    off += writeSync(3, buf, off, buf.length - off);
-  }
-  closeSync(3);
+  writeIpcReply(3, payload, { maxBytes: MAX_RES_BYTES, overflow: "throw" });
 }
 
 function childDeadlineMs(remainingMs?: number): number | undefined {
@@ -127,7 +60,7 @@ function isEntrypoint(): boolean {
 if (isEntrypoint()) {
   try {
     const op = process.argv[2] ?? "";
-    const reqText = readBoundedFd(0, MAX_REQ_BYTES);
+    const reqText = readBoundedFd(0, { maxBytes: MAX_REQ_BYTES, limitError: "helper request exceeds 16 MiB limit" });
     if (op === "capture-a") {
       const req = JSON.parse(reqText) as CaptureAReq;
       const deadline = childDeadlineMs(req.remainingMs);
@@ -145,8 +78,6 @@ if (isEntrypoint()) {
       let remaining = req.scope === "copies"
         ? ["base", "work"].flatMap((name) => removeRun(join(req.target, name)))
         : removeRun(req.target, req.scope === "contents");
-      // A concurrent rename can leave entries behind the directory scan.
-      // Re-scan once inside this helper, then report any persistent leftovers.
       if (req.scope !== "copies" && remaining.length > 0) {
         remaining = removeRun(req.target, req.scope === "contents");
       }

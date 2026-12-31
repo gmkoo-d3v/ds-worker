@@ -1,11 +1,12 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { hasGitSegment, safeRealpathOrCanonical } from "./platform/path-match.mjs";
+import { lstatSync, mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { IS_WIN32, absent, canonicalPath, fold, foldPath, isInvalidWin32Segment } from "./io.mjs";
+import { IS_WIN32, absent, fold, foldPath, isInvalidWin32Segment } from "./io.mjs";
 function normalizeWin32Seg(seg) {
     return IS_WIN32 ? seg.split(":")[0].replace(/[. ]+$/, "") : seg;
 }
 export function hasGitComponent(relPath) {
-    return relPath.split(IS_WIN32 ? /[\\/]/ : "/").some((seg) => seg !== "" && fold(normalizeWin32Seg(seg)) === ".git");
+    return hasGitSegment(relPath, { normalizeWin32: IS_WIN32 });
 }
 const ALLOWED_DOTENV_TEMPLATES = new Set([
     ".env.example",
@@ -56,12 +57,7 @@ export function projectSecretBlockedMessage(displayPath) {
     return `access to project secret file '${displayPath}' is blocked (pass --allow-dotenv or set DS_ALLOW_DOTENV=1 to opt in)`;
 }
 export function safeRealpath(path) {
-    try {
-        return realpathSync.native(path);
-    }
-    catch {
-        return canonicalPath(path);
-    }
+    return safeRealpathOrCanonical(path);
 }
 export function relativeWithinRoot(target, root) {
     const tRoot = parse(target).root;

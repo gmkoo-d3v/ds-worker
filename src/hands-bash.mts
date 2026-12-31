@@ -9,21 +9,20 @@ import {
   readFileSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { IS_WIN32, openNoFollowSync, resolveGitBashPath } from "./io.mts";
 import {
   buildV3SandboxCommand,
-  bwrapStatusHasChildPid,
   ensureMktempShim,
   isOsSandboxSupportedPlatform,
-  launchRefusal,
   sandboxBackendForPlatform,
 } from "./sandbox.mts";
 import { MAX_TOOL_OUTPUT_BYTES, truncateUtf8 } from "./tools.mts";
 import { type HandsContext, getCachedToolchains, buildNonSandboxEnv } from "./hands-env.mts";
-import { type BoundedReader, readStreamBounded, type WaitResult, waitAndSweep } from "./hands-process.mts";
+import { HandsCommandRunner } from "./hands-command.mts";
+import type { WaitResult } from "./hands-process.mts";
+import { writeAllSync } from "./platform/fs-retry.mts";
 import { ensureWin32JobRunnerExe } from "./hands-win32-job.mts";
 
 const MAX_BASH_LOG_READ_BYTES = 2 * 1024 * 1024;
@@ -84,8 +83,7 @@ type BashStart = {
 function writeScript(fd: number, command: string): void {
   try {
     const buf = Buffer.from(command, "utf8");
-    let off = 0;
-    while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+    writeAllSync(fd, buf);
   } finally {
     closeSync(fd);
   }
@@ -282,35 +280,21 @@ export async function runBashInHands(
   if ("ok" in start) return start;
   const { child, winJobStatusPath, spawnEpochMs } = start;
 
-  if (child.pid !== undefined) {
-    ctx.leaders?.add(child.pid);
-    if (IS_WIN32) ctx.leaderStarts?.set(child.pid, `floor:${spawnEpochMs}`);
-  }
+  const runner = new HandsCommandRunner(child, ctx, { kind: "bash", spawnEpochMs });
   let effectiveDeadline = ctx.deadlineMs;
   if (opts.timeoutSec !== undefined && opts.timeoutSec > 0) {
     const toolDeadline = performance.now() + opts.timeoutSec * 1000;
     effectiveDeadline = effectiveDeadline === undefined ? toolDeadline : Math.min(effectiveDeadline, toolDeadline);
   }
 
-  const outRead = child.stdout ? readStreamBounded(child.stdout, MAX_BASH_LOG_READ_BYTES) : null;
-  const errRead = child.stderr ? readStreamBounded(child.stderr, MAX_BASH_LOG_READ_BYTES) : null;
-  const fd4 = isBwrap ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
-  const fd4Read = fd4 ? readStreamBounded(fd4, 16 * 1024) : null;
-  const streams: BoundedReader[] = [];
-  if (outRead) streams.push(outRead);
-  if (errRead) streams.push(errRead);
-  if (fd4Read) streams.push(fd4Read);
+  const outRead = runner.read(child.stdout, MAX_BASH_LOG_READ_BYTES);
+  const errRead = runner.read(child.stderr, MAX_BASH_LOG_READ_BYTES);
+  const fd4Read = runner.readStatus(isBwrap);
 
   let waited: WaitResult;
   let winJobStatus: WinJobStatus | null = null;
   try {
-    waited = await waitAndSweep(child, {
-      deadlineMs: effectiveDeadline,
-      cancel: ctx.cancel,
-      forceFullSweep: true,
-      streams,
-      leaderStarts: ctx.leaderStarts,
-    });
+    waited = await runner.wait(effectiveDeadline);
     if (IS_WIN32 && winJobStatusPath !== null && existsSync(winJobStatusPath)) {
       try {
         winJobStatus = JSON.parse(readFileSync(winJobStatusPath, "utf8")) as WinJobStatus;
@@ -332,19 +316,11 @@ export async function runBashInHands(
   const combinedWithRawCode = IS_WIN32 && rawCode !== code
     ? `${combined}${combined === "" || combined.endsWith("\n") ? "" : "\n"}[win32_raw_exit_code: ${rawCode}]`
     : combined;
-  const refused = useOsSandbox && launchRefusal(
-    waited.exitCode,
-    rawErr,
-    process.platform,
-    isBwrap ? { bwrapChildStarted: bwrapStatusHasChildPid(statusBuf.toString("utf8")) } : undefined,
-  ) !== null;
+  const refused = useOsSandbox && HandsCommandRunner.refusal(waited.exitCode, rawErr, isBwrap, statusBuf.toString("utf8")) !== null;
   const output = formatBashToolOutput(combinedWithRawCode, code, waited.timedOut, waited.interrupted);
 
   if (IS_WIN32 && winJobStatus !== null && typeof winJobStatus.spawnError === "number" && winJobStatus.spawnError !== 0 && combined === "") {
-    if (IS_WIN32 && child.pid !== undefined) {
-      ctx.leaders?.delete(child.pid);
-      ctx.leaderStarts?.delete(child.pid);
-    }
+    runner.reconcileLeader(true);
     return {
       ok: false,
       exitCode: 127,
@@ -355,7 +331,7 @@ export async function runBashInHands(
       interrupted: false,
     };
   }
-  const { sweepOk, survivors } = reconcileBashSweep(ctx, child, waited, winJobStatus);
+  const { sweepOk, survivors } = reconcileBashSweep(runner, waited, winJobStatus);
   return {
     ok: !waited.interrupted && !waited.timedOut && code === 0,
     exitCode: code,
@@ -371,11 +347,11 @@ export async function runBashInHands(
 }
 
 function reconcileBashSweep(
-  ctx: HandsContext,
-  child: ChildProcess,
+  runner: HandsCommandRunner,
   waited: WaitResult,
   winJobStatus: WinJobStatus | null,
 ): { sweepOk: boolean; survivors: number[] } {
+  const { child } = runner;
   let finalSweepOk = waited.sweepOk;
   let finalSurvivors = waited.survivors;
   if (IS_WIN32 && !waited.timedOut && !waited.interrupted) {
@@ -394,17 +370,7 @@ function reconcileBashSweep(
   if (!finalSweepOk && finalSurvivors.length === 0) {
     finalSurvivors = [child.pid !== undefined && child.pid > 0 ? child.pid : process.pid];
   }
-  if (IS_WIN32 && child.pid !== undefined) {
-    if (finalSweepOk && (waited.timedOut || waited.interrupted || winJobStatus?.sweepOk === true)) {
-      ctx.leaders?.delete(child.pid);
-      ctx.leaderStarts?.delete(child.pid);
-    } else {
-      const prev = ctx.leaderStarts?.get(child.pid);
-      if (prev !== undefined && prev.split(":").length === 2) {
-        ctx.leaderStarts?.set(child.pid, `${prev}:${Date.now()}`);
-      }
-    }
-  }
+  runner.reconcileLeader(finalSweepOk && (waited.timedOut || waited.interrupted || winJobStatus?.sweepOk === true));
 
   return { sweepOk: finalSweepOk, survivors: finalSurvivors };
 }

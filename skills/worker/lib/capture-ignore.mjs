@@ -1,3 +1,4 @@
+import { hasGitSegment } from "./platform/path-match.mjs";
 import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,7 +39,7 @@ export function linkRisk(path, target) {
     const validUtf8 = Buffer.from(text, "utf8").equals(target);
     const rawParts = text.split(/[\\/]/);
     const normSeg = (part, idx) => (idx === 0 ? part.replace(/^[A-Za-z]:/, "") : part).split(":")[0].replace(/[. ]+$/, "");
-    if (rawParts.some((part, idx) => fold(normSeg(part, idx)) === ".git"))
+    if (hasGitSegment(text, { sep: "both", normalizeWin32: true, stripLeadingDrive: true }))
         return "refuse";
     if (!validUtf8
         || text.startsWith("/")
