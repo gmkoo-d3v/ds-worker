@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { alive, isProcessAliveNonZombie, readLifecycle } from "./apply.mjs";
-import { readProcessInfo } from "./detach-process.mjs";
+import { readProcessInfo } from "./process-info.mjs";
 import { IS_WIN32, absent, realPath } from "./io.mjs";
 import { readDetachedSummary, readResultSummary } from "./gc-metadata.mjs";
 import { lockBusyMessage } from "./gc-locks.mjs";

@@ -1,3 +1,5 @@
+import { toWin32LongPath } from "./platform/path-match.mjs";
+import { MAX_PID, aliveFailClosed as alive } from "./platform/process-probe.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync, } from "node:fs";
@@ -7,15 +9,6 @@ import { removeRun, stateChild } from "./isolated-copy.mjs";
 import { Refused, text, readFdBounded, sleepSyncMs } from "./apply-common.mjs";
 const LOCK_PID_MAX_BYTES = 4096;
 export class LockHeldError extends Refused {
-}
-function toWin32LongPath(p) {
-    if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\"))
-        return p;
-    if (p.startsWith("\\\\"))
-        return `\\\\?\\UNC\\${p.slice(2)}`;
-    if (p.length >= 3 && p[1] === ":" && p[2] === "\\")
-        return `\\\\?\\${p}`;
-    return p;
 }
 const WIN32_OBS_NAME_RE = /^\.obs-[a-f0-9]{64}(?:\.break)?-[1-9]\d*-[a-f0-9]+$/;
 function openWin32Observer(at) {
@@ -48,7 +41,6 @@ function cleanWin32Observer(obs, warnings) {
         closeSync(obs.fd);
     }
     catch { }
-    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
     const obsLong = toWin32LongPath(obs.path);
     let lastErr = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -62,7 +54,7 @@ function cleanWin32Observer(obs, warnings) {
             lastErr = error;
             const code = error?.code;
             if (attempt + 1 < 5 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
-                Atomics.wait(sleepBuf, 0, 0, 20);
+                sleepSyncMs(20);
                 continue;
             }
             break;
@@ -101,7 +93,6 @@ function notifyWin32Observers(at) {
         return;
     }
     const oneByte = Buffer.from("1");
-    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
     for (const name of entries) {
         if (!name.startsWith(prefix))
             continue;
@@ -130,7 +121,7 @@ function notifyWin32Observers(at) {
                     break;
                 const code = error?.code;
                 if (attempt + 1 < 5 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
-                    Atomics.wait(sleepBuf, 0, 0, 10);
+                    sleepSyncMs(10);
                     continue;
                 }
                 break;
@@ -282,7 +273,6 @@ function atomicReleaseLockDir(path) {
     }
     return [];
 }
-const MAX_PID = 2_147_483_647;
 export function parsePid(raw) {
     if (raw === undefined || !/^\d+$/.test(raw))
         return null;
@@ -309,88 +299,93 @@ export function inspectLock(stateDir, key, env = process.env) {
         path,
     };
 }
-export function lock(stateDir, key, what, warnings, kind = "apply") {
-    const locks = stateChild(stateDir, "locks", true);
-    const path = join(locks, createHash("sha256").update(key).digest("hex"));
-    const breaker = `${path}.break`;
-    const held = (at, isBreaker = false, seenKind = "apply") => {
-        const label = seenKind === "worker" ? `a worker run is active for ${what}`
-            : seenKind === "reader" ? `a reader run is active for ${what}`
-                : `another ${seenKind} is running for ${what}`;
-        return new LockHeldError(`${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`);
-    };
-    const token = `${process.pid} ${randomBytes(8).toString("hex")} ${kind}`;
-    let lastSeenKind = "apply";
-    const claimState = { observedContention: false };
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-        claimState.lastRenameErr = undefined;
-        if (claim(locks, path, token, warnings, claimState))
-            return () => {
-                if (holder(path) === token) {
+class ApplyTargetLock {
+    locks;
+    path;
+    token;
+    warnings;
+    constructor(stateDir, key, warnings, kind) {
+        this.locks = stateChild(stateDir, "locks", true);
+        this.path = join(this.locks, createHash("sha256").update(key).digest("hex"));
+        this.warnings = warnings;
+        this.token = `${process.pid} ${randomBytes(8).toString("hex")} ${kind}`;
+    }
+    release() {
+        const { path, token } = this;
+        if (holder(path) === token) {
+            const left = atomicReleaseLockDir(path);
+            if (left.length > 0)
+                throw new Error(`could not remove ${left.join(", ")}`);
+        }
+    }
+    acquire(what) {
+        const { path, locks, token, warnings } = this;
+        const breaker = `${path}.break`;
+        const held = (at, isBreaker = false, seenKind = "apply") => {
+            const label = seenKind === "worker" ? `a worker run is active for ${what}`
+                : seenKind === "reader" ? `a reader run is active for ${what}`
+                    : `another ${seenKind} is running for ${what}`;
+            return new LockHeldError(`${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`);
+        };
+        let lastSeenKind = "apply";
+        const claimState = { observedContention: false };
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            claimState.lastRenameErr = undefined;
+            if (claim(locks, path, token, warnings, claimState))
+                return () => this.release();
+            if (IS_WIN32) {
+                const occ = safeOccupancy(path);
+                if (!claimState.observedContention && occ !== "present")
+                    continue;
+            }
+            const seen = holder(path);
+            if (seen === null)
+                continue;
+            const parts = seen.split(" ");
+            const pid = parsePid(parts[0]);
+            const seenKind = parseLockKind(parts[2]);
+            lastSeenKind = seenKind;
+            if (pid === null || isProcessAliveNonZombie(pid))
+                throw held(path, false, seenKind);
+            const breakerState = { observedContention: false };
+            if (!claim(locks, breaker, token, warnings, breakerState)) {
+                if (IS_WIN32 && !breakerState.observedContention && breakerState.lastRenameErr !== undefined && safeOccupancy(breaker) !== "present") {
+                    throw breakerState.lastRenameErr;
+                }
+                const bSeen = holder(breaker);
+                const bKind = bSeen === null ? lastSeenKind : parseLockKind(bSeen.split(" ")[2]);
+                throw held(breaker, true, bKind);
+            }
+            try {
+                if (holder(path) === seen) {
                     const left = atomicReleaseLockDir(path);
                     if (left.length > 0)
-                        throw new Error(`could not remove ${left.join(", ")}`);
+                        warnings.push(`could not remove ${left.join(", ")}`);
+                    claimState.observedContention = false;
                 }
-            };
-        if (IS_WIN32) {
-            const occ = safeOccupancy(path);
-            if (!claimState.observedContention && occ !== "present")
-                continue;
-        }
-        const seen = holder(path);
-        if (seen === null)
-            continue;
-        const parts = seen.split(" ");
-        const pid = parsePid(parts[0]);
-        const seenKind = parseLockKind(parts[2]);
-        lastSeenKind = seenKind;
-        if (pid === null || isProcessAliveNonZombie(pid))
-            throw held(path, false, seenKind);
-        const breakerState = { observedContention: false };
-        if (!claim(locks, breaker, token, warnings, breakerState)) {
-            if (IS_WIN32 && !breakerState.observedContention && breakerState.lastRenameErr !== undefined && safeOccupancy(breaker) !== "present") {
-                throw breakerState.lastRenameErr;
             }
-            const bSeen = holder(breaker);
-            const bKind = bSeen === null ? lastSeenKind : parseLockKind(bSeen.split(" ")[2]);
-            throw held(breaker, true, bKind);
-        }
-        try {
-            if (holder(path) === seen) {
-                const left = atomicReleaseLockDir(path);
-                if (left.length > 0)
-                    warnings.push(`could not remove ${left.join(", ")}`);
-                claimState.observedContention = false;
+            finally {
+                try {
+                    const left = atomicReleaseLockDir(breaker);
+                    if (left.length > 0)
+                        warnings.push(`could not remove ${left.join(", ")}`);
+                }
+                catch (error) {
+                    if (!absent(error))
+                        warnings.push(`could not remove ${breaker}: ${text(error)}`);
+                }
             }
         }
-        finally {
-            try {
-                const left = atomicReleaseLockDir(breaker);
-                if (left.length > 0)
-                    warnings.push(`could not remove ${left.join(", ")}`);
-            }
-            catch (error) {
-                if (!absent(error))
-                    warnings.push(`could not remove ${breaker}: ${text(error)}`);
-            }
+        if (IS_WIN32 && !claimState.observedContention && claimState.lastRenameErr !== undefined && safeOccupancy(path) !== "present") {
+            throw claimState.lastRenameErr;
         }
-    }
-    if (IS_WIN32 && !claimState.observedContention && claimState.lastRenameErr !== undefined && safeOccupancy(path) !== "present") {
-        throw claimState.lastRenameErr;
-    }
-    throw held(path, false, lastSeenKind);
-}
-export function alive(pid) {
-    if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID)
-        return true;
-    try {
-        process.kill(pid, 0);
-        return true;
-    }
-    catch (error) {
-        return error.code !== "ESRCH";
+        throw held(path, false, lastSeenKind);
     }
 }
+export function lock(stateDir, key, what, warnings, kind = "apply") {
+    return new ApplyTargetLock(stateDir, key, warnings, kind).acquire(what);
+}
+export { alive };
 export function isProcessAliveNonZombie(pid, env = process.env) {
     if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID)
         return true;

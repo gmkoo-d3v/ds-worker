@@ -45,6 +45,34 @@ export function readTailNoFollow(
   }
 }
 
+class ProgressHeartbeat {
+  private timer: NodeJS.Timeout | null = null;
+  private readonly role: string;
+  private readonly startMs: number;
+  private readonly write: (line: string) => void;
+
+  constructor(role: string, startMs: number, write: (line: string) => void) {
+    this.role = role;
+    this.startMs = startMs;
+    this.write = write;
+  }
+
+  start(delayMs: number): void {
+    this.timer = setInterval(() => {
+      const elapsedSec = Math.max(1, Math.round((performance.now() - this.startMs) / 1000));
+      const { write } = this;
+      write(`[ds-worker] ${this.role} running (${elapsedSec}s elapsed)\n`);
+    }, delayMs);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer === null) return;
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+}
+
 export function startProgressHeartbeat(
   role: string,
   intervalSec: number,
@@ -57,14 +85,9 @@ export function startProgressHeartbeat(
   }
   const delayMs = Math.min(Math.floor(intervalSec * 1000), MAX_TIMER_MS);
   if (delayMs <= 0) return () => {};
-  const timer = setInterval(() => {
-    const elapsedSec = Math.max(1, Math.round((performance.now() - startMs) / 1000));
-    write(`[ds-worker] ${role} running (${elapsedSec}s elapsed)\n`);
-  }, delayMs);
-  timer.unref();
-  return () => {
-    clearInterval(timer);
-  };
+  const heartbeat = new ProgressHeartbeat(role, startMs, write);
+  heartbeat.start(delayMs);
+  return () => heartbeat.stop();
 }
 
 export function computeElapsedSec(startedAt: string | null, endMs: number): number | null {

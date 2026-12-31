@@ -1,7 +1,8 @@
+import { toWin32LongPath } from "./platform/path-match.mjs";
 import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, rmdirSync, unlinkSync, } from "node:fs";
 import { join } from "node:path";
 import { inspectLock, isProcessAliveNonZombie, parsePid } from "./apply.mjs";
-import { IS_WIN32, absent, openNoFollowSync } from "./io.mjs";
+import { absent, openNoFollowSync } from "./io.mjs";
 const LOCK_MIN_GRACE_MS = 60_000;
 function lockHolderPid(dir) {
     let fd;
@@ -43,15 +44,6 @@ export function lockBusyMessage(stateDir, key, what) {
                 : `another ${info.kind} is running for ${what}`;
     }
     return null;
-}
-function toWin32LongPath(p) {
-    if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\"))
-        return p;
-    if (p.startsWith("\\\\"))
-        return `\\\\?\\UNC\\${p.slice(2)}`;
-    if (p.length >= 3 && p[1] === ":" && p[2] === "\\")
-        return `\\\\?\\${p}`;
-    return p;
 }
 function collectObserver(name, full, fullLong, obsActiveMatch, opts, now, result) {
     let stat;

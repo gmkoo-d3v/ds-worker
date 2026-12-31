@@ -33,7 +33,7 @@ export class ApplyGuard {
         this.pinned.set(dir, pin);
         return pin;
     }
-    verifyChain(parts, expectedDirPin) {
+    verifyRootPin() {
         const rootSt = lstatSync(this.rootReal, { bigint: true });
         if (rootSt.isSymbolicLink()
             || !rootSt.isDirectory()
@@ -41,6 +41,9 @@ export class ApplyGuard {
             || rootSt.ino !== this.rootPin.ino) {
             throw new Error(`target root ${this.rootReal} changed during apply`);
         }
+    }
+    verifyChain(parts, expectedDirPin) {
+        this.verifyRootPin();
         let dir = this.rootReal;
         for (let i = 0; i < parts.length; i += 1) {
             dir = join(dir, parts[i]);
@@ -98,10 +101,7 @@ export class ApplyGuard {
         }
     }
     pinLongPath(parts, create, written) {
-        const rootSt = lstatSync(this.rootReal, { bigint: true });
-        if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.rootPin.dev || rootSt.ino !== this.rootPin.ino) {
-            throw new Error(`target root ${this.rootReal} changed during apply`);
-        }
+        this.verifyRootPin();
         let curAbs = this.rootReal;
         let curPin = this.rootPin;
         for (let i = 0; i < parts.length; i += 1) {
@@ -147,10 +147,7 @@ export class ApplyGuard {
     }
     enterRoot() {
         if (IS_WIN32) {
-            const rootSt = lstatSync(this.rootReal, { bigint: true });
-            if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.rootPin.dev || rootSt.ino !== this.rootPin.ino) {
-                throw new Error(`target root ${this.rootReal} changed during apply`);
-            }
+            this.verifyRootPin();
             process.chdir(this.rootReal);
         }
         else {

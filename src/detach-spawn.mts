@@ -92,36 +92,16 @@ function deliverPrompt(c: ChildProcess, prompt: string, hasExited: () => boolean
   });
 }
 
-export async function spawnDetachedRun(params: SpawnDetachedParams): Promise<DetachedMetadata> {
-  const {
-    entryScript,
-    safeArgs,
-    prompt,
-    run,
-    runDir,
-    role,
-    dir,
-    failOnVerdict,
-    jsonMode,
-    apiKeyEnv,
-    blockProjectSecrets,
-    cwd,
-    env,
-  } = params;
+class DetachedRunManager {
+  private stdoutFd: number | null = null;
+  private stderrFd: number | null = null;
+  private child: ChildProcess | null = null;
+  private spawnedPid: number | null = null;
+  private childExited = false;
+  private stdinDelivered = false;
 
-  const stdoutLog = join(runDir, "detached.stdout.log");
-  const stderrLog = join(runDir, "detached.stderr.log");
-  const resultPath = join(runDir, "result.json");
-
-  let stdoutFd: number | null = null;
-  let stderrFd: number | null = null;
-  let child: ChildProcess | null = null;
-  let spawnedPid: number | null = null;
-  let childExited = false;
-  let stdinDelivered = false;
-
-  const waitBrieflyForExit = async (c: ChildProcess, pid: number, maxWaitMs: number): Promise<void> => {
-    if (childExited || c.exitCode !== null || c.signalCode !== null) return;
+  private async waitBrieflyForExit(c: ChildProcess, pid: number, maxWaitMs: number, env: NodeJS.ProcessEnv): Promise<void> {
+    if (this.childExited || c.exitCode !== null || c.signalCode !== null) return;
     await new Promise<void>((resolveWait) => {
       let done = false;
       const finish = (): void => {
@@ -134,7 +114,7 @@ export async function spawnDetachedRun(params: SpawnDetachedParams): Promise<Det
       };
       c.once("exit", finish);
       const poll = setInterval(() => {
-        if (childExited || c.exitCode !== null || c.signalCode !== null || !isProcessAliveNonZombie(pid, env)) {
+        if (this.childExited || c.exitCode !== null || c.signalCode !== null || !isProcessAliveNonZombie(pid, env)) {
           finish();
         }
       }, 25);
@@ -142,105 +122,136 @@ export async function spawnDetachedRun(params: SpawnDetachedParams): Promise<Det
       const timer = setTimeout(finish, maxWaitMs);
       timer.unref();
     });
-  };
+  }
 
-  try {
-    stdoutFd = openNoFollowSync(
-      stdoutLog,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-      0o600,
-    );
-    if (!IS_WIN32) fchmodSync(stdoutFd, 0o600);
-    stderrFd = openNoFollowSync(
-      stderrLog,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-      0o600,
-    );
-    if (!IS_WIN32) fchmodSync(stderrFd, 0o600);
-
-    if (readLifecycle(runDir) === null) {
-      writeLifecycle(runDir, "active");
-    }
-
-    child = spawn(process.execPath, [entryScript, ...safeArgs], {
-      detached: true,
-      windowsHide: true,
-      stdio: ["pipe", stdoutFd, stderrFd],
-      cwd,
-      env,
-    });
-    child.stdin?.on("error", () => {});
-    child.once("exit", () => {
-      childExited = true;
-    });
-
-    closeSync(stdoutFd);
-    stdoutFd = null;
-    closeSync(stderrFd);
-    stderrFd = null;
-
-    await waitForSpawn(child);
-
-    const pid = child.pid;
-    if (pid === undefined || !Number.isInteger(pid) || pid <= 1) {
-      throw new DetachRefusalError("failed to obtain valid PID for detached worker", 1);
-    }
-    spawnedPid = pid;
-
-    const meta: DetachedMetadata = {
-      schema_version: 1,
-      run,
-      role,
-      pid,
-      started_at: new Date().toISOString(),
-      state: "running",
-      dir,
-      fail_on_verdict: failOnVerdict,
-      json_mode: jsonMode,
-      result_path: resultPath,
-      stdout_log: stdoutLog,
-      stderr_log: stderrLog,
-      ...(entryScript !== "" ? { script_path: entryScript } : {}),
-      ...(apiKeyEnv !== undefined && SAFE_ENV_NAME_RE.test(apiKeyEnv) ? { api_key_env: apiKeyEnv } : {}),
-      ...(typeof blockProjectSecrets === "boolean" ? { block_project_secrets: blockProjectSecrets } : {}),
-    };
-
-    writeDetachedMetaAtomic(runDir, meta);
-
-    await deliverPrompt(child, prompt, () => childExited);
-    stdinDelivered = true;
-
-    child.unref();
-    return meta;
-  } catch (error) {
+  private async rollback(runDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+    const { stdoutFd, stderrFd, child, spawnedPid, stdinDelivered } = this;
     if (stdoutFd !== null) try { closeSync(stdoutFd); } catch {}
     if (stderrFd !== null) try { closeSync(stderrFd); } catch {}
     if (child !== null) {
       try { child.stdin?.destroy(); } catch {}
-      if (spawnedPid !== null && !stdinDelivered && !childExited && child.exitCode === null && child.signalCode === null) {
+      if (spawnedPid !== null && !stdinDelivered && !this.childExited && child.exitCode === null && child.signalCode === null) {
         try { signalDetachedProcess(spawnedPid, "SIGTERM"); } catch {}
         try { child.kill("SIGTERM"); } catch {}
-        await waitBrieflyForExit(child, spawnedPid, 500);
-        if (!childExited && child.exitCode === null && child.signalCode === null && isProcessAliveNonZombie(spawnedPid, env)) {
+        await this.waitBrieflyForExit(child, spawnedPid, 500, env);
+        if (!this.childExited && child.exitCode === null && child.signalCode === null && isProcessAliveNonZombie(spawnedPid, env)) {
           try { signalDetachedProcess(spawnedPid, "SIGKILL"); } catch {}
           try { child.kill("SIGKILL"); } catch {}
-          await waitBrieflyForExit(child, spawnedPid, 500);
+          await this.waitBrieflyForExit(child, spawnedPid, 500, env);
         }
       }
       try { child.unref(); } catch {}
     }
     if (
       spawnedPid === null
-      || childExited
+      || this.childExited
       || (child !== null && (child.exitCode !== null || child.signalCode !== null))
       || !isProcessAliveNonZombie(spawnedPid, env)
     ) {
       try { removeRun(runDir); } catch {}
     }
-    if (error instanceof DetachRefusalError) throw error;
-    throw new DetachRefusalError(
-      `failed to start detached run: ${error instanceof Error ? error.message : String(error)}`,
-      1,
-    );
   }
+
+  async spawn(params: SpawnDetachedParams): Promise<DetachedMetadata> {
+    const {
+      entryScript,
+      safeArgs,
+      prompt,
+      run,
+      runDir,
+      role,
+      dir,
+      failOnVerdict,
+      jsonMode,
+      apiKeyEnv,
+      blockProjectSecrets,
+      cwd,
+      env,
+    } = params;
+
+    const stdoutLog = join(runDir, "detached.stdout.log");
+    const stderrLog = join(runDir, "detached.stderr.log");
+    const resultPath = join(runDir, "result.json");
+
+    try {
+      this.stdoutFd = openNoFollowSync(
+        stdoutLog,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+        0o600,
+      );
+      if (!IS_WIN32) fchmodSync(this.stdoutFd, 0o600);
+      this.stderrFd = openNoFollowSync(
+        stderrLog,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+        0o600,
+      );
+      if (!IS_WIN32) fchmodSync(this.stderrFd, 0o600);
+
+      if (readLifecycle(runDir) === null) {
+        writeLifecycle(runDir, "active");
+      }
+
+      this.child = spawn(process.execPath, [entryScript, ...safeArgs], {
+        detached: true,
+        windowsHide: true,
+        stdio: ["pipe", this.stdoutFd, this.stderrFd],
+        cwd,
+        env,
+      });
+      this.child.stdin?.on("error", () => {});
+      this.child.once("exit", () => {
+        this.childExited = true;
+      });
+
+      closeSync(this.stdoutFd);
+      this.stdoutFd = null;
+      closeSync(this.stderrFd);
+      this.stderrFd = null;
+
+      await waitForSpawn(this.child);
+
+      const pid = this.child.pid;
+      if (pid === undefined || !Number.isInteger(pid) || pid <= 1) {
+        throw new DetachRefusalError("failed to obtain valid PID for detached worker", 1);
+      }
+      this.spawnedPid = pid;
+
+      const meta: DetachedMetadata = {
+        schema_version: 1,
+        run,
+        role,
+        pid,
+        started_at: new Date().toISOString(),
+        state: "running",
+        dir,
+        fail_on_verdict: failOnVerdict,
+        json_mode: jsonMode,
+        result_path: resultPath,
+        stdout_log: stdoutLog,
+        stderr_log: stderrLog,
+        ...(entryScript !== "" ? { script_path: entryScript } : {}),
+        ...(apiKeyEnv !== undefined && SAFE_ENV_NAME_RE.test(apiKeyEnv) ? { api_key_env: apiKeyEnv } : {}),
+        ...(typeof blockProjectSecrets === "boolean" ? { block_project_secrets: blockProjectSecrets } : {}),
+      };
+
+      writeDetachedMetaAtomic(runDir, meta);
+
+      await deliverPrompt(this.child, prompt, () => this.childExited);
+      this.stdinDelivered = true;
+
+      this.child.unref();
+      return meta;
+    } catch (error) {
+      await this.rollback(runDir, env);
+      if (error instanceof DetachRefusalError) throw error;
+      throw new DetachRefusalError(
+        `failed to start detached run: ${error instanceof Error ? error.message : String(error)}`,
+        1,
+      );
+    }
+  }
+}
+
+export function spawnDetachedRun(params: SpawnDetachedParams): Promise<DetachedMetadata> {
+  return new DetachedRunManager().spawn(params);
 }

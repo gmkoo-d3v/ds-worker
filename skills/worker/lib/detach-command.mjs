@@ -1,11 +1,9 @@
+import { maskFlag } from "./platform/guards.mjs";
 import { buildRedactor, collectSecretValues } from "./config.mjs";
 import { SAFE_ENV_NAME_RE } from "./detach-meta.mjs";
 import { redactStatusPayloadJson } from "./detach-result-format.mjs";
 import { DetachRefusalError } from "./detach-runs.mjs";
-export function maskFlag(arg) {
-    const eq = arg.indexOf("=");
-    return eq >= 0 ? `${arg.slice(0, eq)}=...` : arg;
-}
+export { maskFlag };
 export function parseRunArgs(command, args, ctx) {
     let runArg = "";
     let json = false;

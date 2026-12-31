@@ -1,3 +1,4 @@
+import { toWin32LongPath } from "./platform/path-match.mts";
 import {
   closeSync,
   constants,
@@ -10,7 +11,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { inspectLock, isProcessAliveNonZombie, parsePid } from "./apply.mts";
-import { IS_WIN32, absent, openNoFollowSync } from "./io.mts";
+import { absent, openNoFollowSync } from "./io.mts";
 import type { GcOptions, GcResult } from "./gc-types.mts";
 
 const LOCK_MIN_GRACE_MS = 60_000;
@@ -51,13 +52,6 @@ export function lockBusyMessage(stateDir: string, key: string, what: string): st
         : `another ${info.kind} is running for ${what}`;
   }
   return null;
-}
-
-function toWin32LongPath(p: string): string {
-  if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\")) return p;
-  if (p.startsWith("\\\\")) return `\\\\?\\UNC\\${p.slice(2)}`;
-  if (p.length >= 3 && p[1] === ":" && p[2] === "\\") return `\\\\?\\${p}`;
-  return p;
 }
 
 function collectObserver(

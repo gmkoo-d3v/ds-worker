@@ -1,3 +1,4 @@
+import { maskFlag } from "./platform/guards.mts";
 import { buildRedactor, collectSecretValues } from "./config.mts";
 import type { ConfigSnapshot } from "./config.mts";
 import { SAFE_ENV_NAME_RE } from "./detach-meta.mts";
@@ -14,10 +15,7 @@ export type SubcommandContext = {
   onHelp?: () => never;
 };
 
-export function maskFlag(arg: string): string {
-  const eq = arg.indexOf("=");
-  return eq >= 0 ? `${arg.slice(0, eq)}=...` : arg;
-}
+export { maskFlag };
 
 export function parseRunArgs(command: "status" | "cancel", args: string[], ctx: SubcommandContext) {
   let runArg = "";

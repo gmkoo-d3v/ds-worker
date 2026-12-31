@@ -45,6 +45,31 @@ export function readTailNoFollow(filePath, maxLines = STDERR_TAIL_LINES, maxByte
         catch { }
     }
 }
+class ProgressHeartbeat {
+    timer = null;
+    role;
+    startMs;
+    write;
+    constructor(role, startMs, write) {
+        this.role = role;
+        this.startMs = startMs;
+        this.write = write;
+    }
+    start(delayMs) {
+        this.timer = setInterval(() => {
+            const elapsedSec = Math.max(1, Math.round((performance.now() - this.startMs) / 1000));
+            const { write } = this;
+            write(`[ds-worker] ${this.role} running (${elapsedSec}s elapsed)\n`);
+        }, delayMs);
+        this.timer.unref();
+    }
+    stop() {
+        if (this.timer === null)
+            return;
+        clearInterval(this.timer);
+        this.timer = null;
+    }
+}
 export function startProgressHeartbeat(role, intervalSec, quiet, startMs = performance.now(), write = (line) => { process.stderr.write(line); }) {
     if (quiet || !Number.isFinite(intervalSec) || intervalSec <= 0) {
         return () => { };
@@ -52,14 +77,9 @@ export function startProgressHeartbeat(role, intervalSec, quiet, startMs = perfo
     const delayMs = Math.min(Math.floor(intervalSec * 1000), MAX_TIMER_MS);
     if (delayMs <= 0)
         return () => { };
-    const timer = setInterval(() => {
-        const elapsedSec = Math.max(1, Math.round((performance.now() - startMs) / 1000));
-        write(`[ds-worker] ${role} running (${elapsedSec}s elapsed)\n`);
-    }, delayMs);
-    timer.unref();
-    return () => {
-        clearInterval(timer);
-    };
+    const heartbeat = new ProgressHeartbeat(role, startMs, write);
+    heartbeat.start(delayMs);
+    return () => heartbeat.stop();
 }
 export function computeElapsedSec(startedAt, endMs) {
     if (startedAt === null)

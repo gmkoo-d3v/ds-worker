@@ -15,35 +15,6 @@ export { RECORD_MAX_BYTES, STAGED_RESULT_FILENAME, parseTimestampedRunRole, matc
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
-export function applyRun(run, target, allowFlagged, stateDir, allowVerifyDirty = false, sandbox) {
-    const releases = [];
-    const warnings = [];
-    let result;
-    try {
-        if (stateDir !== undefined) {
-            releases.push(lock(stateDir, realPath(target) ?? target, target, warnings, "apply"));
-            releases.push(lock(stateDir, realPath(run) ?? run, run, warnings, "apply"));
-        }
-        result = applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir ?? dirname(dirname(run)), sandbox);
-    }
-    catch (error) {
-        result = { code: 2, written: [], message: `${text(error)}; nothing was written` };
-    }
-    const stuck = [];
-    for (const release of releases.reverse()) {
-        try {
-            release();
-        }
-        catch (error) {
-            stuck.push(text(error));
-        }
-    }
-    const notes = [
-        ...(stuck.length === 0 ? [] : [`warning: a lock could not be released: ${stuck.join("; ")}`]),
-        ...(warnings.length === 0 ? [] : [`warning: lock cleanup left files behind: ${warnings.join("; ")}`]),
-    ];
-    return notes.length === 0 ? result : { ...result, message: `${result.message}\n${notes.join("\n")}` };
-}
 function skipped(run) {
     let ignored;
     try {
@@ -56,81 +27,117 @@ function skipped(run) {
         return "";
     return `\nnot applied, because the user's ignore rules match them (the run's ignored):${listing(ignored.map(String))}`;
 }
-function applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir, sandbox) {
-    let plan;
-    try {
-        plan = preflight(run, target, allowFlagged, allowVerifyDirty);
-    }
-    catch (error) {
-        return { code: 2, written: [], message: `${text(error)}; nothing was written` };
-    }
-    let guard;
-    try {
-        guard = new ApplyGuard(target);
-        for (const change of plan.writes)
-            guard.pinExistingAncestors(change.path);
-        for (const change of plan.deletes)
-            guard.pinExistingAncestors(change.path);
-    }
-    catch (error) {
-        return { code: 2, written: [], message: `${text(error)}; nothing was written` };
-    }
-    const ignored = skipped(run);
-    const written = [];
-    try {
-        writeLifecycle(run, "applying");
-    }
-    catch (error) {
-        return { code: 2, written: [], message: `could not record applying lifecycle state: ${text(error)}; nothing was written` };
-    }
-    try {
-        const rescueDir = join(run, "rescue");
-        const markWritten = (p) => {
-            if (!written.includes(p))
-                written.push(p);
-        };
-        for (const change of plan.writes) {
-            put(guard, change, plan.blobs, plan.hash, written, rescueDir, () => markWritten(change.path));
-        }
-        for (const change of plan.deletes) {
-            remove(guard, change, plan.hash, written, rescueDir, () => markWritten(change.path));
-        }
-    }
-    catch (error) {
-        let lcNote = "";
+class ApplyTransaction {
+    releases = [];
+    warnings = [];
+    written = [];
+    execute(run, target, allowFlagged, stateDir, allowVerifyDirty = false, sandbox) {
+        const { releases, warnings } = this;
+        let result;
         try {
-            if (IS_WIN32 && written.length === 0) {
-                writeLifecycle(run, "finalized");
+            if (stateDir !== undefined) {
+                releases.push(lock(stateDir, realPath(target) ?? target, target, warnings, "apply"));
+                releases.push(lock(stateDir, realPath(run) ?? run, run, warnings, "apply"));
             }
-            else {
-                writeLifecycle(run, "partial", text(error));
+            result = this.applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir ?? dirname(dirname(run)), sandbox);
+        }
+        catch (error) {
+            result = { code: 2, written: [], message: `${text(error)}; nothing was written` };
+        }
+        const stuck = [];
+        for (const release of releases.reverse()) {
+            try {
+                release();
+            }
+            catch (error) {
+                stuck.push(text(error));
             }
         }
-        catch (lcErr) {
-            lcNote = `\nwarning: could not update lifecycle.json to partial: ${text(lcErr)}`;
+        const notes = [
+            ...(stuck.length === 0 ? [] : [`warning: a lock could not be released: ${stuck.join("; ")}`]),
+            ...(warnings.length === 0 ? [] : [`warning: lock cleanup left files behind: ${warnings.join("; ")}`]),
+        ];
+        return notes.length === 0 ? result : { ...result, message: `${result.message}\n${notes.join("\n")}` };
+    }
+    applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir, sandbox) {
+        let plan;
+        try {
+            plan = preflight(run, target, allowFlagged, allowVerifyDirty);
         }
-        return { code: 1, written, message: `failed part-way: ${text(error)}\nthe run is kept: ${run}\nwritten so far in ${target}:${written.length === 0 ? " nothing" : listing(written)}${lcNote}` };
+        catch (error) {
+            return { code: 2, written: [], message: `${text(error)}; nothing was written` };
+        }
+        let guard;
+        try {
+            guard = new ApplyGuard(target);
+            for (const change of plan.writes)
+                guard.pinExistingAncestors(change.path);
+            for (const change of plan.deletes)
+                guard.pinExistingAncestors(change.path);
+        }
+        catch (error) {
+            return { code: 2, written: [], message: `${text(error)}; nothing was written` };
+        }
+        const ignored = skipped(run);
+        const { written } = this;
+        try {
+            writeLifecycle(run, "applying");
+        }
+        catch (error) {
+            return { code: 2, written: [], message: `could not record applying lifecycle state: ${text(error)}; nothing was written` };
+        }
+        try {
+            const rescueDir = join(run, "rescue");
+            const markWritten = (p) => {
+                if (!written.includes(p))
+                    written.push(p);
+            };
+            for (const change of plan.writes) {
+                put(guard, change, plan.blobs, plan.hash, written, rescueDir, () => markWritten(change.path));
+            }
+            for (const change of plan.deletes) {
+                remove(guard, change, plan.hash, written, rescueDir, () => markWritten(change.path));
+            }
+        }
+        catch (error) {
+            let lcNote = "";
+            try {
+                if (IS_WIN32 && written.length === 0) {
+                    writeLifecycle(run, "finalized");
+                }
+                else {
+                    writeLifecycle(run, "partial", text(error));
+                }
+            }
+            catch (lcErr) {
+                lcNote = `\nwarning: could not update lifecycle.json to partial: ${text(lcErr)}`;
+            }
+            return { code: 1, written, message: `failed part-way: ${text(error)}\nthe run is kept: ${run}\nwritten so far in ${target}:${written.length === 0 ? " nothing" : listing(written)}${lcNote}` };
+        }
+        try {
+            writeLifecycle(run, "applied");
+        }
+        catch (error) {
+            return {
+                code: 1,
+                written,
+                message: `applied to ${target}, but could not update lifecycle.json to applied: ${text(error)}\nthe run is kept for manual recovery: ${run}\nwritten in ${target}:${written.length === 0 ? " nothing" : listing(written)}`,
+            };
+        }
+        let left;
+        try {
+            left = removeRunInHelperSandboxSync(run, stateDir, "copies", sandbox);
+        }
+        catch (error) {
+            left = [`${run} (base/work cleanup failed: ${text(error)})`];
+        }
+        const warning = left.length === 0 ? "" : `\nwarning: the change is applied, but these could not be removed from the run folder (remove them by hand; chflags nouchg first if one is locked):${listing(left)}`;
+        const verifyNote = plan.verifyPatch === undefined ? "" : `\nverify.patch was NOT applied (patch A only): ${plan.verifyPatch}`;
+        return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${ignored}${verifyNote}${warning}` };
     }
-    try {
-        writeLifecycle(run, "applied");
-    }
-    catch (error) {
-        return {
-            code: 1,
-            written,
-            message: `applied to ${target}, but could not update lifecycle.json to applied: ${text(error)}\nthe run is kept for manual recovery: ${run}\nwritten in ${target}:${written.length === 0 ? " nothing" : listing(written)}`,
-        };
-    }
-    let left;
-    try {
-        left = removeRunInHelperSandboxSync(run, stateDir, "copies", sandbox);
-    }
-    catch (error) {
-        left = [`${run} (base/work cleanup failed: ${text(error)})`];
-    }
-    const warning = left.length === 0 ? "" : `\nwarning: the change is applied, but these could not be removed from the run folder (remove them by hand; chflags nouchg first if one is locked):${listing(left)}`;
-    const verifyNote = plan.verifyPatch === undefined ? "" : `\nverify.patch was NOT applied (patch A only): ${plan.verifyPatch}`;
-    return { code: 0, written, message: `applied to ${target}:${written.length === 0 ? " nothing to change" : listing(written)}${ignored}${verifyNote}${warning}` };
+}
+export function applyRun(run, target, allowFlagged, stateDir, allowVerifyDirty = false, sandbox) {
+    return new ApplyTransaction().execute(run, target, allowFlagged, stateDir, allowVerifyDirty, sandbox);
 }
 export function applyNamed(stateDir, arg, cwd, allowFlagged, allowVerifyDirty = false, sandbox) {
     let run;

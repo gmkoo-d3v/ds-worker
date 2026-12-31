@@ -119,164 +119,179 @@ function emitCompletedWaitOutput(
   err.write(`${redact(summary)}\n`);
 }
 
-export async function runWait(
-  stateDir: string,
-  args: string[],
-  ctx: SubcommandContext & { signal?: AbortSignal },
-): Promise<number> {
-  const { runArg, timeoutSec, pollMs, json, failOnVerdictFlag } = parseWaitArgs(args, ctx);
-  const out = ctx.stdout ?? process.stdout;
-  const err = ctx.stderr ?? process.stderr;
-  const env = ctx.env ?? process.env;
+class DetachedWaitLoop {
+  private readonly waitAbort = new AbortController();
+  private readonly onSignal = (): void => { this.waitAbort.abort(); };
+  private readonly onExternalAbort = (): void => { this.waitAbort.abort(); };
+  private winVerified: {
+    pid: number;
+    verifiedAtMs: number;
+    metaMtimeMs: number;
+    inspection: Extract<RunInspection, { state: "running" }>;
+    redact: (s: string) => string;
+  } | null = null;
 
-  const waitAbort = new AbortController();
-  const onSignal = (): void => { waitAbort.abort(); };
-  const onExternalAbort = (): void => { waitAbort.abort(); };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
-  if (ctx.signal !== undefined) {
-    if (ctx.signal.aborted) waitAbort.abort();
-    else ctx.signal.addEventListener("abort", onExternalAbort, { once: true });
+  private dispose(ctx: { signal?: AbortSignal }): void {
+    process.off("SIGINT", this.onSignal);
+    process.off("SIGTERM", this.onSignal);
+    if (ctx.signal !== undefined) {
+      ctx.signal.removeEventListener("abort", this.onExternalAbort);
+    }
   }
 
-  const deadlineMs = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : Infinity;
-
-  try {
-    if (waitAbort.signal.aborted) {
-      const redact = buildSubcommandRedactor(ctx.snapshot, env, null);
-      if (json) {
-        out.write(formatJsonRedacted({
-          schema_version: 2,
-          run: runArg,
-          state: "running",
-          wait_cancelled: true,
-          exit: 130,
-        }, redact));
-      } else {
-        err.write(`ds-worker: wait cancelled (detached run ${runArg} was not signalled)\n`);
-      }
-      return 130;
+  async run(
+    stateDir: string,
+    args: string[],
+    ctx: SubcommandContext & { signal?: AbortSignal },
+  ): Promise<number> {
+    const { runArg, timeoutSec, pollMs, json, failOnVerdictFlag } = parseWaitArgs(args, ctx);
+    const out = ctx.stdout ?? process.stdout;
+    const err = ctx.stderr ?? process.stderr;
+    const env = ctx.env ?? process.env;
+    const { waitAbort } = this;
+    process.on("SIGINT", this.onSignal);
+    process.on("SIGTERM", this.onSignal);
+    if (ctx.signal !== undefined) {
+      if (ctx.signal.aborted) waitAbort.abort();
+      else ctx.signal.addEventListener("abort", this.onExternalAbort, { once: true });
     }
 
-    const { run, runDir } = resolveDetachedRunDir(stateDir, runArg, ctx.cwd);
-    let winVerified: {
-      pid: number;
-      verifiedAtMs: number;
-      metaMtimeMs: number;
-      inspection: Extract<RunInspection, { state: "running" }>;
-      redact: (s: string) => string;
-    } | null = null;
-    const resultPath = join(runDir, "result.json");
-    const metaPath = join(runDir, "detached.json");
+    const deadlineMs = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : Infinity;
 
-    for (;;) {
-      let cachedResult: { inspection: RunInspection; redact: (s: string) => string } | null = null;
-      if (IS_WIN32 && winVerified !== null) {
-        const hasResult = existsSync(resultPath);
-        const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
-        const alive = isPidAlive(winVerified.pid);
-        const nowMs = Date.now();
-        const needsRefresh = nowMs - winVerified.verifiedAtMs >= 5_000
-          && (!Number.isFinite(deadlineMs) || deadlineMs - nowMs > 1500);
-        if (!hasResult && alive && curMetaMtime === winVerified.metaMtimeMs && !needsRefresh) {
-          cachedResult = { inspection: winVerified.inspection, redact: winVerified.redact };
-        } else {
-          winVerified = null;
-        }
-      }
-      const { inspection, redact } = cachedResult ?? (() => {
-        const remainingForInspect = Number.isFinite(deadlineMs) ? Math.max(1, deadlineMs - Date.now()) : undefined;
-        const res = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env, remainingForInspect);
-        if (IS_WIN32 && res.inspection.state === "running" && res.inspection.pid !== null) {
-          const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
-          winVerified = {
-            pid: res.inspection.pid,
-            verifiedAtMs: Date.now(),
-            metaMtimeMs: curMetaMtime,
-            inspection: res.inspection,
-            redact: res.redact,
-          };
-        }
-        return res;
-      })();
-
-      if (inspection.state === "completed") {
-        const finalExit = computeCompletedExit(inspection, failOnVerdictFlag);
-        emitCompletedWaitOutput(inspection, finalExit, json, redact, out, err);
-        return finalExit;
-      }
-
-      if (inspection.state === "crashed") {
-        if (json) {
-          out.write(formatJsonRedacted(statusPayload(inspection), redact));
-        } else {
-          out.write(formatStatusText(inspection, redact));
-        }
-        return 1;
-      }
-
-      const refreshCached = (insp: Extract<RunInspection, { state: "running" }>): Extract<RunInspection, { state: "running" }> => {
-        if (cachedResult === null) return insp;
-        const { stderrLog, lines, lastProgress } = readStderrLines(runDir, insp.meta, redact);
-        return {
-          ...insp,
-          elapsedSec: computeElapsedSec(insp.startedAt, Date.now()),
-          stderrLog,
-          stderrTail: lines,
-          lastProgress,
-        };
-      };
-
+    try {
       if (waitAbort.signal.aborted) {
-        const cur = refreshCached(inspection);
+        const redact = buildSubcommandRedactor(ctx.snapshot, env, null);
         if (json) {
           out.write(formatJsonRedacted({
             schema_version: 2,
-            run: cur.run,
+            run: runArg,
             state: "running",
             wait_cancelled: true,
-            pid: cur.pid,
-            elapsed_sec: cur.elapsedSec,
-            last_progress: cur.lastProgress,
             exit: 130,
           }, redact));
         } else {
-          err.write(`ds-worker: wait cancelled (detached run ${cur.run} pid=${cur.pid} is still running)\n`);
+          err.write(`ds-worker: wait cancelled (detached run ${runArg} was not signalled)\n`);
         }
         return 130;
       }
 
-      const remaining = deadlineMs - Date.now();
-      if (remaining <= 0) {
-        const cur = refreshCached(inspection);
-        if (json) {
-          out.write(formatJsonRedacted({
-            schema_version: 2,
-            run: cur.run,
-            state: "running",
-            role: cur.role,
-            pid: cur.pid,
-            elapsed_sec: cur.elapsedSec,
-            last_progress: cur.lastProgress,
-            stderr_tail: cur.stderrTail,
-            stderr_log: cur.stderrLog,
-            result_path: cur.resultPath,
-          }, redact));
-        } else {
-          const elapsed = cur.elapsedSec === null ? "?" : `${cur.elapsedSec}s`;
-          const progressSuffix = cur.lastProgress !== null ? ` | ${cur.lastProgress}` : "";
-          out.write(redact(`run=${cur.run} state=running pid=${cur.pid} elapsed=${elapsed}${progressSuffix}\n`));
-        }
-        return STILL_RUNNING_EXIT;
-      }
+      const { run, runDir } = resolveDetachedRunDir(stateDir, runArg, ctx.cwd);
+      const resultPath = join(runDir, "result.json");
+      const metaPath = join(runDir, "detached.json");
 
-      await sleepAbortable(Math.min(pollMs, remaining), waitAbort.signal);
-    }
-  } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
-    if (ctx.signal !== undefined) {
-      ctx.signal.removeEventListener("abort", onExternalAbort);
+      for (;;) {
+        let cachedResult: { inspection: RunInspection; redact: (s: string) => string } | null = null;
+        if (IS_WIN32 && this.winVerified !== null) {
+          const hasResult = existsSync(resultPath);
+          const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+          const alive = isPidAlive(this.winVerified.pid);
+          const nowMs = Date.now();
+          const needsRefresh = nowMs - this.winVerified.verifiedAtMs >= 5_000
+            && (!Number.isFinite(deadlineMs) || deadlineMs - nowMs > 1500);
+          if (!hasResult && alive && curMetaMtime === this.winVerified.metaMtimeMs && !needsRefresh) {
+            cachedResult = { inspection: this.winVerified.inspection, redact: this.winVerified.redact };
+          } else {
+            this.winVerified = null;
+          }
+        }
+        const { inspection, redact } = cachedResult ?? (() => {
+          const remainingForInspect = Number.isFinite(deadlineMs) ? Math.max(1, deadlineMs - Date.now()) : undefined;
+          const res = inspectDetachedRun(stateDir, runDir, run, ctx.snapshot, env, remainingForInspect);
+          if (IS_WIN32 && res.inspection.state === "running" && res.inspection.pid !== null) {
+            const curMetaMtime = statSync(metaPath, { throwIfNoEntry: false })?.mtimeMs ?? -1;
+            this.winVerified = {
+              pid: res.inspection.pid,
+              verifiedAtMs: Date.now(),
+              metaMtimeMs: curMetaMtime,
+              inspection: res.inspection,
+              redact: res.redact,
+            };
+          }
+          return res;
+        })();
+
+        if (inspection.state === "completed") {
+          const finalExit = computeCompletedExit(inspection, failOnVerdictFlag);
+          emitCompletedWaitOutput(inspection, finalExit, json, redact, out, err);
+          return finalExit;
+        }
+
+        if (inspection.state === "crashed") {
+          if (json) {
+            out.write(formatJsonRedacted(statusPayload(inspection), redact));
+          } else {
+            out.write(formatStatusText(inspection, redact));
+          }
+          return 1;
+        }
+
+        const refreshCached = (insp: Extract<RunInspection, { state: "running" }>): Extract<RunInspection, { state: "running" }> => {
+          if (cachedResult === null) return insp;
+          const { stderrLog, lines, lastProgress } = readStderrLines(runDir, insp.meta, redact);
+          return {
+            ...insp,
+            elapsedSec: computeElapsedSec(insp.startedAt, Date.now()),
+            stderrLog,
+            stderrTail: lines,
+            lastProgress,
+          };
+        };
+
+        if (waitAbort.signal.aborted) {
+          const cur = refreshCached(inspection);
+          if (json) {
+            out.write(formatJsonRedacted({
+              schema_version: 2,
+              run: cur.run,
+              state: "running",
+              wait_cancelled: true,
+              pid: cur.pid,
+              elapsed_sec: cur.elapsedSec,
+              last_progress: cur.lastProgress,
+              exit: 130,
+            }, redact));
+          } else {
+            err.write(`ds-worker: wait cancelled (detached run ${cur.run} pid=${cur.pid} is still running)\n`);
+          }
+          return 130;
+        }
+
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) {
+          const cur = refreshCached(inspection);
+          if (json) {
+            out.write(formatJsonRedacted({
+              schema_version: 2,
+              run: cur.run,
+              state: "running",
+              role: cur.role,
+              pid: cur.pid,
+              elapsed_sec: cur.elapsedSec,
+              last_progress: cur.lastProgress,
+              stderr_tail: cur.stderrTail,
+              stderr_log: cur.stderrLog,
+              result_path: cur.resultPath,
+            }, redact));
+          } else {
+            const elapsed = cur.elapsedSec === null ? "?" : `${cur.elapsedSec}s`;
+            const progressSuffix = cur.lastProgress !== null ? ` | ${cur.lastProgress}` : "";
+            out.write(redact(`run=${cur.run} state=running pid=${cur.pid} elapsed=${elapsed}${progressSuffix}\n`));
+          }
+          return STILL_RUNNING_EXIT;
+        }
+
+        await sleepAbortable(Math.min(pollMs, remaining), waitAbort.signal);
+      }
+    } finally {
+      this.dispose(ctx);
     }
   }
+}
+
+export function runWait(
+  stateDir: string,
+  args: string[],
+  ctx: SubcommandContext & { signal?: AbortSignal },
+): Promise<number> {
+  return new DetachedWaitLoop().run(stateDir, args, ctx);
 }

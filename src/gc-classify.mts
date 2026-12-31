@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { alive, isProcessAliveNonZombie, readLifecycle, type LifecycleRecord } from "./apply.mts";
-import { readProcessInfo } from "./detach-process.mts";
+import { readProcessInfo } from "./process-info.mts";
 import { IS_WIN32, absent, realPath } from "./io.mts";
 import type { GcOptions } from "./gc-types.mts";
 import { type DetachedSummary, readDetachedSummary, readResultSummary } from "./gc-metadata.mts";

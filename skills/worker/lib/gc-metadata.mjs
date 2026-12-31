@@ -1,7 +1,8 @@
-import { closeSync, constants, fstatSync, readSync } from "node:fs";
+import { isPlainObject } from "./platform/guards.mjs";
+import { readBoundedRegularText } from "./platform/ipc.mjs";
 import { join, sep } from "node:path";
 import { parseTimestampedRunRole } from "./apply.mjs";
-import { IS_WIN32, absent, foldPath, isAbsCleanPath, openNoFollowSync } from "./io.mjs";
+import { IS_WIN32, foldPath, isAbsCleanPath } from "./io.mjs";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mjs";
 const RESULT_MAX_BYTES = 16 * 1024 * 1024;
 const DETACHED_META_MAX_BYTES = 64 * 1024;
@@ -26,58 +27,6 @@ function matchesExpectedRunField(record, expectedRunName) {
     if (!Object.hasOwn(record, "run") || record.run === undefined || record.run === null)
         return true;
     return record.run === expectedRunName;
-}
-function isPlainObject(v) {
-    return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-function readBoundedRegularText(filePath, maxBytes) {
-    let fd;
-    try {
-        fd = openNoFollowSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    }
-    catch (error) {
-        if (absent(error))
-            return { exists: false, text: null };
-        return { exists: true, text: null };
-    }
-    let closeFailed = false;
-    let result;
-    try {
-        const stat = fstatSync(fd);
-        if (!stat.isFile() || stat.size > maxBytes) {
-            result = { exists: true, text: null };
-        }
-        else {
-            const parts = [];
-            const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1));
-            let total = 0;
-            const limit = maxBytes + 1;
-            while (total < limit) {
-                const n = readSync(fd, chunk, 0, Math.min(chunk.length, limit - total), null);
-                if (n === 0)
-                    break;
-                parts.push(Buffer.from(chunk.subarray(0, n)));
-                total += n;
-            }
-            result = total > maxBytes
-                ? { exists: true, text: null }
-                : { exists: true, text: Buffer.concat(parts).toString("utf8") };
-        }
-    }
-    catch {
-        result = { exists: true, text: null };
-    }
-    finally {
-        try {
-            closeSync(fd);
-        }
-        catch {
-            closeFailed = true;
-        }
-    }
-    if (closeFailed)
-        return { exists: true, text: null };
-    return result;
 }
 export function readDetachedSummary(runDir, expectedRunName) {
     const raw = readBoundedRegularText(join(runDir, "detached.json"), DETACHED_META_MAX_BYTES);
