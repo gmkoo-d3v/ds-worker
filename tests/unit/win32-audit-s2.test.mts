@@ -5,17 +5,17 @@ import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { runBashInHands, runFileToolInHands } from "../../src/hands.mts";
-import type { HandsContext } from "../../src/hands.mts";
-import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
-import { isAbsCleanPath } from "../../src/io.mts";
-import { validateWorkerResultV2 } from "../../src/outcome.mts";
-import { resolveContainedPath } from "../../src/tools.mts";
-import { isFlagged, linkRisk, capture } from "../../src/capture.mts";
-import { finalSweep } from "../../src/process-sweep.mts";
-import { DeadlineExceeded } from "../../src/process-watchdog.mts";
-import { applyRun, readLifecycle, writeLifecycle } from "../../src/apply.mts";
-import { runGc } from "../../src/gc.mts";
+import { runBashInHands, runFileToolInHands } from "../../src/hands/hands.mts";
+import type { HandsContext } from "../../src/hands/hands.mts";
+import { prepareRun, removeRun } from "../../src/workspace/isolated-copy.mts";
+import { isAbsCleanPath } from "../../src/platform/io.mts";
+import { validateWorkerResultV2 } from "../../src/outcome/outcome.mts";
+import { resolveContainedPath } from "../../src/tools/tools.mts";
+import { isFlagged, linkRisk, capture } from "../../src/workspace/capture.mts";
+import { finalSweep } from "../../src/platform/process-sweep.mts";
+import { DeadlineExceeded } from "../../src/platform/process-watchdog.mts";
+import { applyRun, readLifecycle, writeLifecycle } from "../../src/apply/apply.mts";
+import { runGc } from "../../src/gc/gc.mts";
 
 const IS_WIN32 = process.platform === "win32";
 

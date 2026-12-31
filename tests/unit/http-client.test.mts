@@ -20,7 +20,7 @@ import {
   parseResponsesBody,
   probeModels,
   validateV3Endpoint,
-} from "../../src/http-client.mts";
+} from "../../src/http/http-client.mts";
 
 const REL_FIXTURES_DIR = fileURLToPath(new URL("../../../../../tools/p0-spikes/fixtures", import.meta.url));
 const FIXTURES_DIR = [

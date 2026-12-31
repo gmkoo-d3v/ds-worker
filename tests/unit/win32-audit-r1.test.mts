@@ -5,15 +5,15 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { applyNamed, lock, writeLifecycle } from "../../src/apply.mts";
-import { capture } from "../../src/capture.mts";
-import { pathsOverlap } from "../../src/config.mts";
-import { resolveDetachedRunDir } from "../../src/detach.mts";
-import { splitWin32CommandLine } from "../../src/detach-process.mts";
-import { runBashInHands } from "../../src/hands.mts";
-import { canonicalPath, foldPath, isAbsCleanPath, resolveGitBashPath } from "../../src/io.mts";
-import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
-import { finalSweep } from "../../src/process-sweep.mts";
+import { applyNamed, lock, writeLifecycle } from "../../src/apply/apply.mts";
+import { capture } from "../../src/workspace/capture.mts";
+import { pathsOverlap } from "../../src/config/config.mts";
+import { resolveDetachedRunDir } from "../../src/detach/detach.mts";
+import { splitWin32CommandLine } from "../../src/detach/detach-process.mts";
+import { runBashInHands } from "../../src/hands/hands.mts";
+import { canonicalPath, foldPath, isAbsCleanPath, resolveGitBashPath } from "../../src/platform/io.mts";
+import { prepareRun, removeRun } from "../../src/workspace/isolated-copy.mts";
+import { finalSweep } from "../../src/platform/process-sweep.mts";
 
 test("F1 (win32): finalSweep never kills a live dummy PID and ignores recycled StartMs", { skip: process.platform !== "win32" }, async () => {
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {

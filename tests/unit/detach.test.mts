@@ -48,11 +48,11 @@ import {
   startProgressHeartbeat,
   verifyDetachedProcessIdentity,
   writeDetachedMetaAtomic,
-} from "../../src/detach.mts";
-import { lock, readLifecycle, writeLifecycle } from "../../src/apply.mts";
-import { readConfigSnapshot } from "../../src/config.mts";
-import { runGc } from "../../src/gc.mts";
-import { validateNonWorkerResultV2, validateWorkerResultV2 } from "../../src/outcome.mts";
+} from "../../src/detach/detach.mts";
+import { lock, readLifecycle, writeLifecycle } from "../../src/apply/apply.mts";
+import { readConfigSnapshot } from "../../src/config/config.mts";
+import { runGc } from "../../src/gc/gc.mts";
+import { validateNonWorkerResultV2, validateWorkerResultV2 } from "../../src/outcome/outcome.mts";
 
 const DS_WORKER_SCRIPT = fileURLToPath(new URL("../../src/ds-worker.mjs", import.meta.url));
 

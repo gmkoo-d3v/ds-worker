@@ -6,10 +6,10 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type * as Setup from "../../src/setup.mts";
-import { readConfigSnapshot, resolveRoleConfig } from "../../src/config.mts";
+import type * as Setup from "../../src/setup/setup.mts";
+import { readConfigSnapshot, resolveRoleConfig } from "../../src/config/config.mts";
 
-const SETUP_URL = new URL("../../src/setup.mjs", import.meta.url).href;
+const SETUP_URL = new URL("../../src/setup/setup.mjs", import.meta.url).href;
 
 function withTemp(fn: (dir: string, setup: typeof Setup) => Promise<void> | void): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "ds-unit-setup-"));

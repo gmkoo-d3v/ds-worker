@@ -1,4 +1,4 @@
-import { IS_WIN32 } from "../io.mts";
+import { IS_WIN32 } from "./io.mts";
 
 export const MAX_PID = 2_147_483_647;
 

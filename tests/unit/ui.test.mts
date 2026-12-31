@@ -7,11 +7,11 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import type * as Ui from "../../src/ui.mts";
-import { readConfigSnapshot, resolveRoleConfig, trustedConfigPath } from "../../src/config.mts";
-import { renderHtml } from "../../src/ui-html.mts";
+import type * as Ui from "../../src/ui/ui.mts";
+import { readConfigSnapshot, resolveRoleConfig, trustedConfigPath } from "../../src/config/config.mts";
+import { renderHtml } from "../../src/ui/ui-html.mts";
 
-const UI_URL = new URL("../../src/ui.mjs", import.meta.url).href;
+const UI_URL = new URL("../../src/ui/ui.mjs", import.meta.url).href;
 
 function rawHttp(opts: {
   port: number;
@@ -2010,7 +2010,7 @@ test("ui runtime preserves invalid DS_ALLOW_DOTENV when saving unrelated setting
 });
 
 test("win32 native: ui uses rundll32.exe for openBrowser and starts with USERPROFILE fallback", { skip: process.platform !== "win32" }, async () => {
-  const srcText = readFileSync(new URL("../../src/ui.mjs", import.meta.url), "utf8");
+  const srcText = readFileSync(new URL("../../src/ui/ui.mjs", import.meta.url), "utf8");
   assert.match(srcText, /rundll32\.exe/);
   assert.match(srcText, /url\.dll,FileProtocolHandler/);
   const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-win32-"));

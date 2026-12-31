@@ -15,9 +15,9 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configPath, overlapsPi, readConfigSnapshot, validateConfigDirAncestors } from "./config.mts";
-import { IS_WIN32, foldPath, onPath, resolveHome } from "./io.mts";
-import { SetupError, updateConfigFileAtomic, validateConfigUpdate } from "./setup.mts";
+import { configPath, overlapsPi, readConfigSnapshot, validateConfigDirAncestors } from "./config/config.mts";
+import { IS_WIN32, foldPath, onPath, resolveHome } from "./platform/io.mts";
+import { SetupError, updateConfigFileAtomic, validateConfigUpdate } from "./setup/setup.mts";
 
 const ROOT = process.env.DS_INSTALL_ROOT || fileURLToPath(new URL("../../..", import.meta.url));
 const SKILL = join(ROOT, "skills", "worker");

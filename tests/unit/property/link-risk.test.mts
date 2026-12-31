@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { linkRisk } from "../../../src/capture.mts";
+import { linkRisk } from "../../../src/workspace/capture.mts";
 
 const RUNS_2000 = { numRuns: 2000 };
 const RUNS_1000 = { numRuns: 1000 };

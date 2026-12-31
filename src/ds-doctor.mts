@@ -22,12 +22,12 @@ import {
   resolveStateDirFromSnapshot,
   sandboxPolicy,
   verifyNetworkPolicy,
-} from "./config.mts";
-import type { ConfigSnapshot, ResolvedRoleConfig } from "./config.mts";
-import { describeV3Endpoint, validateV3Endpoint } from "./http-client.mts";
-import { IS_WIN32, callerDir, onPath, resolveGitBashPath, resolveHome, settle } from "./io.mts";
-import { sandboxBackendForPlatform } from "./sandbox.mts";
-import { runSandboxProbes, runModelAndLiveProbes } from "./ds-doctor-probes.mts";
+} from "./config/config.mts";
+import type { ConfigSnapshot, ResolvedRoleConfig } from "./config/config.mts";
+import { describeV3Endpoint, validateV3Endpoint } from "./http/http-client.mts";
+import { IS_WIN32, callerDir, onPath, resolveGitBashPath, resolveHome, settle } from "./platform/io.mts";
+import { sandboxBackendForPlatform } from "./sandbox/sandbox.mts";
+import { runSandboxProbes, runModelAndLiveProbes } from "./cli/ds-doctor-probes.mts";
 
 function isValidNonNegSafeInt(raw: string): boolean {
   if (!/^\d+$/.test(raw)) return false;

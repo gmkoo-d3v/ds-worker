@@ -6,11 +6,11 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type * as Config from "../../src/config.mts";
-import { findOnPath, isAbsCleanPath, onPath, resolveGitBashPath, resolveHome } from "../../src/io.mts";
-import { updateConfigFileAtomic } from "../../src/setup-storage.mts";
+import type * as Config from "../../src/config/config.mts";
+import { findOnPath, isAbsCleanPath, onPath, resolveGitBashPath, resolveHome } from "../../src/platform/io.mts";
+import { updateConfigFileAtomic } from "../../src/setup/setup-storage.mts";
 
-const CONFIG_URL = new URL("../../src/config.mjs", import.meta.url).href;
+const CONFIG_URL = new URL("../../src/config/config.mjs", import.meta.url).href;
 const EXAMPLE = new URL("../../../../../skills/worker/config.example", import.meta.url);
 const KEYS_ENV = [
   "DS_MODEL", "DS_ENDPOINT", "DS_API_KEY", "DS_API_KEY_ENV", "DS_EFFORT", "DS_WIRE",

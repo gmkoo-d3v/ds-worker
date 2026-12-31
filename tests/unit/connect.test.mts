@@ -20,11 +20,11 @@ import {
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type * as Connect from "../../src/connect.mts";
+import type * as Connect from "../../src/connect/connect.mts";
 
 delete process.env.CODEX_HOME;
 
-const CONNECT_URL = new URL("../../src/connect.mjs", import.meta.url).href;
+const CONNECT_URL = new URL("../../src/connect/connect.mjs", import.meta.url).href;
 
 let cachedWinSid: string | null = null;
 function restrictWin32OwnerOnly(filePath: string): void {

@@ -2,11 +2,11 @@ import { ignoreEpipe } from "./platform/guards.mjs";
 import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import { join } from "node:path";
-import { V3_ALL_KEYS, V3_LEGACY_KEY_MAP, V3_ROLES, buildRedactor, collectSecretValues, configPath, detectLegacyV2Config, findDummyOrShortApiKeyReason, isSecretLikeEnvName, maskApiKeyEnvName, normalizeEffort, overlapsPi, parseAllowDotenv, readConfigSnapshot, realHome, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config.mjs";
-import { describeV3Endpoint, validateV3Endpoint } from "./http-client.mjs";
-import { IS_WIN32, callerDir, onPath, resolveGitBashPath, resolveHome, settle } from "./io.mjs";
-import { sandboxBackendForPlatform } from "./sandbox.mjs";
-import { runSandboxProbes, runModelAndLiveProbes } from "./ds-doctor-probes.mjs";
+import { V3_ALL_KEYS, V3_LEGACY_KEY_MAP, V3_ROLES, buildRedactor, collectSecretValues, configPath, detectLegacyV2Config, findDummyOrShortApiKeyReason, isSecretLikeEnvName, maskApiKeyEnvName, normalizeEffort, overlapsPi, parseAllowDotenv, readConfigSnapshot, realHome, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, verifyNetworkPolicy, } from "./config/config.mjs";
+import { describeV3Endpoint, validateV3Endpoint } from "./http/http-client.mjs";
+import { IS_WIN32, callerDir, onPath, resolveGitBashPath, resolveHome, settle } from "./platform/io.mjs";
+import { sandboxBackendForPlatform } from "./sandbox/sandbox.mjs";
+import { runSandboxProbes, runModelAndLiveProbes } from "./cli/ds-doctor-probes.mjs";
 function isValidNonNegSafeInt(raw) {
     if (!/^\d+$/.test(raw))
         return false;

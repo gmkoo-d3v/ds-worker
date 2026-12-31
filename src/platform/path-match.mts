@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { parse, sep } from "node:path";
-import { IS_WIN32, canonicalPath, fold, foldPath, stripTrailingSep } from "../io.mts";
+import { IS_WIN32, canonicalPath, fold, foldPath, stripTrailingSep } from "./io.mts";
 
 export function toWin32LongPath(p: string): string {
   if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\")) return p;

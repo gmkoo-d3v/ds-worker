@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, readSync, writeSync } from "node:fs";
-import { absent, openNoFollowSync } from "../io.mjs";
+import { absent, openNoFollowSync } from "./io.mjs";
 export function readBoundedFd(fd, opts) {
     if (opts.chunkBytes !== undefined && (!Number.isSafeInteger(opts.chunkBytes) || opts.chunkBytes < 1)) {
         throw new RangeError("invalid chunk size");

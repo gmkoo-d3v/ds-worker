@@ -1,4 +1,4 @@
-import { IS_WIN32 } from "../io.mjs";
+import { IS_WIN32 } from "./io.mjs";
 export const MAX_PID = 2_147_483_647;
 export class ProcessProbe {
     sender;

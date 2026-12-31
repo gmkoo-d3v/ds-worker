@@ -17,7 +17,7 @@ import {
   truncateUtf8,
   validateToolCallArgs,
   walkFiles,
-} from "../../src/tools.mts";
+} from "../../src/tools/tools.mts";
 
 test("tool definitions and role validation enforce 0/4/7 tool split", () => {
   assert.equal(getToolDefinitions("critic").length, 0);
@@ -200,10 +200,10 @@ test("resolveContainedPath and file tools work with symlinked root/cwd (e.g. mac
 });
 
 test("compiled tools.mjs and io.mjs have zero runtime imports of config.mjs (Hands Seatbelt allowlist)", () => {
-  const toolsJs = readFileSync(new URL("../../src/tools.mjs", import.meta.url), "utf8");
-  const ioJs = readFileSync(new URL("../../src/io.mjs", import.meta.url), "utf8");
-  assert.equal(/from\s+["']\.\/config\.mjs["']/.test(toolsJs), false, "tools.mjs must not import config.mjs at runtime");
-  assert.equal(/from\s+["']\.\/config\.mjs["']/.test(ioJs), false, "io.mjs must not import config.mjs at runtime");
+  const toolsJs = readFileSync(new URL("../../src/tools/tools.mjs", import.meta.url), "utf8");
+  const ioJs = readFileSync(new URL("../../src/platform/io.mjs", import.meta.url), "utf8");
+  assert.equal(/from\s+["'](?:\.\.?\/)*(?:config\/)?config\.mjs["']/.test(toolsJs), false, "tools.mjs must not import config.mjs at runtime");
+  assert.equal(/from\s+["'](?:\.\.?\/)*(?:config\/)?config\.mjs["']/.test(ioJs), false, "io.mjs must not import config.mjs at runtime");
 });
 
 test("Astra #8: splitFileLines, read, and grep do not synthesize a phantom trailing blank line", () => {

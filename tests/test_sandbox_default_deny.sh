@@ -48,9 +48,9 @@ import { join } from "node:path";
 
 const SKILL = process.env.SKILL;
 const TMP = realpathSync.native(process.env.TMP);
-const sb = await import(`${SKILL}/lib/sandbox.mjs`);
-const iso = await import(`${SKILL}/lib/isolated-copy.mjs`);
-const hands = await import(`${SKILL}/lib/hands.mjs`);
+const sb = await import(`${SKILL}/lib/sandbox/sandbox.mjs`);
+const iso = await import(`${SKILL}/lib/workspace/isolated-copy.mjs`);
+const hands = await import(`${SKILL}/lib/hands/hands.mjs`);
 
 function pass(name, cond, detail = "") {
   console.log(`${cond ? "PASS" : "FAIL"} ${name}${detail ? ` (${detail})` : ""}`);
@@ -333,7 +333,7 @@ await withRacer(prepA, async (progress) => {
 });
 
 // Observe the real synchronous launcher without replacing Seatbelt.
-const { runGc } = await import(`${SKILL}/lib/gc.mjs`);
+const { runGc } = await import(`${SKILL}/lib/gc/gc.mjs`);
 symlinkSync(outsideCanaryDir, join(prepB.work, "outside-link"));
 writeFileSync(join(prepB.run, "lifecycle.json"), JSON.stringify({
   state: "finalized", pid: process.pid, updated_at: new Date(0).toISOString(),

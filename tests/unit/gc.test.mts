@@ -6,8 +6,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSyn
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inspectLock, lock } from "../../src/apply.mts";
-import { parseDurationMs, runGc } from "../../src/gc.mts";
+import { inspectLock, lock } from "../../src/apply/apply.mts";
+import { parseDurationMs, runGc } from "../../src/gc/gc.mts";
 
 function writeJson(path: string, value: unknown, mtimeDate: Date): void {
   writeFileSync(path, JSON.stringify(value, null, 2));

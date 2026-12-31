@@ -7,7 +7,7 @@ import {
   reportCompleteV2,
   stripNonReportContent,
   validateWorkerResultV2,
-} from "../../src/outcome.mts";
+} from "../../src/outcome/outcome.mts";
 
 const WORKER_HEADINGS = [
   "### STATUS",

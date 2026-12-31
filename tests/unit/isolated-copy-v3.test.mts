@@ -6,8 +6,8 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, 
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RepoRefusalError, copyTree, prepareRun, prepareRunInto, removeRun, runStamp, scanTree, writerRefusal } from "../../src/isolated-copy.mts";
-import { buildV3SandboxCommand, ensureMktempShim } from "../../src/sandbox.mts";
+import { RepoRefusalError, copyTree, prepareRun, prepareRunInto, removeRun, runStamp, scanTree, writerRefusal } from "../../src/workspace/isolated-copy.mts";
+import { buildV3SandboxCommand, ensureMktempShim } from "../../src/sandbox/sandbox.mts";
 
 function git(cwd: string, args: string[]): string {
   const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });

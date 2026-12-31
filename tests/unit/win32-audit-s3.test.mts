@@ -8,16 +8,16 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { LockHeldError, applyNamed, inspectLock, lock, readLifecycle, writeLifecycle } from "../../src/apply.mts";
-import { capture } from "../../src/capture.mts";
-import { pathsOverlap } from "../../src/config.mts";
-import { classifyDetachedRunPsArgs, matchesDetachedRunArgs } from "../../src/detach-process.mts";
-import { runGc } from "../../src/gc.mts";
-import { runFileToolInHands } from "../../src/hands.mts";
-import { isAbsCleanPath, isInvalidWin32Segment } from "../../src/io.mts";
-import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
-import { DeadlineExceeded } from "../../src/process-watchdog.mts";
-import { resolveContainedPath } from "../../src/tools.mts";
+import { LockHeldError, applyNamed, inspectLock, lock, readLifecycle, writeLifecycle } from "../../src/apply/apply.mts";
+import { capture } from "../../src/workspace/capture.mts";
+import { pathsOverlap } from "../../src/config/config.mts";
+import { classifyDetachedRunPsArgs, matchesDetachedRunArgs } from "../../src/detach/detach-process.mts";
+import { runGc } from "../../src/gc/gc.mts";
+import { runFileToolInHands } from "../../src/hands/hands.mts";
+import { isAbsCleanPath, isInvalidWin32Segment } from "../../src/platform/io.mts";
+import { prepareRun, removeRun } from "../../src/workspace/isolated-copy.mts";
+import { DeadlineExceeded } from "../../src/platform/process-watchdog.mts";
+import { resolveContainedPath } from "../../src/tools/tools.mts";
 
 function findRepoRoot(start: string): string {
   let cur = start;

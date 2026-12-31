@@ -9,7 +9,7 @@ import {
   fetchFireworksDocsCatalog,
   isFireworksEndpoint,
   parseFireworksDocsCatalog,
-} from "../../src/fireworks-catalog.mts";
+} from "../../src/http/fireworks-catalog.mts";
 
 const SAMPLE_OPEN_MODELS = `# Open Models
 

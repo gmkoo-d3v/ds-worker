@@ -1,12 +1,12 @@
 import { realpathSync } from "node:fs";
 import { readBoundedFd, writeReply as writeIpcReply } from "./platform/ipc.mjs";
 import { join } from "node:path";
-import { DeadlineExceeded } from "./process-watchdog.mjs";
+import { DeadlineExceeded } from "./platform/process-watchdog.mjs";
 import { fileURLToPath } from "node:url";
-import { capture, captureVerifyChanges } from "./capture.mjs";
-import { serializeCapture, deserializeCapture } from "./capture-serial.mjs";
-import { foldPath } from "./io.mjs";
-import { removeRun } from "./isolated-copy.mjs";
+import { capture, captureVerifyChanges } from "./workspace/capture.mjs";
+import { serializeCapture, deserializeCapture } from "./workspace/capture-serial.mjs";
+import { foldPath } from "./platform/io.mjs";
+import { removeRun } from "./workspace/isolated-copy.mjs";
 const MAX_REQ_BYTES = 16 * 1024 * 1024;
 const MAX_RES_BYTES = 16 * 1024 * 1024;
 export { serializeCapture, deserializeCapture };

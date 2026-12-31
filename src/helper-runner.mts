@@ -1,14 +1,14 @@
 import { realpathSync } from "node:fs";
 import { readBoundedFd, writeReply as writeIpcReply } from "./platform/ipc.mts";
 import { join } from "node:path";
-import { DeadlineExceeded } from "./process-watchdog.mts";
+import { DeadlineExceeded } from "./platform/process-watchdog.mts";
 import { fileURLToPath } from "node:url";
-import { capture, captureVerifyChanges } from "./capture.mts";
-import type { VerifyChanges } from "./capture.mts";
-import { type SerializedCapture, serializeCapture, deserializeCapture } from "./capture-serial.mts";
-import { foldPath } from "./io.mts";
-import { removeRun } from "./isolated-copy.mts";
-import type { Excluded, Scan } from "./isolated-copy.mts";
+import { capture, captureVerifyChanges } from "./workspace/capture.mts";
+import type { VerifyChanges } from "./workspace/capture.mts";
+import { type SerializedCapture, serializeCapture, deserializeCapture } from "./workspace/capture-serial.mts";
+import { foldPath } from "./platform/io.mts";
+import { removeRun } from "./workspace/isolated-copy.mts";
+import type { Excluded, Scan } from "./workspace/isolated-copy.mts";
 
 const MAX_REQ_BYTES = 16 * 1024 * 1024;
 const MAX_RES_BYTES = 16 * 1024 * 1024;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The isolated copy and the metadata scan: what is copied, what is left out, and what counts as changed.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-LIB="${ISOLATION_LIB:-$SKILL/lib/isolated-copy.mjs}"
+LIB="${ISOLATION_LIB:-$SKILL/lib/workspace/isolated-copy.mjs}"
 run_js() { node --input-type=module -e "import * as m from '$LIB'; $1"; }
 
 SRC="$TMP/src"; DST="$TMP/dst"; STATE="$SRC/.ds-state"
@@ -151,7 +151,7 @@ else
 fi
 
 # Capture: what the worker changed in work/, read without ever trusting work/.git.
-CAP="${CAPTURE_LIB:-$SKILL/lib/capture.mjs}"
+CAP="${CAPTURE_LIB:-$SKILL/lib/workspace/capture.mjs}"
 # prep_run NAME: copies $TMP/NAME.src to the run's base/, base/ to work/, and keeps the scan of work/.
 prep_run() {
   R="$TMP/run-$1"; W="$R/work"; mkdir -p "$R"

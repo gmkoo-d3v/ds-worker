@@ -1,5 +1,5 @@
 import { chmodSync, closeSync, constants, fsyncSync, linkSync, openSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeSync, } from "node:fs";
-import { IS_WIN32, absent, openNoFollowSync } from "../io.mjs";
+import { IS_WIN32, absent, openNoFollowSync } from "./io.mjs";
 export class SharedArraySleeper {
     buf;
     constructor() {

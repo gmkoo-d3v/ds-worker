@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { armDeadlineTimer, runWithWatchdog } from "../../src/process-watchdog.mts";
+import { armDeadlineTimer, runWithWatchdog } from "../../src/platform/process-watchdog.mts";
 
 test("exactEnv: true strips parent secrets while preserving explicit env and PWD", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-watchdog-exact-"));

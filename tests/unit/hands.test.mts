@@ -4,11 +4,11 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRedactor } from "../../src/config.mts";
-import { formatBashToolOutput, runBashInHands, runFileToolInHands } from "../../src/hands.mts";
-import type { HandsContext } from "../../src/hands.mts";
-import { processTable } from "../../src/process-sweep.mts";
-import { MAX_HANDS_REQ_BYTES, MAX_TOOL_OUTPUT_BYTES } from "../../src/tools.mts";
+import { buildRedactor } from "../../src/config/config.mts";
+import { formatBashToolOutput, runBashInHands, runFileToolInHands } from "../../src/hands/hands.mts";
+import type { HandsContext } from "../../src/hands/hands.mts";
+import { processTable } from "../../src/platform/process-sweep.mts";
+import { MAX_HANDS_REQ_BYTES, MAX_TOOL_OUTPUT_BYTES } from "../../src/tools/tools.mts";
 
 function makeHandsFixture(cancel: AbortSignal = new AbortController().signal, deadlineMs?: number): {
   root: string;

@@ -2,7 +2,7 @@ import { ignoreEpipe } from "./platform/guards.mts";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { writeLifecycle } from "./apply.mts";
+import { writeLifecycle } from "./apply/apply.mts";
 import {
   buildRedactor,
   canonicalPath,
@@ -13,7 +13,7 @@ import {
   readConfigSnapshot,
   resolveStateDirFromSnapshot,
   sandboxPolicy,
-} from "./config.mts";
+} from "./config/config.mts";
 import {
   DetachRefusalError,
   STAGED_RESULT_FILENAME,
@@ -21,17 +21,17 @@ import {
   readDetachedMetaDetailed,
   resolveDetachedRunDir,
   spawnDetachedRun,
-} from "./detach.mts";
-import { callerDir, headLines, insideFolder, settle, tailLines } from "./io.mts";
-import { stateChild, writerRefusal } from "./isolated-copy.mts";
-import { executionOf } from "./outcome.mts";
-import { runConnect } from "./connect.mts";
-import { runMcp } from "./mcp.mts";
-import { runSetup } from "./setup.mts";
-import { runUi } from "./ui.mts";
-import { Refusal, isOptionLikeValue, parseArgs, buildDetachedChildArgs } from "./ds-worker-cli.mts";
-import type { Redact, Lifecycle, RunContext, ActiveDetachedContext } from "./ds-worker-cli.mts";
-import { safeJson, recordDetachedFailure } from "./ds-worker-result.mts";
+} from "./detach/detach.mts";
+import { callerDir, headLines, insideFolder, settle, tailLines } from "./platform/io.mts";
+import { stateChild, writerRefusal } from "./workspace/isolated-copy.mts";
+import { executionOf } from "./outcome/outcome.mts";
+import { runConnect } from "./connect/connect.mts";
+import { runMcp } from "./mcp/mcp.mts";
+import { runSetup } from "./setup/setup.mts";
+import { runUi } from "./ui/ui.mts";
+import { Refusal, isOptionLikeValue, parseArgs, buildDetachedChildArgs } from "./cli/ds-worker-cli.mts";
+import type { Redact, Lifecycle, RunContext, ActiveDetachedContext } from "./cli/ds-worker-cli.mts";
+import { safeJson, recordDetachedFailure } from "./cli/ds-worker-result.mts";
 import {
   stripDataVolumePrefix,
   isSameOrInsidePath,
@@ -40,10 +40,10 @@ import {
   collectCliFileDeniedRoots,
   validateRunInputs,
   checkStatePolicy,
-} from "./ds-worker-validate.mts";
-import { applyCmd, gcCmd, statusCmd, waitCmd, cancelCmd } from "./ds-worker-subcommands.mts";
-import { runWorkerV3 } from "./ds-worker-worker.mts";
-import { runReaderV3 } from "./ds-worker-reader.mts";
+} from "./cli/ds-worker-validate.mts";
+import { applyCmd, gcCmd, statusCmd, waitCmd, cancelCmd } from "./cli/ds-worker-subcommands.mts";
+import { runWorkerV3 } from "./cli/ds-worker-worker.mts";
+import { runReaderV3 } from "./cli/ds-worker-reader.mts";
 
 const PROCESS_START_MS = performance.now();
 const DS_WORKER_ENTRY = fileURLToPath(import.meta.url);

@@ -28,8 +28,8 @@ import {
   serializeConfigValue,
   shouldBlockProjectSecrets,
   verifyNetworkPolicy,
-} from "../../src/config.mts";
-import { validateWorkerResultV2 } from "../../src/outcome.mts";
+} from "../../src/config/config.mts";
+import { validateWorkerResultV2 } from "../../src/outcome/outcome.mts";
 
 test("secret collisions preserve v2 enums, hashes and apply paths while masking free text", () => {
   const root = process.platform === "win32" ? "C:\\worker" : "/worker";

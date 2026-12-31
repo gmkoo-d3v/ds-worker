@@ -1,5 +1,5 @@
 import { readBoundedFd, writeReply as writeIpcReply } from "./platform/ipc.mjs";
-import { MAX_HANDS_REQ_BYTES, executeFileTool } from "./tools.mjs";
+import { MAX_HANDS_REQ_BYTES, executeFileTool } from "./tools/tools.mjs";
 const MAX_REQ_BYTES = MAX_HANDS_REQ_BYTES;
 const MAX_RES_BYTES = 1024 * 1024;
 function writeReply(payload) {

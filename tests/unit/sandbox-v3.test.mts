@@ -19,7 +19,7 @@ import {
   loadV3Profile,
   sandboxBackendForPlatform,
   userSecretDenyPaths,
-} from "../../src/sandbox.mts";
+} from "../../src/sandbox/sandbox.mts";
 
 test("escapeSbplString escapes quotes and backslashes and rejects control chars", () => {
   assert.equal(escapeSbplString('/a/b"c\\d'), '/a/b\\"c\\\\d');

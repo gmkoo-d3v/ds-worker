@@ -7,14 +7,14 @@ import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { applyRun, writeLifecycle } from "../../src/apply.mts";
-import { capture, linkRisk } from "../../src/capture.mts";
-import { readProcessInfo, splitWin32CommandLine } from "../../src/detach-process.mts";
-import { runBashInHands } from "../../src/hands.mts";
-import { canonicalPath, findOnPath, resolveGitBashPath } from "../../src/io.mts";
-import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
-import { finalSweep } from "../../src/process-sweep.mts";
-import { executeFileTool } from "../../src/tools.mts";
+import { applyRun, writeLifecycle } from "../../src/apply/apply.mts";
+import { capture, linkRisk } from "../../src/workspace/capture.mts";
+import { readProcessInfo, splitWin32CommandLine } from "../../src/detach/detach-process.mts";
+import { runBashInHands } from "../../src/hands/hands.mts";
+import { canonicalPath, findOnPath, resolveGitBashPath } from "../../src/platform/io.mts";
+import { prepareRun, removeRun } from "../../src/workspace/isolated-copy.mts";
+import { finalSweep } from "../../src/platform/process-sweep.mts";
+import { executeFileTool } from "../../src/tools/tools.mts";
 
 function findRepoRoot(): string {
   const here = fileURLToPath(new URL(".", import.meta.url));
@@ -240,7 +240,7 @@ test("M3 (win32): atomicReleaseLockDir survives 6-way parallel lock contention w
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ds-s1-m3-")));
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { recursive: true });
-  const applyUrl = new URL("../../src/apply.mjs", import.meta.url).href;
+  const applyUrl = new URL("../../src/apply/apply.mjs", import.meta.url).href;
   const workerCode = `import { LockHeldError, lock } from ${JSON.stringify(applyUrl)}; const stateDir = process.argv[1]; for (let i = 0; i < 12; i++) { for (;;) { try { const rel = lock(stateDir, "m3-key", "m3", [], "apply"); rel(); break; } catch (e) { if (e instanceof LockHeldError) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); continue; } throw e; } } }`;
   try {
     const procs = Array.from({ length: 6 }, () => spawn(process.execPath, ["--input-type=module", "-e", workerCode, stateDir], { stdio: "pipe", windowsHide: true }));

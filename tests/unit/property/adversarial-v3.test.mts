@@ -1,6 +1,6 @@
 import "../isolated-env.mts";
-import { runAgentLoop } from "../../../src/agent-loop.mts";
-import { executeFileTool, TOOL_NAMES_WORKER, validateToolCallArgs } from "../../../src/tools.mts";
+import { runAgentLoop } from "../../../src/runtime/agent-loop.mts";
+import { executeFileTool, TOOL_NAMES_WORKER, validateToolCallArgs } from "../../../src/tools/tools.mts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,9 +10,9 @@ import fc from "fast-check";
 import {
   buildRedactor, ConfigError, evaluateVerifyNetworkPolicy, readConfigSnapshot,
   redactJsonValue, resolveRoleConfig, V3_ROLES,
-} from "../../../src/config.mts";
-import { parseChatSseStream, ProtocolError } from "../../../src/http-client.mts";
-import { runSetup } from "../../../src/setup.mts";
+} from "../../../src/config/config.mts";
+import { parseChatSseStream, ProtocolError } from "../../../src/http/http-client.mts";
+import { runSetup } from "../../../src/setup/setup.mts";
 
 const runs = { numRuns: 64, seed: 0x342 };
 const scratch = () => realpathSync.native(mkdtempSync(join(process.env.HOME!, "property-")));

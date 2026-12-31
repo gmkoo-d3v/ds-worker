@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { candidates, copyTree, scanTree } from "../../../src/isolated-copy.mts";
+import { candidates, copyTree, scanTree } from "../../../src/workspace/isolated-copy.mts";
 
 const NAMES = ["a", "b", "c", "d", "e"];
 const rel = fc.array(fc.constantFrom(...NAMES), { minLength: 1, maxLength: 2 }).map((p) => p.join("/"));

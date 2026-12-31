@@ -6,9 +6,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, u
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { capture, captureVerifyChanges, cleanGitEnv, isFlagged } from "../../src/capture.mts";
-import { scanTree } from "../../src/isolated-copy.mts";
-import { DeadlineExceeded } from "../../src/process-watchdog.mts";
+import { capture, captureVerifyChanges, cleanGitEnv, isFlagged } from "../../src/workspace/capture.mts";
+import { scanTree } from "../../src/workspace/isolated-copy.mts";
+import { DeadlineExceeded } from "../../src/platform/process-watchdog.mts";
 
 const FLAGGED = ['.gitattributes', 'sub/.gitmodules', 'a/b/.gitignore', '.GitAttributes', '.git‌attributes',
   '.github/workflows/ci.yml', '.github/actions/x/action.yml', '.opencode/agent/a.md', 'x/.opencode/y', 'opencode.json', 'sub/opencode.jsonc',
@@ -284,7 +284,7 @@ fs.lstatSync = function (p, ...args) {
 require("node:module").syncBuiltinESMExports();
 `);
     const captureExt = import.meta.url.endsWith(".mjs") ? "mjs" : "mts";
-    const captureUrl = new URL(`../../src/capture.${captureExt}`, import.meta.url).href;
+    const captureUrl = new URL(`../../src/workspace/capture.${captureExt}`, import.meta.url).href;
     const child = spawnSync(
       process.execPath,
       [
@@ -375,7 +375,7 @@ fs.lstatSync = function (p, ...args) {
 require("node:module").syncBuiltinESMExports();
 `);
     const captureExt = import.meta.url.endsWith(".mjs") ? "mjs" : "mts";
-    const captureUrl = new URL(`../../src/capture.${captureExt}`, import.meta.url).href;
+    const captureUrl = new URL(`../../src/workspace/capture.${captureExt}`, import.meta.url).href;
     const child = spawnSync(
       process.execPath,
       [

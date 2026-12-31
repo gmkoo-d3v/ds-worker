@@ -6,8 +6,8 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { estimateTokens, RefusalError, loadAttachmentsNoFollow, runAgentLoop, stripThinkBlocks } from "../../src/agent-loop.mts";
-import type { ResolvedRoleConfig } from "../../src/config.mts";
+import { estimateTokens, RefusalError, loadAttachmentsNoFollow, runAgentLoop, stripThinkBlocks } from "../../src/runtime/agent-loop.mts";
+import type { ResolvedRoleConfig } from "../../src/config/config.mts";
 
 const REL_FIXTURES_DIR = fileURLToPath(new URL("../../../../../tools/p0-spikes/fixtures", import.meta.url));
 const FIXTURES_DIR = [
@@ -1569,7 +1569,7 @@ test("P5.9 M6 + M8: partial zero completion_tokens adds output estimate, and Lin
 });
 
 test("FINAL-r14 B6 + B7 (Astra M4, L3): zero prompt_tokens/completion_tokens substitute estimates without total_tokens, and toolsExecuted records tool names", async (t) => {
-  const { runAgentLoop } = await import("../../src/agent-loop.mts");
+  const { runAgentLoop } = await import("../../src/runtime/agent-loop.mts");
   const { createServer } = await import("node:http");
   let callCount = 0;
   const server = createServer((_req, res) => {
@@ -1612,7 +1612,7 @@ test("FINAL-r14 B6 + B7 (Astra M4, L3): zero prompt_tokens/completion_tokens sub
 });
 
 test("FINAL-r15 B6 (R15-M9): explicit zero prompt_tokens or completion_tokens apply independent estimates even with positive total_tokens", async (t) => {
-  const { runAgentLoop } = await import("../../src/agent-loop.mts");
+  const { runAgentLoop } = await import("../../src/runtime/agent-loop.mts");
   const { createServer } = await import("node:http");
   let usage: Record<string, number> = { prompt_tokens: 0, completion_tokens: 25, total_tokens: 25 };
   const server = createServer((_req, res) => {
@@ -1650,7 +1650,7 @@ test("FINAL-r15 B6 (R15-M9): explicit zero prompt_tokens or completion_tokens ap
 });
 
 test("FINAL-r16 B6 (Astra M5): Responses reasoning-only EMPTY_OUTPUT charges observed reasoning tokens", async (t) => {
-  const { runAgentLoop } = await import("../../src/agent-loop.mts");
+  const { runAgentLoop } = await import("../../src/runtime/agent-loop.mts");
   const { createServer } = await import("node:http");
   const server = createServer((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
@@ -1691,7 +1691,7 @@ test("FINAL-r16 B6 (Astra M5): Responses reasoning-only EMPTY_OUTPUT charges obs
 });
 
 test("FINAL-r17 (Neon MEDIUM-1): INCOMPLETE, pre-refusal output_text, and refusal-only replies charge tokens under separate reasoning_tokens", async (t) => {
-  const { runAgentLoop } = await import("../../src/agent-loop.mts");
+  const { runAgentLoop } = await import("../../src/runtime/agent-loop.mts");
   const { createServer } = await import("node:http");
   let mode: "incomplete" | "pre-refusal" | "refusal-only" = "incomplete";
   const server = createServer((_req, res) => {
@@ -1762,7 +1762,7 @@ test("FINAL-r17 (Neon MEDIUM-1): INCOMPLETE, pre-refusal output_text, and refusa
 });
 
 test("FINAL-r17b Option A (Astra #8): Responses refusal BEFORE trailing reasoning item still charges reasoning tokens", async (t) => {
-  const { runAgentLoop } = await import("../../src/agent-loop.mts");
+  const { runAgentLoop } = await import("../../src/runtime/agent-loop.mts");
   const { createServer } = await import("node:http");
   const server = createServer((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });

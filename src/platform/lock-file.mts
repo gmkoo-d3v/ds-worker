@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, renameSync, rmdirSync, unlinkSync, type Stats } from "node:fs";
 import { join } from "node:path";
-import { absent } from "../io.mts";
+import { absent } from "./io.mts";
 import { readSmallNoFollow } from "./ipc.mts";
 import { ProcessProbe } from "./process-probe.mts";
 

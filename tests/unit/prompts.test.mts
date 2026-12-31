@@ -1,9 +1,9 @@
 import "./isolated-env.mts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { V3_ROLES } from "../../src/config.mts";
-import { ROLE_SPECS, buildUserMessage, getRolePrompt } from "../../src/prompts.mts";
-import { reportCompleteV2 } from "../../src/outcome.mts";
+import { V3_ROLES } from "../../src/config/config.mts";
+import { ROLE_SPECS, buildUserMessage, getRolePrompt } from "../../src/runtime/prompts.mts";
+import { reportCompleteV2 } from "../../src/outcome/outcome.mts";
 
 test("all 5 native prompts load without YAML frontmatter or OpenCode-specific text", () => {
   for (const role of V3_ROLES) {

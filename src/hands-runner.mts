@@ -1,6 +1,6 @@
 import { readBoundedFd, writeReply as writeIpcReply } from "./platform/ipc.mts";
-import type { V3Role } from "./config.mts";
-import { MAX_HANDS_REQ_BYTES, executeFileTool } from "./tools.mts";
+import type { V3Role } from "./config/config.mts";
+import { MAX_HANDS_REQ_BYTES, executeFileTool } from "./tools/tools.mts";
 
 const MAX_REQ_BYTES = MAX_HANDS_REQ_BYTES;
 const MAX_RES_BYTES = 1024 * 1024;

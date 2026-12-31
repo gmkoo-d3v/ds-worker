@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { absent } from "../io.mjs";
+import { absent } from "./io.mjs";
 import { readSmallNoFollow } from "./ipc.mjs";
 import { ProcessProbe } from "./process-probe.mjs";
 export function parseLockMeta(raw) {

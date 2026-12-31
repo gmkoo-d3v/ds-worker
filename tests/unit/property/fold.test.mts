@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { fold, isFlagged } from "../../../src/capture.mts";
+import { fold, isFlagged } from "../../../src/workspace/capture.mts";
 
 const RUNS = { numRuns: 20000 };
 const anyText = fc.string({ unit: "binary", maxLength: 12 });

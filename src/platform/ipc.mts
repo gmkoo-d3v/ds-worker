@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, readSync, writeSync } from "node:fs";
-import { absent, openNoFollowSync } from "../io.mts";
+import { absent, openNoFollowSync } from "./io.mts";
 
 export interface BoundedReadOptions {
   readonly maxBytes: number;

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import fc from "fast-check";
-import { finalSweep, parseTable, targets } from "../../../src/process-sweep.mts";
-import type { Row, Snapshot } from "../../../src/process-sweep.mts";
+import { finalSweep, parseTable, targets } from "../../../src/platform/process-sweep.mts";
+import type { Row, Snapshot } from "../../../src/platform/process-sweep.mts";
 
 const RUNS_2000 = { numRuns: 2000 };
 const RUNS_1500 = { numRuns: 1500 };

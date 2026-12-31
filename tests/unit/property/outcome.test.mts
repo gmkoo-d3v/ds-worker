@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { exitWithFailOnVerdict, heading, outcomeOf, parseCriticVerdict, parseWorkerVerdict, reportComplete, reportCompleteV2, totalReserveMs } from "../../../src/outcome.mts";
-import type { Reason, RunState } from "../../../src/outcome.mts";
+import { exitWithFailOnVerdict, heading, outcomeOf, parseCriticVerdict, parseWorkerVerdict, reportComplete, reportCompleteV2, totalReserveMs } from "../../../src/outcome/outcome.mts";
+import type { Reason, RunState } from "../../../src/outcome/outcome.mts";
 
 const D12: Array<[string, number, (r: RunState) => boolean]> = [
   ["UNRESTRICTED_AGENT", 3, (r) => r.givenUp === "unrestricted"],

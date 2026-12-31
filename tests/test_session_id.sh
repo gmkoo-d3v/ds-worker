@@ -22,7 +22,7 @@ out="$(node --input-type=module -e '
   const rows = processTable()?.rows ?? [];
   const sid = (pid) => rows.find((row) => row.pid === pid)?.sid ?? "none";
   console.log(JSON.stringify({ leader: child.pid, leaderSid: sid(child.pid), own: sid(pids.own), orphan: sid(pids.orphan), apart: pids.apart, apartSid: sid(pids.apart), self: sid(process.pid), started: rows.find((row) => row.pid === child.pid)?.started ?? "" }));
-' "$SKILL/lib/process-sweep.mjs" "$TMP" 2>&1)"
+' "$SKILL/lib/platform/process-sweep.mjs" "$TMP" 2>&1)"
 echo "$out" | grep -q '^{' || echo "$out"
 v() { jq -r "$1" <<<"$out" 2>/dev/null; }
 same() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" = "$2" ]; }

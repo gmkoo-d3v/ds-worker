@@ -33,11 +33,11 @@ import {
   promoteStagedResultFile,
   readLifecycle,
   writeLifecycle,
-} from "../../src/apply.mts";
-import { capture } from "../../src/capture.mts";
-import { prepareRunInto } from "../../src/isolated-copy.mts";
+} from "../../src/apply/apply.mts";
+import { capture } from "../../src/workspace/capture.mts";
+import { prepareRunInto } from "../../src/workspace/isolated-copy.mts";
 
-const APPLY_MODULE_URL = new URL("../../src/apply.mjs", import.meta.url).href;
+const APPLY_MODULE_URL = new URL("../../src/apply/apply.mjs", import.meta.url).href;
 
 function initGitRepo(repo: string, initialFiles: Record<string, string>): void {
   mkdirSync(repo, { recursive: true });
@@ -1328,7 +1328,7 @@ test("P5.9 H5 + H3 + M1 + M2 + M4 + M7: apply rescue-move preserves post-lstat e
 });
 
 test("FINAL-r15 B2 (R15-H5, M3, M5, M6, M7, L2, L3): rescue archive preserves open-FD edits, readLifecycleDetailed EIO, corrupt staged publish_error, and closeSync EIO", { skip: process.platform === "win32" }, async () => {
-  const { readLifecycleDetailed, readJsonResultFile, promoteStagedResultFile, STAGED_RESULT_FILENAME } = await import("../../src/apply.mts");
+  const { readLifecycleDetailed, readJsonResultFile, promoteStagedResultFile, STAGED_RESULT_FILENAME } = await import("../../src/apply/apply.mts");
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ds-apply-r15-")));
   const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
   const origOpen = fsCjs.openSync;

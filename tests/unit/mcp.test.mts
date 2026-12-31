@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { isPidAlive, isSafeRunId } from "../../src/detach.mts";
+import { isPidAlive, isSafeRunId } from "../../src/detach/detach.mts";
 import {
   DEFAULT_PROTOCOL_VERSION,
   MCP_TOOLS,
@@ -27,8 +27,8 @@ import {
   negotiateProtocolVersion,
   runMcp,
   trimIncompleteUtf8Tail,
-} from "../../src/mcp.mts";
-import { validateDsRunArgs } from "../../src/mcp-validation.mts";
+} from "../../src/mcp/mcp.mts";
+import { validateDsRunArgs } from "../../src/mcp/mcp-validation.mts";
 
 const DS_WORKER_SCRIPT = fileURLToPath(new URL("../../src/ds-worker.mjs", import.meta.url));
 
@@ -2674,8 +2674,8 @@ if (args[0] === "cancel") {
 });
 
 test("FINAL-r14 B5 (Neon M1, Astra M6): isTerminalWaitOutput rejects REFUSED and mismatched runId, and Linux blocks /proc and /sys", { skip: process.platform === "win32" }, async () => {
-  const { isTerminalWaitOutput } = await import("../../src/mcp-protocol.mts");
-  const { collectDeniedRoots } = await import("../../src/mcp-validation.mts");
+  const { isTerminalWaitOutput } = await import("../../src/mcp/mcp-protocol.mts");
+  const { collectDeniedRoots } = await import("../../src/mcp/mcp-validation.mts");
 
   assert.equal(isTerminalWaitOutput(JSON.stringify({ run: "r1", outcome: "REFUSED", execution: "refused" }), "r1"), false);
   assert.equal(isTerminalWaitOutput(JSON.stringify({ run: "r2", outcome: "CLEAN_RESULT", execution: "completed" }), "r1"), false);
@@ -2693,8 +2693,8 @@ test("FINAL-r14 B5 (Neon M1, Astra M6): isTerminalWaitOutput rejects REFUSED and
 });
 
 test("FINAL-r15 B5 (R15-M11, L1): isTruncatedTerminalWaitPrefix rejects REFUSED/mismatched run and mcp --config --help exits 2", async () => {
-  const { isTruncatedTerminalWaitPrefix, isTerminalWaitOutput } = await import("../../src/mcp-protocol.mts");
-  const { runMcp } = await import("../../src/mcp.mts");
+  const { isTruncatedTerminalWaitPrefix, isTerminalWaitOutput } = await import("../../src/mcp/mcp-protocol.mts");
+  const { runMcp } = await import("../../src/mcp/mcp.mts");
   assert.equal(isTruncatedTerminalWaitPrefix('{"run":"r1","outcome":"CLEAN_RESULT"', "r1"), true);
   assert.equal(isTruncatedTerminalWaitPrefix('{"run":"r1","outcome":"REFUSED"', "r1"), false);
   assert.equal(isTruncatedTerminalWaitPrefix('{"run":"r2","outcome":"CLEAN_RESULT"', "r1"), false);
