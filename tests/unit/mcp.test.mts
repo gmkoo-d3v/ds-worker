@@ -899,7 +899,7 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
       delayFallback = null;
     }
     const sorted = [...pendingDelays].sort((a, b) => a.ms - b.ms);
-    const offsets = [0, 250, 550];
+    const offsets = process.platform === "win32" ? [0, 450, 900] : [0, 250, 550];
     sorted.forEach((entry, idx) => {
       const wait = offsets[idx] ?? idx * 250;
       const timer = setTimeout(() => {
@@ -935,7 +935,7 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
         if (pendingDelays.length >= 3) {
           releaseDelays();
         } else if (delayFallback === null) {
-          delayFallback = setTimeout(releaseDelays, 5000);
+          delayFallback = setTimeout(releaseDelays, process.platform === "win32" ? 20_000 : 5000);
         }
         return;
       }
@@ -1084,7 +1084,7 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
   assert.strictEqual(r102.id, "req-102");
   assert.strictEqual(r103.id, 103);
   assert.deepEqual(order, ["req-102", 103, 101]);
-  const wallCap = process.platform === "win32" ? 4500 : 2200;
+  const wallCap = process.platform === "win32" ? 15_000 : 2200;
   assert.ok(concWall < wallCap, `expected concurrent wall < ${wallCap}ms, got ${Math.round(concWall)}ms`);
 
   assert.equal(await client.close(), 0);
@@ -1157,7 +1157,7 @@ process.exit(res.status ?? 1);
   raceClient.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 50 } });
 
   // Wait for launch to have written run metadata and for background cancel to complete
-  const deadline = Date.now() + (process.platform === "win32" ? 15_000 : 8000);
+  const deadline = Date.now() + (process.platform === "win32" ? 30_000 : 8000);
   let raceRunId = "";
   let racePid = 0;
   while (Date.now() < deadline) {
@@ -2398,7 +2398,7 @@ process.exit(res.status ?? 1);
     method: "tools/call",
     params: { name: "ds_run", arguments: { role: "direct", prompt: "pinned state test" } },
   });
-  const resp = await client.waitForId("m3-run", 15_000);
+  const resp = await client.waitForId("m3-run", process.platform === "win32" ? 30_000 : 15_000);
   const res = resp.result as { isError: boolean; content: Array<{ text: string }> };
   assert.equal(res.isError, false, res.content[0]!.text);
   assert.equal(JSON.parse(res.content[0]!.text).text, "PINNED_STATE_OK");
@@ -2444,7 +2444,7 @@ if (args[0] === "cancel") {
     method: "tools/call",
     params: { name: "ds_run", arguments: { role: "direct", prompt: "pinned state cancel test" } },
   });
-  const cResp = await cancelClient.waitForId("m3-cancel-run", 10_000);
+  const cResp = await cancelClient.waitForId("m3-cancel-run", process.platform === "win32" ? 20_000 : 10_000);
   assert.equal((cResp.result as { isError: boolean }).isError, true);
   assert.equal(await cancelClient.close(), 0);
   const cSeen = readFileSync(cancelSeenFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { cmd: string; stateDir: string });

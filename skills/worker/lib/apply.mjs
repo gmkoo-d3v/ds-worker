@@ -1793,7 +1793,7 @@ function remove(guard, change, hash, written, rescueDir, onMutated) {
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
-function claim(locks, at, token, warnings) {
+function claim(locks, at, token, warnings, lastRenameErr) {
     let fresh = "";
     for (let i = 0; i < 8; i += 1) {
         const cand = join(locks, `.new-${randomBytes(6).toString("hex")}`);
@@ -1827,8 +1827,14 @@ function claim(locks, at, token, warnings) {
             const code = error.code;
             if (code === "EEXIST" || code === "ENOTEMPTY")
                 return false;
-            if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY"))
-                return false;
+            if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+                if (lstatSync(at, { throwIfNoEntry: false }) !== undefined)
+                    return false;
+                if (lastRenameErr !== undefined) {
+                    lastRenameErr.err = error;
+                    return false;
+                }
+            }
         }
         throw error;
     }
@@ -1941,8 +1947,10 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
     };
     const token = `${process.pid} ${randomBytes(8).toString("hex")} ${kind}`;
     let lastSeenKind = "apply";
+    const lastRenameErr = { err: undefined };
     for (let attempt = 0; attempt < 2; attempt += 1) {
-        if (claim(locks, path, token, warnings))
+        lastRenameErr.err = undefined;
+        if (claim(locks, path, token, warnings, lastRenameErr))
             return () => {
                 if (holder(path) === token) {
                     const left = atomicReleaseLockDir(path);
@@ -1982,6 +1990,9 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
                     warnings.push(`could not remove ${breaker}: ${text(error)}`);
             }
         }
+    }
+    if (lastRenameErr.err !== undefined && lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+        throw lastRenameErr.err;
     }
     throw held(path, false, lastSeenKind);
 }

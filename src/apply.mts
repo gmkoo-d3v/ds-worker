@@ -1777,7 +1777,7 @@ function listing(paths: string[]): string {
   return paths.map((path) => `\n  ${path}`).join("");
 }
 
-function claim(locks: string, at: string, token: string, warnings: string[]): boolean {
+function claim(locks: string, at: string, token: string, warnings: string[], lastRenameErr?: { err: unknown }): boolean {
   let fresh = "";
   for (let i = 0; i < 8; i += 1) {
     const cand = join(locks, `.new-${randomBytes(6).toString("hex")}`);
@@ -1805,7 +1805,13 @@ function claim(locks: string, at: string, token: string, warnings: string[]): bo
     if (renaming) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EEXIST" || code === "ENOTEMPTY") return false;
-      if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) return false;
+      if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+        if (lstatSync(at, { throwIfNoEntry: false }) !== undefined) return false;
+        if (lastRenameErr !== undefined) {
+          lastRenameErr.err = error;
+          return false;
+        }
+      }
     }
     throw error;
   }
@@ -1908,8 +1914,10 @@ export function lock(stateDir: string, key: string, what: string, warnings: stri
   };
   const token = `${process.pid} ${randomBytes(8).toString("hex")} ${kind}`;
   let lastSeenKind: LockKind = "apply";
+  const lastRenameErr: { err: unknown } = { err: undefined };
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (claim(locks, path, token, warnings)) return () => {
+    lastRenameErr.err = undefined;
+    if (claim(locks, path, token, warnings, lastRenameErr)) return () => {
       if (holder(path) === token) {
         const left = atomicReleaseLockDir(path);
         if (left.length > 0) throw new Error(`could not remove ${left.join(", ")}`);
@@ -1940,6 +1948,9 @@ export function lock(stateDir: string, key: string, what: string, warnings: stri
         if (!absent(error)) warnings.push(`could not remove ${breaker}: ${text(error)}`);
       }
     }
+  }
+  if (lastRenameErr.err !== undefined && lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+    throw lastRenameErr.err;
   }
   throw held(path, false, lastSeenKind);
 }

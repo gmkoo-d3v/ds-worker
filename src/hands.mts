@@ -422,6 +422,56 @@ function buildNonSandboxEnv(ctx: HandsContext): Record<string, string> {
   };
 }
 
+function tryRemoveShortCwdOnce(shortLink: string | null, shortTmp: string | null): boolean {
+  let done = true;
+  if (shortLink !== null) {
+    try {
+      const st = lstatSync(shortLink, { throwIfNoEntry: false });
+      if (st !== undefined && st.isSymbolicLink()) {
+        rmdirSync(shortLink);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") done = false;
+    }
+  }
+  if (done && shortTmp !== null) {
+    try {
+      const st = lstatSync(shortTmp, { throwIfNoEntry: false });
+      if (st !== undefined) {
+        rmdirSync(shortTmp);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") done = false;
+    }
+  }
+  return done;
+}
+
+function cleanupShortCwdAlias(shortLink: string | null, shortTmp: string | null): void {
+  if (shortLink === null && shortTmp === null) return;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (tryRemoveShortCwdOnce(shortLink, shortTmp)) return;
+    if (attempt + 1 < 5) Atomics.wait(sleepBuf, 0, 0, 25);
+  }
+  let remaining = 20;
+  const retry = (): void => {
+    if (tryRemoveShortCwdOnce(shortLink, shortTmp)) return;
+    remaining -= 1;
+    if (remaining > 0) {
+      const t = setTimeout(retry, 150);
+      t.unref();
+    }
+  };
+  const t = setTimeout(retry, 150);
+  t.unref();
+  process.once("exit", () => {
+    tryRemoveShortCwdOnce(shortLink, shortTmp);
+  });
+}
+
 export async function runFileToolInHands(
   ctx: HandsContext,
   toolName: FileToolName,
@@ -509,14 +559,9 @@ export async function runFileToolInHands(
         }
         spawnCwd = shortLink;
       } catch {
-        if (shortLink !== null) {
-          try { rmdirSync(shortLink); } catch {}
-          shortLink = null;
-        }
-        if (shortTmp !== null) {
-          try { rmdirSync(shortTmp); } catch {}
-          shortTmp = null;
-        }
+        cleanupShortCwdAlias(shortLink, shortTmp);
+        shortLink = null;
+        shortTmp = null;
         spawnCwd = tmpdir();
       }
     } else {
@@ -674,12 +719,7 @@ export async function runFileToolInHands(
       return { ok: false, output: "error: invalid JSON in hands IPC response", sweepOk: waited.sweepOk, survivors: waited.survivors };
     }
   } finally {
-    if (shortLink !== null) {
-      try { rmdirSync(shortLink); } catch {}
-    }
-    if (shortTmp !== null) {
-      try { rmdirSync(shortTmp); } catch {}
-    }
+    cleanupShortCwdAlias(shortLink, shortTmp);
   }
 }
 
