@@ -13,7 +13,9 @@ import { Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { collectCliFileDeniedRoots, hasGitSegment, isInsidePi } from "../../src/cli/ds-worker-validate.mts";
 import { overlapsPi, pathsOverlap, resolveConfigPath, resolveStateDirFromSnapshot, readConfigSnapshot } from "../../src/config/config.mts";
-import { applyConnectAction, CONNECT_TOOLS } from "../../src/connect/connect.mts";
+import { applyConnectAction, CONNECT_TOOLS, runConnect } from "../../src/connect/connect.mts";
+import { getCodexMcpStatus } from "../../src/connect/connect-toml.mts";
+import { startUiServer } from "../../src/ui/ui.mts";
 import { linkTool } from "../../src/connect/connect-link.mts";
 import { runHelperInSandbox } from "../../src/hands/hands.mts";
 import { validateDsRunArgs } from "../../src/mcp/mcp-validation.mts";
@@ -150,6 +152,33 @@ test("mixed-case Windows environment survives copying", { skip: !IS_WIN32 }, (t)
     const opts = { cwd: root, env: { ...mixed, [key]: join(profile, ".pi", "x") } };
     assert.equal(resolveMcpStartupConfig([], opts, "ds-worker.mjs"), 2);
   }
+});
+
+test("mixed-case XDG_CONFIG_HOME protects MCP roots", { skip: !IS_WIN32 }, (t) => {
+  const { root, profile, cfg, env } = profileFixture(t);
+  const xdg = join(root, "xdg");
+  const roots = collectDeniedRoots(cfg, { Home: env.HOME, UserProfile: profile, Xdg_Config_Home: xdg }, root);
+  assert.ok(roots.includes(join(xdg, "opencode")) && roots.includes(join(xdg, "ds-worker")));
+});
+
+test("mixed-case XDG_CONFIG_HOME blocks UI config in .pi", { skip: !IS_WIN32 }, async (t) => {
+  const { profile, env } = profileFixture(t);
+  await assert.rejects(async () => {
+    const ui = await startUiServer({ env: { Home: env.HOME, UserProfile: profile, Xdg_Config_Home: join(profile, ".pi") } });
+    await ui.close();
+  }, /overlaps ~\/\.pi/);
+});
+
+test("mixed-case XDG_CONFIG_HOME blocks both connect paths in .pi", { skip: !IS_WIN32 }, async (t) => {
+  const { profile, env } = profileFixture(t);
+  const opts = { env: { Home: env.HOME, UserProfile: profile, Xdg_Config_Home: join(profile, ".pi") } };
+  assert.deepEqual([applyConnectAction(["opencode"], false, opts).ok, await runConnect(["opencode"], opts)], [false, 2]);
+});
+
+test("mixed-case CODEX_HOME blocks MCP configuration in .pi", { skip: !IS_WIN32 }, async (t) => {
+  const { profile, cfg, env } = profileFixture(t);
+  const opts = { env: { Home: env.HOME, UserProfile: profile, Codex_Home: join(profile, ".pi"), Ds_Config: cfg } };
+  assert.deepEqual([await runConnect(["codex", "--mcp"], opts), getCodexMcpStatus(opts).state], [2, "error"]);
 });
 
 test("custom USERPROFILE protects .pi with or without HOME", { skip: !IS_WIN32 }, (t) => {

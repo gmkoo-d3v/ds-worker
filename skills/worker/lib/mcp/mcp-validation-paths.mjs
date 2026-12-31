@@ -34,9 +34,10 @@ export function collectDeniedRoots(cfgPath, env, serverCwd) {
             add(join(h, sub));
         }
     }
-    if (typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME !== "") {
-        add(join(env.XDG_CONFIG_HOME, "ds-worker"));
-        add(join(env.XDG_CONFIG_HOME, "opencode"));
+    const xdg = envValue(env, "XDG_CONFIG_HOME");
+    if (typeof xdg === "string" && xdg !== "") {
+        add(join(xdg, "ds-worker"));
+        add(join(xdg, "opencode"));
     }
     add(cfgPath);
     const cfgDir = dirname(resolve(serverCwd, cfgPath));

@@ -1,7 +1,7 @@
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { overlapsPi } from "../config/config.mts";
-import { resolveHome } from "../platform/io.mts";
+import { envValue, resolveHome } from "../platform/io.mts";
 import {
   applyCodexMcpUnlink,
   commitCodexMcpInstall,
@@ -195,7 +195,7 @@ export function applyConnectAction(
 ): { ok: boolean; messages: string[]; statuses: ConnectToolStatus[] } {
   const env = opts.env ?? process.env;
   const home = opts.home ?? resolveHome(env);
-  const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+  const xdgConfigHome = opts.xdgConfigHome ?? envValue(env, "XDG_CONFIG_HOME") ?? "";
   const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
   const skillReal = safeRealpath(skillDir) ?? skillDir;
   const messages: string[] = [];
@@ -226,7 +226,7 @@ export async function runConnect(argv: string[], opts: ConnectOptions = {}): Pro
   const stdin = opts.stdin ?? process.stdin;
   const env = opts.env ?? process.env;
   const home = opts.home ?? resolveHome(env);
-  const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+  const xdgConfigHome = opts.xdgConfigHome ?? envValue(env, "XDG_CONFIG_HOME") ?? "";
   const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
   const isTTY = opts.isTTY ?? Boolean((stdin as NodeJS.ReadStream).isTTY);
 

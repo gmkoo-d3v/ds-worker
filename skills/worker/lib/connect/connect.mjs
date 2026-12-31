@@ -1,7 +1,7 @@
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { overlapsPi } from "../config/config.mjs";
-import { resolveHome } from "../platform/io.mjs";
+import { envValue, resolveHome } from "../platform/io.mjs";
 import { applyCodexMcpUnlink, commitCodexMcpInstall, ensureCodexDirSafe, getCodexMcpStatus, prepareCodexMcpInstall, updateCodexMcpToml, } from "./connect-toml.mjs";
 import { safeRealpath, inspectStatus, linkTool, unlinkTool } from "./connect-link.mjs";
 export { getCodexMcpStatus, updateCodexMcpToml };
@@ -146,7 +146,7 @@ export function getConnectStatuses(opts = {}) {
 export function applyConnectAction(toolIds, unlink, opts = {}) {
     const env = opts.env ?? process.env;
     const home = opts.home ?? resolveHome(env);
-    const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+    const xdgConfigHome = opts.xdgConfigHome ?? envValue(env, "XDG_CONFIG_HOME") ?? "";
     const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
     const skillReal = safeRealpath(skillDir) ?? skillDir;
     const messages = [];
@@ -177,7 +177,7 @@ export async function runConnect(argv, opts = {}) {
     const stdin = opts.stdin ?? process.stdin;
     const env = opts.env ?? process.env;
     const home = opts.home ?? resolveHome(env);
-    const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+    const xdgConfigHome = opts.xdgConfigHome ?? envValue(env, "XDG_CONFIG_HOME") ?? "";
     const skillDir = resolve(opts.skillDir ?? DEFAULT_SKILL_DIR);
     const isTTY = opts.isTTY ?? Boolean(stdin.isTTY);
     if (home === "") {

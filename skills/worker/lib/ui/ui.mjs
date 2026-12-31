@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath as defaultConfigPath, overlapsPi, resolveConfigPath } from "../config/config.mjs";
 import { HttpClientError, probeModels } from "../http/http-client.mjs";
-import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mjs";
+import { IS_WIN32, callerDir, envValue, resolveHome } from "../platform/io.mjs";
 import { SetupError } from "../setup/setup.mjs";
 import { renderHtml } from "./ui-html.mjs";
 import { SESSION_COOKIE, safeEqual, parseCookies, setSecurityHeaders, sendJson, sendText, readJsonBody, buildState, } from "./ui-state.mjs";
@@ -49,12 +49,12 @@ class UiServer {
         const portRequested = opts.port ?? 0;
         const env = opts.env ?? process.env;
         const home = opts.home ?? resolveHome(env);
-        const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+        const xdgConfigHome = opts.xdgConfigHome ?? envValue(env, "XDG_CONFIG_HOME") ?? "";
         const targetConfig = resolve(callerDir(), opts.configPath ?? resolveConfigPath(env, { home, xdgConfigHome }));
         if (overlapsPi(targetConfig, callerDir(), home, env)) {
             throw new SetupError(`config path (${targetConfig}) overlaps ~/.pi`, 2);
         }
-        const saveEnv = home !== "" && !env.HOME ? { ...env, HOME: home } : env;
+        const saveEnv = home !== "" && !envValue(env, "HOME") ? { ...env, HOME: home } : env;
         const skillDir = opts.skillDir;
         const probe = opts.probeModels ?? probeModels;
         const doctorScript = opts.doctorScript ?? fileURLToPath(new URL("../ds-doctor.mjs", import.meta.url));

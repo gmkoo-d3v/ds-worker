@@ -15,9 +15,7 @@ const BASE_MCP_ENV_VARS = [
     "XDG_STATE_HOME",
 ];
 function resolveCodexHome(home, codexHomeOpt, env) {
-    const raw = codexHomeOpt !== undefined && codexHomeOpt !== ""
-        ? codexHomeOpt
-        : (env.CODEX_HOME !== undefined && env.CODEX_HOME !== "" ? env.CODEX_HOME : (home !== "" ? join(home, ".codex") : ""));
+    const raw = codexHomeOpt || envValue(env, "CODEX_HOME") || (home !== "" ? join(home, ".codex") : "");
     if (raw === "") {
         throw new CodexMcpError("HOME is not set");
     }

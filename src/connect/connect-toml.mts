@@ -38,9 +38,7 @@ export type CodexMcpStatus =
   | { state: "error"; path: string; reason: string };
 
 function resolveCodexHome(home: string, codexHomeOpt: string | undefined, env: NodeJS.ProcessEnv): string {
-  const raw = codexHomeOpt !== undefined && codexHomeOpt !== ""
-    ? codexHomeOpt
-    : (env.CODEX_HOME !== undefined && env.CODEX_HOME !== "" ? env.CODEX_HOME : (home !== "" ? join(home, ".codex") : ""));
+  const raw = codexHomeOpt || envValue(env, "CODEX_HOME") || (home !== "" ? join(home, ".codex") : "");
   if (raw === "") {
     throw new CodexMcpError("HOME is not set");
   }
