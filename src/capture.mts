@@ -412,18 +412,20 @@ function pastLinkOrFile(base: string, path: string): boolean {
   return false;
 }
 
-function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: number): string[] {
+function ignoredBy(gitDir: string, base: string, paths: string[], deadlineMs?: number): string[] {
   const asked = paths.filter((path) => !pastLinkOrFile(base, path));
   if (asked.length === 0) return [];
+  remainingMs(deadlineMs);
   if (IS_WIN32 && (base.length >= 240 || gitDir.length >= 240)) {
     const tmpCheck = mkdtempSync(join(tmpdir(), "ds-ign-"));
     try {
       const tmpGit = join(tmpCheck, "g");
       const tmpWork = join(tmpCheck, "w");
       mkdirSync(tmpWork, { recursive: true });
-      const initRes = gitRaw(tmpGit, ["init", "-q", "--bare"], { cwd: tmpCheck, timeoutMs });
+      const initRes = gitRaw(tmpGit, ["init", "-q", "--bare"], { cwd: tmpCheck, timeoutMs: remainingMs(deadlineMs) });
       if (initRes.timedOut) throw new DeadlineExceeded("git check-ignore timed out");
       if (initRes.status !== 0) throw new Error(`git check-ignore init failed: ${initRes.stderr.trim()}`);
+      remainingMs(deadlineMs);
       const excludeSrc = join(gitDir, "info", "exclude");
       const excludeSt = lstatSync(excludeSrc, { throwIfNoEntry: false });
       if (excludeSt?.isFile()) {
@@ -432,6 +434,10 @@ function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: nu
       }
       const seenDirs = new Set<string>([""]);
       for (const p of asked) {
+        remainingMs(deadlineMs);
+        if (lstatSync(join(base, ...p.split("/")), { throwIfNoEntry: false })?.isDirectory()) {
+          mkdirSync(join(tmpWork, ...p.split("/")), { recursive: true });
+        }
         const segs = p.split("/");
         let cur = "";
         for (let i = 0; i < segs.length - 1; i += 1) {
@@ -440,6 +446,10 @@ function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: nu
         }
       }
       for (const relDir of seenDirs) {
+        remainingMs(deadlineMs);
+        if (relDir !== "" && lstatSync(join(base, ...relDir.split("/")), { throwIfNoEntry: false })?.isDirectory()) {
+          mkdirSync(join(tmpWork, ...relDir.split("/")), { recursive: true });
+        }
         const srcIgnore = relDir === "" ? join(base, ".gitignore") : join(base, ...relDir.split("/"), ".gitignore");
         const st = lstatSync(srcIgnore, { throwIfNoEntry: false });
         if (st?.isFile()) {
@@ -451,7 +461,7 @@ function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: nu
       const r = gitRaw(tmpGit, [`--work-tree=${tmpWork}`, "-c", `core.excludesFile=${DEV_NULL}`, "check-ignore", "--no-index", "--stdin", "-z"], {
         input: Buffer.concat(asked.map((path) => Buffer.from(`./${path}\0`, "utf8"))),
         cwd: tmpWork,
-        timeoutMs,
+        timeoutMs: remainingMs(deadlineMs),
       });
       if (r.timedOut) throw new DeadlineExceeded("git check-ignore timed out");
       if (r.status !== 0 && r.status !== 1) throw new Error(`git check-ignore failed: ${r.stderr.trim()}`);
@@ -464,7 +474,7 @@ function ignoredBy(gitDir: string, base: string, paths: string[], timeoutMs?: nu
   const r = gitRaw(gitDir, [`--work-tree=${base}`, "-c", `core.excludesFile=${DEV_NULL}`, "check-ignore", "--no-index", "--stdin", "-z"], {
     input: Buffer.concat(asked.map((path) => Buffer.from(`./${path}\0`, "utf8"))),
     cwd: base,
-    timeoutMs,
+    timeoutMs: remainingMs(deadlineMs),
   });
   if (r.timedOut) throw new DeadlineExceeded("git check-ignore timed out");
   if (r.status !== 0 && r.status !== 1) throw new Error(`git check-ignore failed: ${r.stderr.trim()}`);
@@ -530,7 +540,7 @@ export function capture(run: string, before: Scan, excludedAtCopy: Excluded[], i
   const paths = candidates(before, after.scan).filter((path) => !within(path, excluded));
   const baseEntries = hashSide(gitDir, base, paths, () => remainingMs(deadlineMs));
   const workEntries = hashSide(gitDir, work, paths, () => remainingMs(deadlineMs));
-  const ignored = ignoreRules ? ignoredBy(gitDir, base, paths.filter((path) => baseEntries.get(path) !== workEntries.get(path)), remainingMs(deadlineMs)) : [];
+  const ignored = ignoreRules ? ignoredBy(gitDir, base, paths.filter((path) => baseEntries.get(path) !== workEntries.get(path)), deadlineMs) : [];
   for (const path of ignored) {
     baseEntries.delete(path);
     workEntries.delete(path);
@@ -719,7 +729,7 @@ export function captureVerifyChanges(
     const postEntries = hashSide(gitDir, work, candPaths, () => remainingMs(deadlineMs));
     const diffCandidates = candPaths.filter((p) => preEntries.get(p) !== postEntries.get(p));
     const ignored = ignoreRules && diffCandidates.length > 0
-      ? ignoredBy(gitDir, base, diffCandidates, remainingMs(deadlineMs))
+      ? ignoredBy(gitDir, base, diffCandidates, deadlineMs)
       : [];
     for (const p of ignored) {
       preEntries.delete(p);

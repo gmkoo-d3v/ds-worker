@@ -97,6 +97,22 @@ type TestHarness = {
   env: NodeJS.ProcessEnv;
 };
 
+let cachedWinSid: string | null = null;
+function restrictWin32OwnerOnly(filePath: string): void {
+  if (process.platform !== "win32") return;
+  if (cachedWinSid === null) {
+    const who = spawnSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true });
+    const m = /"(S-1-\d+(?:-\d+)+)"/.exec(who.stdout ?? "");
+    if (!m) throw new Error("failed to resolve Windows user SID");
+    cachedWinSid = m[1]!;
+  }
+  const res = spawnSync("icacls.exe", [filePath, "/inheritance:r", "/grant:r", `*${cachedWinSid}:(F)`], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (res.status !== 0) throw new Error(`icacls failed: ${res.stderr}`);
+}
+
 function createHarness(t: TestContext, endpoint: string, extraConfig = ""): TestHarness {
   const root = realpathSync.native(mkdtempSync(join(process.env.HOME!, "mcp-test-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -137,6 +153,7 @@ function createHarness(t: TestContext, endpoint: string, extraConfig = ""): Test
   ].filter(Boolean).join("\n") + "\n";
   writeFileSync(configFile, cfgText, { mode: 0o600 });
   chmodSync(configFile, 0o600);
+  if (extraConfig.includes("DS_API_KEY=")) restrictWin32OwnerOnly(configFile);
 
   writeFileSync(docFile, "# Design Doc\nSome content for review.\n");
   writeFileSync(join(repoDir, "hello.txt"), "hello\n");
@@ -863,8 +880,17 @@ test("argument validation & host path confinement refuse injections, traversal, 
 
 test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds_cancel, worker, critic, and concurrency", async (t) => {
   const pendingDelays: Array<{ ms: number; res: Parameters<typeof sendSse>[0] }> = [];
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
   let delayReleased = false;
   let delayFallback: ReturnType<typeof setTimeout> | null = null;
+  t.after(() => {
+    if (delayFallback !== null) {
+      clearTimeout(delayFallback);
+      delayFallback = null;
+    }
+    for (const timer of activeTimers) clearTimeout(timer);
+    activeTimers.clear();
+  });
   const releaseDelays = (): void => {
     if (delayReleased) return;
     delayReleased = true;
@@ -877,9 +903,14 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
     sorted.forEach((entry, idx) => {
       const wait = offsets[idx] ?? idx * 250;
       const timer = setTimeout(() => {
+        activeTimers.delete(timer);
         if (!entry.res.writableEnded && !entry.res.destroyed) sendSse(entry.res, `DONE_DELAY:${entry.ms}`);
       }, wait);
-      entry.res.once("close", () => clearTimeout(timer));
+      activeTimers.add(timer);
+      entry.res.once("close", () => {
+        clearTimeout(timer);
+        activeTimers.delete(timer);
+      });
     });
   };
   const mock = await startMockServer(t, (_req, res, body) => {
@@ -888,6 +919,18 @@ test("end-to-end detach-backed ds_run, progress heartbeats, ds_status/ds_wait/ds
     if (delayMatch) {
       const ms = Number(delayMatch[1]!);
       if (ms === 1300 || ms === 200 || ms === 700) {
+        if (delayReleased) {
+          const timer = setTimeout(() => {
+            activeTimers.delete(timer);
+            if (!res.writableEnded && !res.destroyed) sendSse(res, `DONE_DELAY:${ms}`);
+          }, 0);
+          activeTimers.add(timer);
+          res.once("close", () => {
+            clearTimeout(timer);
+            activeTimers.delete(timer);
+          });
+          return;
+        }
         pendingDelays.push({ ms, res });
         if (pendingDelays.length >= 3) {
           releaseDelays();
@@ -1357,6 +1400,7 @@ test("secret redaction: zero leaks across config secrets, dynamically rotated co
     { mode: 0o600 },
   );
   chmodSync(h.configFile, 0o600);
+  restrictWin32OwnerOnly(h.configFile);
 
   // Call 2: response echoes the newly rotated config secret
   client.send({

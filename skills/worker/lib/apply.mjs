@@ -974,7 +974,7 @@ class ApplyGuard {
         const targetDirPath = parts.length === 0 ? this.rootReal : join(this.rootReal, ...parts);
         try {
             this.verifyChain([]);
-            if (IS_WIN32 && targetDirPath.length >= 240 && !/^\\\\/.test(this.rootReal)) {
+            if (IS_WIN32 && targetDirPath.length >= 240) {
                 const rootSt = lstatSync(this.rootReal, { bigint: true });
                 if (rootSt.isSymbolicLink() || !rootSt.isDirectory() || rootSt.dev !== this.rootPin.dev || rootSt.ino !== this.rootPin.ino) {
                     throw new Error(`target root ${this.rootReal} changed during apply`);
@@ -1020,6 +1020,17 @@ class ApplyGuard {
                     curAbs = nextAbs;
                     curPin = expectedPin;
                 }
+                if (/^\\\\/.test(this.rootReal)) {
+                    const pinnedReal = realpathSync.native(curAbs);
+                    const foldedPinned = foldPath(pinnedReal);
+                    const foldedRoot = foldPath(this.rootReal);
+                    const rootPrefix = foldedRoot.endsWith(sep) ? foldedRoot : `${foldedRoot}${sep}`;
+                    if (foldedPinned !== foldPath(curAbs) || (foldedPinned !== foldedRoot && !foldedPinned.startsWith(rootPrefix))) {
+                        throw new Error(`pinned directory ${pinnedReal} diverges from ${curAbs} (possible ancestor swap)`);
+                    }
+                    this.verifyChain(parts, curPin);
+                    return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0, noChdir: true });
+                }
                 shortTmp = mkdtempSync(join(tmpdir(), "ds-apply-"));
                 shortLink = join(shortTmp, "d");
                 symlinkSync(curAbs, shortLink, "junction");
@@ -1036,7 +1047,7 @@ class ApplyGuard {
                     throw new Error(`pinned directory ${pinnedReal} diverges from ${curAbs} (possible ancestor swap)`);
                 }
                 this.verifyChain(parts, curPin);
-                return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0 });
+                return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0, noChdir: false });
             }
             if (IS_WIN32) {
                 const rootSt = lstatSync(this.rootReal, { bigint: true });
@@ -1136,7 +1147,7 @@ class ApplyGuard {
                 throw new Error(`pinned directory ${pinnedReal} diverges from ${curAbs} (possible ancestor swap)`);
             }
             this.verifyChain(parts, curPin);
-            return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0 });
+            return fn({ dir: curAbs, parts, dirPin: curPin, leaf, isRoot: parts.length === 0, noChdir: false });
         }
         finally {
             try {
@@ -1552,16 +1563,17 @@ function put(guard, change, blobs, hash, written, rescueDir, onMutated) {
     const bytes = blobs.get(after.oid);
     if (bytes === undefined)
         throw new Error(`blob ${after.oid} for ${change.path} was not read`);
-    guard.withPinnedDir(change.path, true, written, ({ dir, parts, dirPin, leaf, isRoot }) => {
+    guard.withPinnedDir(change.path, true, written, ({ dir, parts, dirPin, leaf, isRoot, noChdir }) => {
         const tempLeaf = `.ds-worker-${randomBytes(8).toString("hex")}`;
         const rescueLeaf = `.ds-worker-rescue-${randomBytes(8).toString("hex")}`;
         // For subdirectories (parts.length > 0), pass single-component basenames against the
         // kernel-pinned cwd vnode so ancestor swaps cannot redirect syscalls out of the repo.
         // For root-level files (parts.length === 0, no mutable ancestor inside target), keep
         // canonical root paths so root-level rename/link hooks observe the canonical root path.
-        const tempTarget = isRoot ? join(dir, tempLeaf) : tempLeaf;
-        const rescueTarget = isRoot ? join(dir, rescueLeaf) : rescueLeaf;
-        const finalTarget = isRoot ? join(dir, leaf) : leaf;
+        const useAbs = isRoot || noChdir;
+        const tempTarget = useAbs ? join(dir, tempLeaf) : tempLeaf;
+        const rescueTarget = useAbs ? join(dir, rescueLeaf) : rescueLeaf;
+        const finalTarget = useAbs ? join(dir, leaf) : leaf;
         let tempPin = null;
         try {
             guard.verifyChain(parts, dirPin);
@@ -1594,7 +1606,7 @@ function put(guard, change, blobs, hash, written, rescueDir, onMutated) {
                     throw error;
                 }
                 onMutated();
-                if (foldPath(realpathSync.native(".")) !== foldPath(dir)) {
+                if (foldPath(realpathSync.native(noChdir ? dir : ".")) !== foldPath(dir)) {
                     throw new Error(`pinned directory moved during apply (possible ancestor swap)`);
                 }
                 guard.verifyChain(parts, dirPin);
@@ -1713,7 +1725,7 @@ function put(guard, change, blobs, hash, written, rescueDir, onMutated) {
                 if (!archived.ok)
                     throw new Error(`${change.path} ${archived.error} (preserved at ${rescueTarget})`);
             }
-            if (foldPath(realpathSync.native(".")) !== foldPath(dir)) {
+            if (foldPath(realpathSync.native(noChdir ? dir : ".")) !== foldPath(dir)) {
                 throw new Error(`pinned directory moved during apply (possible ancestor swap)`);
             }
             guard.verifyChain(parts, dirPin);
@@ -1748,10 +1760,11 @@ function remove(guard, change, hash, written, rescueDir, onMutated) {
         throw new Error(`${change.path} delete change is missing before state`);
     }
     const before = change.before;
-    const ran = guard.withPinnedDir(change.path, false, written, ({ dir, parts, dirPin, leaf, isRoot }) => {
+    const ran = guard.withPinnedDir(change.path, false, written, ({ dir, parts, dirPin, leaf, isRoot, noChdir }) => {
         const rescueLeaf = `.ds-worker-rescue-${randomBytes(8).toString("hex")}`;
-        const rescueTarget = isRoot ? join(dir, rescueLeaf) : rescueLeaf;
-        const finalTarget = isRoot ? join(dir, leaf) : leaf;
+        const useAbs = isRoot || noChdir;
+        const rescueTarget = useAbs ? join(dir, rescueLeaf) : rescueLeaf;
+        const finalTarget = useAbs ? join(dir, leaf) : leaf;
         guard.verifyChain(parts, dirPin);
         const { existingStat } = verifyLeafBefore(finalTarget, change.path, before, hash, "delete");
         if (existingStat === null) {
@@ -1763,7 +1776,7 @@ function remove(guard, change, hash, written, rescueDir, onMutated) {
         if (!archived.ok)
             throw new Error(`${change.path} ${archived.error} (preserved at ${rescueTarget})`);
         onMutated();
-        if (foldPath(realpathSync.native(".")) !== foldPath(dir)) {
+        if (foldPath(realpathSync.native(noChdir ? dir : ".")) !== foldPath(dir)) {
             throw new Error(`pinned directory moved during delete (possible ancestor swap)`);
         }
         guard.verifyChain(parts, dirPin);
@@ -1781,7 +1794,22 @@ function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
 function claim(locks, at, token, warnings) {
-    const fresh = mkdtempSync(join(locks, ".new-"));
+    let fresh = "";
+    for (let i = 0; i < 8; i += 1) {
+        const cand = join(locks, `.new-${randomBytes(6).toString("hex")}`);
+        try {
+            mkdirSync(cand, { mode: 0o700 });
+            fresh = cand;
+            break;
+        }
+        catch (error) {
+            if (error?.code === "EEXIST")
+                continue;
+            throw error;
+        }
+    }
+    if (fresh === "")
+        throw new Error(`could not create unique lock staging folder in ${locks}`);
     chmodSync(fresh, 0o700);
     writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
     chmodSync(join(fresh, "pid"), 0o600);
@@ -2089,7 +2117,7 @@ function applyLocked(run, target, allowFlagged, allowVerifyDirty, stateDir, sand
     catch (error) {
         let lcNote = "";
         try {
-            if (written.length === 0) {
+            if (IS_WIN32 && written.length === 0) {
                 writeLifecycle(run, "finalized");
             }
             else {

@@ -2,15 +2,17 @@ import "./isolated-env.mts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { applyNamed, writeLifecycle } from "../../src/apply.mts";
+import { applyNamed, readLifecycle, writeLifecycle } from "../../src/apply.mts";
 import { capture } from "../../src/capture.mts";
 import { pathsOverlap } from "../../src/config.mts";
 import { classifyDetachedRunPsArgs, matchesDetachedRunArgs } from "../../src/detach-process.mts";
 import { isAbsCleanPath, isInvalidWin32Segment } from "../../src/io.mts";
 import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
+import { DeadlineExceeded } from "../../src/process-watchdog.mts";
 import { resolveContainedPath } from "../../src/tools.mts";
 
 function findRepoRoot(start: string): string {
@@ -229,54 +231,256 @@ test("S3-M5 (win32): install.mjs generates ASCII CRLF .cmd + UTF-8 .shim.mjs wor
     const cmdText = readFileSync(join(binDir, "ds-worker.cmd"), "utf8");
     assert.ok(!/[^\x00-\x7f]/.test(cmdText), "cmd shim must be pure ASCII");
     assert.ok(cmdText.includes("\r\n"), "cmd shim must use CRLF");
+    assert.ok(cmdText.includes("@setlocal DisableDelayedExpansion\r\n"));
+    assert.ok(readFileSync(join(binDir, "ds-doctor.cmd"), "utf8").includes("@setlocal DisableDelayedExpansion\r\n"));
     assert.ok(existsSync(join(binDir, "ds-worker.shim.mjs")));
     assert.ok(existsSync(join(binDir, "ds-doctor.shim.mjs")));
     const env = { ...process.env, PATH: `${binDir};${process.env.PATH ?? ""}` };
     for (const cp of [949, 65001]) {
-      const r = spawnSync("cmd.exe", ["/d", "/c", `chcp ${cp} >nul & ds-worker.cmd arg1`], { encoding: "utf8", env, windowsHide: true });
-      assert.equal(r.status, 0, `cp${cp}: ${r.stderr}`);
-      assert.match(r.stdout, /SHIM_OK:arg1/);
+      for (const vMode of ["/v:off", "/v:on"]) {
+        const rw = spawnSync("cmd.exe", ["/d", vMode, "/c", `chcp ${cp} >nul & ds-worker.cmd arg1`], { encoding: "utf8", env, windowsHide: true });
+        assert.equal(rw.status, 0, `worker cp${cp} ${vMode}: ${rw.stderr}`);
+        assert.match(rw.stdout, /SHIM_OK:arg1/);
+        const rd = spawnSync("cmd.exe", ["/d", vMode, "/c", `chcp ${cp} >nul & ds-doctor.cmd arg2`], { encoding: "utf8", env, windowsHide: true });
+        assert.equal(rd.status, 0, `doctor cp${cp} ${vMode}: ${rd.stderr}`);
+        assert.match(rd.stdout, /DOC_OK:arg2/);
+      }
     }
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
 });
 
-test("S3-M6 (win32): ds-worker wait --timeout 1 respects budget and returns exit 7 on live process", { skip: process.platform !== "win32" }, () => {
+test("S3-M6 / R2-08 (win32): wait --timeout 1 returns exit 7 running on real held worker and exit 1 crashed on unrelated live PID", { skip: process.platform !== "win32" }, async () => {
   const base = mkdtempSync(join(tmpdir(), "ds-s3m6-"));
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore", windowsHide: true });
+  const stateDir = join(base, "st");
+  const heldResponses: Array<import("node:http").ServerResponse> = [];
+  const server = createServer((_req, res) => {
+    heldResponses.push(res);
+  });
+  const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 25000)"], { stdio: "ignore", windowsHide: true });
+  let detachedRunId = "";
   try {
-    const stateDir = join(base, "st");
-    const run = "20261231-050000-1234-m6ab-worker";
-    const runDir = join(stateDir, "runs", run);
-    mkdirSync(runDir, { recursive: true });
-    writeFileSync(join(runDir, "detached.json"), JSON.stringify({
-      schema_version: 1,
-      run,
-      role: "worker",
-      pid: child.pid,
-      started_at: new Date().toISOString(),
-      state: "running",
-      dir: base,
-      fail_on_verdict: false,
-      json_mode: true,
-      result_path: join(runDir, "result.json"),
-      stdout_log: join(runDir, "stdout.log"),
-      stderr_log: join(runDir, "stderr.log"),
-      script_path: WORKER_CLI,
-    }));
-    writeLifecycle(runDir, "active");
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const endpoint = `http://127.0.0.1:${addr.port}/v1`;
+
+    const launch = spawnSync(process.execPath, [WORKER_CLI, "direct", "--detach", "--endpoint", endpoint, "--model", "m", "--json", "hold"], {
+      env: { ...process.env, DS_STATE_DIR: stateDir, DS_CONTEXT_WINDOW: "131072", DS_MAX_OUTPUT_TOKENS: "4096" },
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(launch.status, 0, launch.stderr || launch.stdout);
+    const launched = JSON.parse(launch.stdout) as { run: string; pid: number };
+    detachedRunId = launched.run;
+
     const t0 = performance.now();
-    const res = spawnSync(process.execPath, [WORKER_CLI, "wait", run, "--timeout", "1", "--json"], {
+    const waitReal = spawnSync(process.execPath, [WORKER_CLI, "wait", detachedRunId, "--timeout", "1", "--json"], {
       env: { ...process.env, DS_STATE_DIR: stateDir },
       encoding: "utf8",
       windowsHide: true,
     });
     const elapsed = performance.now() - t0;
-    assert.ok(elapsed < 4000, `wait took ${Math.round(elapsed)}ms`);
-    assert.ok(res.status === 7 || res.status === 1, `unexpected exit ${res.status}: ${res.stdout} ${res.stderr}`);
+    assert.equal(waitReal.status, 7, waitReal.stdout || waitReal.stderr);
+    assert.equal((JSON.parse(waitReal.stdout) as { state: string }).state, "running");
+    assert.ok(elapsed < 3500, `wait took ${Math.round(elapsed)}ms`);
+
+    const fakeRun = "20261231-050000-1234-m6ab-worker";
+    const fakeDir = join(stateDir, "runs", fakeRun);
+    mkdirSync(fakeDir, { recursive: true });
+    writeFileSync(join(fakeDir, "detached.json"), JSON.stringify({
+      schema_version: 1,
+      run: fakeRun,
+      role: "worker",
+      pid: unrelated.pid,
+      started_at: new Date().toISOString(),
+      state: "running",
+      dir: base,
+      fail_on_verdict: false,
+      json_mode: true,
+      result_path: join(fakeDir, "result.json"),
+      stdout_log: join(fakeDir, "stdout.log"),
+      stderr_log: join(fakeDir, "stderr.log"),
+      script_path: WORKER_CLI,
+    }));
+    writeLifecycle(fakeDir, "active");
+
+    const waitFake = spawnSync(process.execPath, [WORKER_CLI, "wait", fakeRun, "--timeout", "1", "--json"], {
+      env: { ...process.env, DS_STATE_DIR: stateDir },
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(waitFake.status, 1, waitFake.stdout || waitFake.stderr);
+    assert.equal((JSON.parse(waitFake.stdout) as { state: string }).state, "crashed");
+
+    writeLifecycle(fakeDir, "active");
+    const cancelFake = spawnSync(process.execPath, [WORKER_CLI, "cancel", fakeRun, "--json"], {
+      env: { ...process.env, DS_STATE_DIR: stateDir },
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(cancelFake.status, 1, cancelFake.stdout || cancelFake.stderr);
+    const cancelObj = JSON.parse(cancelFake.stdout) as { state: string; pid_mismatch?: boolean; signalled?: boolean };
+    assert.equal(cancelObj.state, "crashed");
+    assert.equal(cancelObj.pid_mismatch, true);
+    assert.equal(cancelObj.signalled, false);
+    assert.doesNotThrow(() => process.kill(unrelated.pid!, 0));
   } finally {
-    try { child.kill("SIGKILL"); } catch {}
+    if (detachedRunId !== "") {
+      spawnSync(process.execPath, [WORKER_CLI, "cancel", detachedRunId, "--json"], {
+        env: { ...process.env, DS_STATE_DIR: stateDir },
+        encoding: "utf8",
+        windowsHide: true,
+      });
+    }
+    for (const r of heldResponses) {
+      try { r.destroy(); } catch {}
+    }
+    await new Promise<void>((r) => server.close(() => r()));
+    try { unrelated.kill("SIGKILL"); } catch {}
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R2-02 (win32): applyNamed succeeds on 210, 248, 260, and 285-char WSL UNC roots with root and nested files", { skip: process.platform !== "win32" }, (t) => {
+  const wslTmp = "\\\\wsl.localhost\\Ubuntu-26.04\\tmp";
+  if (!existsSync(wslTmp)) {
+    t.skip("WSL UNC share unavailable");
+    return;
+  }
+  const base = mkdtempSync(join(tmpdir(), "ds-r202-st-"));
+  const uncParent = join(wslTmp, `ds-r202-${Date.now()}-${process.pid}`);
+  mkdirSync(uncParent, { recursive: true });
+  try {
+    const stateDir = join(base, "st");
+    mkdirSync(stateDir, { recursive: true });
+    for (const targetLen of [210, 248, 260, 285]) {
+      let uncRoot = join(uncParent, `u${targetLen}`);
+      while (uncRoot.length < targetLen) {
+        const rem = targetLen - uncRoot.length - 1;
+        uncRoot = join(uncRoot, "u".repeat(Math.min(20, Math.max(1, rem))));
+      }
+      mkdirSync(uncRoot, { recursive: true });
+      assert.ok(uncRoot.length >= targetLen);
+      writeFileSync(join(uncRoot, "a.txt"), "old\n");
+      const prep = prepareRun(stateDir, uncRoot);
+      writeFileSync(join(prep.work, "a.txt"), "new\n");
+      mkdirSync(join(prep.work, "nested", "sub"), { recursive: true });
+      writeFileSync(join(prep.work, "nested", "sub", "n.txt"), "nested\n");
+      const cap = capture(prep.run, prep.before, prep.excluded, prep.ignoreRules);
+      writeFileSync(join(prep.run, "result.json"), JSON.stringify({
+        schema_version: 2,
+        role: "worker",
+        outcome: "CLEAN_RESULT",
+        execution: "completed",
+        verdict: "DONE",
+        exit: 0,
+        status: "completed",
+        agent: "ds-worker-v3",
+        model: "m",
+        target: prep.target,
+        dir: prep.target,
+        work_dir: prep.work,
+        run: basename(prep.run),
+        session: null,
+        tools: [],
+        tokens: { total: 1 },
+        text: "done",
+        errors: [],
+        sweep_ok: true,
+        survivors: [],
+        changed_files: cap.changed,
+        excluded: cap.excluded,
+        flagged: cap.flagged,
+        ignored: cap.ignored,
+        patch: cap.patch,
+        patch_sha256: cap.sha256,
+        base_tree: cap.baseTree,
+        work_tree: cap.workTree,
+        raw_log: join(prep.run, "raw.json"),
+        stderr_log: join(prep.run, "stderr.log"),
+        verify: null,
+        verify_changes: null,
+        sandbox: "none",
+      }));
+      writeLifecycle(prep.run, "finalized");
+      const applied = applyNamed(stateDir, basename(prep.run), uncRoot, false);
+      assert.equal(applied.code, 0, `len=${targetLen}: ${applied.message}`);
+      assert.equal(readLifecycle(prep.run)?.state, "applied");
+      assert.equal(applied.written.length, 4);
+      assert.equal(readFileSync(join(uncRoot, "a.txt"), "utf8"), "new\n");
+      assert.equal(readFileSync(join(uncRoot, "nested", "sub", "n.txt"), "utf8"), "nested\n");
+    }
+  } finally {
+    rmSync(uncParent, { recursive: true, force: true });
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R2-04 (win32): directory-only .gitignore rules match identically at 120 and 225-char state paths", { skip: process.platform !== "win32" }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r204-"));
+  try {
+    const results: Array<{ changed: string[]; ignored: string[] }> = [];
+    for (const targetLen of [120, 225]) {
+      const repo = join(base, `repo-${targetLen}`);
+      initGitRepo(repo);
+      writeFileSync(join(repo, ".gitignore"), "foo/\ncache/\n");
+      writeFileSync(join(repo, "note.txt"), "one\n");
+      mkdirSync(join(repo, "foo"), { recursive: true });
+      writeFileSync(join(repo, "foo", "x.txt"), "x\n");
+      mkdirSync(join(repo, "cache"), { recursive: true });
+      writeFileSync(join(repo, "cache", "blob"), "b\n");
+      execFileSync("git", ["add", ".gitignore", "note.txt"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["commit", "-q", "-m", "rules"], { cwd: repo, stdio: "ignore" });
+
+      let stateDir = join(base, `st-${targetLen}`);
+      while (stateDir.length < targetLen) {
+        const rem = targetLen - stateDir.length - 1;
+        stateDir = join(stateDir, "s".repeat(Math.min(20, Math.max(1, rem))));
+      }
+      mkdirSync(stateDir, { recursive: true });
+      const prep = prepareRun(stateDir, repo);
+      rmSync(join(prep.work, "foo"), { recursive: true, force: true });
+      writeFileSync(join(prep.work, "foo"), "file\n");
+      rmSync(join(prep.work, "cache"), { recursive: true, force: true });
+      writeFileSync(join(prep.work, "cache"), "file\n");
+      writeFileSync(join(prep.work, "note.txt"), "update\n");
+      const cap = capture(prep.run, prep.before, prep.excluded, prep.ignoreRules);
+      results.push({ changed: [...cap.changed].sort(), ignored: [...cap.ignored].sort() });
+      removeRun(prep.run);
+    }
+    assert.deepEqual(results[0]!.changed, ["note.txt"]);
+    assert.deepEqual(results[1]!.changed, results[0]!.changed);
+    assert.deepEqual(results[1]!.ignored, results[0]!.ignored);
+    assert.ok(results[0]!.ignored.includes("foo"));
+    assert.ok(results[0]!.ignored.includes("cache"));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R2-06 (win32): capture enforces expired deadlineMs inside long-path ignoredBy", { skip: process.platform !== "win32" }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r206-"));
+  try {
+    const repo = join(base, "repo");
+    initGitRepo(repo);
+    writeFileSync(join(repo, ".gitignore"), "*.tmp\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "ig"], { cwd: repo, stdio: "ignore" });
+    let stateDir = join(base, "st");
+    while (stateDir.length < 245) {
+      stateDir = join(stateDir, "abcdefghij1234567890");
+    }
+    mkdirSync(stateDir, { recursive: true });
+    const prep = prepareRun(stateDir, repo);
+    try {
+      writeFileSync(join(prep.work, "a.txt"), "v2\n");
+      assert.throws(() => capture(prep.run, prep.before, prep.excluded, prep.ignoreRules, performance.now() - 10), DeadlineExceeded);
+    } finally {
+      removeRun(prep.run);
+    }
+  } finally {
     rmSync(base, { recursive: true, force: true });
   }
 });

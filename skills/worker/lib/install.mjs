@@ -276,7 +276,7 @@ function installWinCmdShim(sourceCmd, destCmd) {
         "",
     ].join("\n");
     writeFileWithBackup(shimMjs, shimMjsContent, "utf8");
-    writeFileWithBackup(destCmd, `@echo off\r\nnode "%~dp0${shimBase}.shim.mjs" %*\r\n`, "ascii");
+    writeFileWithBackup(destCmd, `@echo off\r\n@setlocal DisableDelayedExpansion\r\nnode "%~dp0${shimBase}.shim.mjs" %*\r\n`, "ascii");
 }
 function checkLegacyOpenCodeArtifacts() {
     if (HOME === "")

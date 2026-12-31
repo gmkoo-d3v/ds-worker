@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
+import { applyNamed, lock, writeLifecycle } from "../../src/apply.mts";
 import { capture } from "../../src/capture.mts";
 import { pathsOverlap } from "../../src/config.mts";
 import { resolveDetachedRunDir } from "../../src/detach.mts";
@@ -220,32 +221,75 @@ test("F9: splitWin32CommandLine preserves unquoted NBSP inside a single token", 
   assert.deepEqual(tokens, ["node.exe", "C:\\dir\\file\u00a0name.mjs", "worker", "--internal-detached-run", "run-1"]);
 });
 
-test("S3-M1 (win32): prepareRun and capture succeed at DS_STATE_DIR length >= 225 and >= 248", { skip: process.platform !== "win32" }, () => {
+test("S3-M1 / R2-01 (win32): lock, prepareRun, capture, and applyNamed succeed at DS_STATE_DIR lengths 225, 240, 248, and 260", { skip: process.platform !== "win32" }, () => {
   const base = mkdtempSync(join(tmpdir(), "ds-s3m1-"));
-  const repo = join(base, "repo");
-  mkdirSync(repo, { recursive: true });
   try {
-    execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["config", "user.name", "T"], { cwd: repo, stdio: "ignore" });
-    writeFileSync(join(repo, "a.txt"), "v1\n");
-    execFileSync("git", ["add", "a.txt"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, stdio: "ignore" });
-    for (const targetLen of [228, 252]) {
+    for (const targetLen of [225, 240, 248, 260]) {
+      const repo = join(base, `repo-${targetLen}`);
+      mkdirSync(repo, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "T"], { cwd: repo, stdio: "ignore" });
+      writeFileSync(join(repo, "a.txt"), "v1\n");
+      execFileSync("git", ["add", "a.txt"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
       let stateDir = join(base, `st-${targetLen}`);
       while (stateDir.length < targetLen) {
-        stateDir = join(stateDir, "abcdefghij1234567890");
+        const rem = targetLen - stateDir.length - 1;
+        stateDir = join(stateDir, "a".repeat(Math.min(20, Math.max(1, rem))));
       }
       mkdirSync(stateDir, { recursive: true });
       assert.ok(stateDir.length >= targetLen);
+
+      const warnings: string[] = [];
+      const unlock = lock(stateDir, repo, "test", warnings, "worker");
+      unlock();
+      assert.equal(warnings.length, 0);
+
       const prep = prepareRun(stateDir, repo);
-      try {
-        writeFileSync(join(prep.work, "a.txt"), `v2-${targetLen}\n`);
-        const cap = capture(prep.run, prep.before, prep.excluded, prep.ignoreRules);
-        assert.ok(cap.changed.includes("a.txt"));
-      } finally {
-        removeRun(prep.run);
-      }
+      writeFileSync(join(prep.work, "a.txt"), `v2-${targetLen}\n`);
+      const cap = capture(prep.run, prep.before, prep.excluded, prep.ignoreRules);
+      assert.ok(cap.changed.includes("a.txt"));
+      writeFileSync(join(prep.run, "result.json"), JSON.stringify({
+        schema_version: 2,
+        role: "worker",
+        outcome: "CLEAN_RESULT",
+        execution: "completed",
+        verdict: "DONE",
+        exit: 0,
+        status: "completed",
+        agent: "ds-worker-v3",
+        model: "m",
+        target: prep.target,
+        dir: prep.target,
+        work_dir: prep.work,
+        run: basename(prep.run),
+        session: null,
+        tools: [],
+        tokens: { total: 1 },
+        text: "done",
+        errors: [],
+        sweep_ok: true,
+        survivors: [],
+        changed_files: cap.changed,
+        excluded: cap.excluded,
+        flagged: cap.flagged,
+        ignored: cap.ignored,
+        patch: cap.patch,
+        patch_sha256: cap.sha256,
+        base_tree: cap.baseTree,
+        work_tree: cap.workTree,
+        raw_log: join(prep.run, "raw.json"),
+        stderr_log: join(prep.run, "stderr.log"),
+        verify: null,
+        verify_changes: null,
+        sandbox: "none",
+      }));
+      writeLifecycle(prep.run, "finalized");
+      const applied = applyNamed(stateDir, basename(prep.run), repo, false);
+      assert.equal(applied.code, 0, applied.message);
+      assert.equal(readFileSync(join(repo, "a.txt"), "utf8"), `v2-${targetLen}\n`);
     }
   } finally {
     rmSync(base, { recursive: true, force: true });
