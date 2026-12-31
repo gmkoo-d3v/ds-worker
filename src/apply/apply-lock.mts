@@ -9,18 +9,15 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
-  readdirSync,
   readFileSync,
   renameSync,
-  unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { StaleLockRecovery } from "../platform/lock-file.mts";
+import { join } from "node:path";
 import { IS_WIN32, absent, openNoFollowSync } from "../platform/io.mts";
 import { removeRun, stateChild } from "../workspace/isolated-copy.mts";
-import { Refused, text, readFdBounded, sleepSyncMs } from "./apply-common.mts";
+import { Refused, text, readFdBounded } from "./apply-common.mts";
 
 export type LockKind = "worker" | "apply" | "gc" | "reader";
 export type LockInfo = { held: boolean; alive: boolean; pid: number | null; kind: LockKind; path: string };
@@ -29,123 +26,7 @@ const LOCK_PID_MAX_BYTES = 4096;
 
 export class LockHeldError extends Refused {}
 
-type ClaimState = { observedContention: boolean; lastRenameErr?: unknown };
-
-const WIN32_OBS_NAME_RE = /^\.obs-[a-f0-9]{64}(?:\.break)?-[1-9]\d*-[a-f0-9]+$/;
-
-function openWin32Observer(at: string): { path: string; fd: number } {
-  const dir = dirname(at);
-  const base = basename(at);
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const obsPath = join(dir, `.obs-${base}-${process.pid}-${randomBytes(4).toString("hex")}`);
-    try {
-      const fd = openSync(toWin32LongPath(obsPath), "wx", 0o600);
-      return { path: obsPath, fd };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code === "EEXIST" && attempt < 4) continue;
-      throw error;
-    }
-  }
-  throw new Error(`could not create unique lock observer in ${dir}`);
-}
-
-function isWin32ObserverNotified(fd: number): boolean {
-  try {
-    return fstatSync(fd).size > 0;
-  } catch {
-    return false;
-  }
-}
-
-function cleanWin32Observer(obs: { path: string; fd: number }, warnings?: string[]): void {
-  try {
-    closeSync(obs.fd);
-  } catch {}
-  const obsLong = toWin32LongPath(obs.path);
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      unlinkSync(obsLong);
-      return;
-    } catch (error) {
-      if (absent(error)) return;
-      lastErr = error;
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (attempt + 1 < 5 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
-        sleepSyncMs(20);
-        continue;
-      }
-      break;
-    }
-  }
-  const donePath = join(dirname(obs.path), basename(obs.path).replace(/^\.obs-/, ".obs-done-"));
-  try {
-    renameSync(obsLong, toWin32LongPath(donePath));
-  } catch {}
-  const detail = text(lastErr);
-  if (warnings !== undefined) warnings.push(`could not clean up lock observer ${obs.path}: ${detail}`);
-  try {
-    process.stderr.write(`ds-worker: warning: could not clean up lock observer ${obs.path}: ${detail}\n`);
-  } catch {}
-}
-
-function notifyWin32Observers(at: string): void {
-  if (!IS_WIN32) return;
-  try {
-    if (!lstatSync(toWin32LongPath(at)).isDirectory()) return;
-  } catch {
-    return;
-  }
-  const dir = dirname(at);
-  const prefix = `.obs-${basename(at)}-`;
-  let entries: string[];
-  try {
-    entries = readdirSync(toWin32LongPath(dir));
-  } catch {
-    return;
-  }
-  const oneByte = Buffer.from("1");
-  for (const name of entries) {
-    if (!name.startsWith(prefix)) continue;
-    if (!WIN32_OBS_NAME_RE.test(name)) continue;
-    const obsLong = toWin32LongPath(join(dir, name));
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      try {
-        const st = lstatSync(obsLong);
-        if (st.isSymbolicLink() || !st.isFile()) break;
-        const fd = openSync(obsLong, "r+");
-        try {
-          writeSync(fd, oneByte, 0, 1, 0);
-        } finally {
-          try {
-            closeSync(fd);
-          } catch {}
-        }
-        break;
-      } catch (error) {
-        if (absent(error)) break;
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (attempt + 1 < 5 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
-          sleepSyncMs(10);
-          continue;
-        }
-        break;
-      }
-    }
-  }
-}
-
-function safeOccupancy(at: string): "present" | "absent" | "unknown" {
-  try {
-    lstatSync(toWin32LongPath(at));
-    return "present";
-  } catch (error) {
-    return absent(error) ? "absent" : "unknown";
-  }
-}
-
-function claim(locks: string, at: string, token: string, warnings: string[], state: ClaimState): boolean {
-  let obs: { path: string; fd: number } | null = null;
+function claim(locks: string, at: string, token: string, warnings: string[]): boolean {
   let fresh = "";
   let freshCreated = false;
   let renamed = false;
@@ -168,32 +49,16 @@ function claim(locks: string, at: string, token: string, warnings: string[], sta
     chmodSync(freshLong, 0o700);
     writeFileSync(pidLong, `${token}\n`, { mode: 0o600 });
     chmodSync(pidLong, 0o600);
-    if (IS_WIN32) obs = openWin32Observer(at);
-    const preOccupied = IS_WIN32 ? safeOccupancy(at) : "absent";
     try {
       renameSync(freshLong, toWin32LongPath(at));
       renamed = true;
       return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code === "EEXIST" || code === "ENOTEMPTY") {
-        state.observedContention = true;
-        return false;
-      }
-      if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-        const postOccupied = safeOccupancy(at);
-        const obsNotified = obs !== null && isWin32ObserverNotified(obs.fd);
-        if (preOccupied === "present" || postOccupied === "present" || obsNotified) {
-          state.observedContention = true;
-          return false;
-        }
-        state.lastRenameErr = error;
-        return false;
-      }
+      if (code === "EEXIST" || code === "ENOTEMPTY") return false;
       throw error;
     }
   } finally {
-    if (obs !== null) cleanWin32Observer(obs, warnings);
     if (freshCreated && !renamed) {
       const left = removeRun(fresh);
       if (left.length > 0) warnings.push(`could not remove ${left.join(", ")}`);
@@ -236,27 +101,14 @@ function holder(path: string): string | null {
 
 function atomicReleaseLockDir(path: string): string[] {
   const releasing = `${path}.release-${process.pid}-${randomBytes(6).toString("hex")}`;
-  const maxAttempts = IS_WIN32 ? 25 : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    try {
-      if (IS_WIN32) notifyWin32Observers(path);
-      renameSync(toWin32LongPath(path), toWin32LongPath(releasing));
-      return removeRun(releasing);
-    } catch (error) {
-      if (absent(error)) return [];
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
-        const baseMs = Math.min(50, 4 * (2 ** Math.min(attempt, 4)));
-        const jitterMs = Math.floor(Math.random() * Math.max(2, Math.floor(baseMs / 2)));
-        sleepSyncMs(baseMs + jitterMs);
-        continue;
-      }
-      throw error;
-    }
+  try {
+    renameSync(path, releasing);
+    return removeRun(releasing);
+  } catch (error) {
+    if (absent(error)) return [];
+    throw error;
   }
-  return [];
 }
-
 
 export function parsePid(raw: string | undefined): number | null {
   if (raw === undefined || !/^\d+$/.test(raw)) return null;
@@ -282,6 +134,69 @@ export function inspectLock(stateDir: string, key: string, env: NodeJS.ProcessEn
     kind: parseLockKind(parts[2]),
     path,
   };
+}
+
+const win = StaleLockRecovery.windows;
+
+function claimWindows(
+  locks: string, path: string, token: string, warnings: string[],
+  held: (at: string, breaker?: boolean, kind?: LockKind) => LockHeldError,
+): () => void {
+  win.probe(locks);
+  const warn = (error: unknown) => warnings.push(`lock cleanup failed: ${text(error)}`);
+  const stage = win.reserve(join(locks, ".new-"), "stage", warn);
+  const pid = toWin32LongPath(join(stage.path, "pid"));
+  let written = false;
+  let published = false;
+  let closeKey: (() => void) | undefined;
+  try {
+    chmodSync(toWin32LongPath(stage.path), 0o700);
+    writeFileSync(pid, token + "\n", { flag: "wx", mode: 0o600 });
+    written = true;
+    chmodSync(pid, 0o600);
+    const owner = win.snapshot(stage.path);
+    if (owner?.file?.raw !== token + "\n") throw new Error("invalid staged lock at " + stage.path);
+    const key = win.tryWinGate(win.winGatePath(path));
+    if (!key.acquired) throw held(path, false, parseLockKind(holder(path)?.split(" ")[2]));
+    closeKey = key.close;
+    const dead = (at: string) => {
+      const entry = win.lookup(at);
+      if (entry === undefined) return;
+      const dir = entry?.isDirectory() ? win.snapshot(at) : null;
+      const match = dir?.file && win.record.exec(dir.file.raw);
+      const ownerPid = parsePid(match?.[1]);
+      if (!dir || ownerPid === null || isProcessAliveNonZombie(ownerPid)) {
+        throw held(at, at !== path, parseLockKind(match?.[2]));
+      }
+      return dir;
+    };
+    const stale = dead(path);
+    if (stale) {
+      try { dead(path + ".break"); } catch (error) {
+        throw error instanceof LockHeldError ? error : held(path + ".break", true);
+      }
+      win.detach(path, stale);
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      try {
+        win.detach(path, owner);
+      } finally {
+        try { key.close(); } catch (error) { warn(error); }
+      }
+    };
+    win.retry(() => renameSync(toWin32LongPath(stage.path), toWin32LongPath(path)));
+    published = true;
+    return release;
+  } finally {
+    if (!published) {
+      try { closeKey?.(); } catch (error) { warn(error); }
+      try { win.clean(stage.path, written, 5); } catch (error) { warn(error); }
+    }
+    try { stage.close?.(); } catch (error) { warn(error); }
+  }
 }
 
 class ApplyTargetLock {
@@ -316,15 +231,10 @@ class ApplyTargetLock {
         `${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`
       );
     };
+    if (IS_WIN32) return claimWindows(locks, path, token, warnings, held);
     let lastSeenKind: LockKind = "apply";
-    const claimState: ClaimState = { observedContention: false };
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      claimState.lastRenameErr = undefined;
-      if (claim(locks, path, token, warnings, claimState)) return () => this.release();
-      if (IS_WIN32) {
-        const occ = safeOccupancy(path);
-        if (!claimState.observedContention && occ !== "present") continue;
-      }
+      if (claim(locks, path, token, warnings)) return () => this.release();
       const seen = holder(path);
       if (seen === null) continue;
       const parts = seen.split(" ");
@@ -332,11 +242,7 @@ class ApplyTargetLock {
       const seenKind = parseLockKind(parts[2]);
       lastSeenKind = seenKind;
       if (pid === null || isProcessAliveNonZombie(pid)) throw held(path, false, seenKind);
-      const breakerState: ClaimState = { observedContention: false };
-      if (!claim(locks, breaker, token, warnings, breakerState)) {
-        if (IS_WIN32 && !breakerState.observedContention && breakerState.lastRenameErr !== undefined && safeOccupancy(breaker) !== "present") {
-          throw breakerState.lastRenameErr;
-        }
+      if (!claim(locks, breaker, token, warnings)) {
         const bSeen = holder(breaker);
         const bKind = bSeen === null ? lastSeenKind : parseLockKind(bSeen.split(" ")[2]);
         throw held(breaker, true, bKind);
@@ -345,7 +251,6 @@ class ApplyTargetLock {
         if (holder(path) === seen) {
           const left = atomicReleaseLockDir(path);
           if (left.length > 0) warnings.push(`could not remove ${left.join(", ")}`);
-          claimState.observedContention = false;
         }
       } finally {
         try {
@@ -355,9 +260,6 @@ class ApplyTargetLock {
           if (!absent(error)) warnings.push(`could not remove ${breaker}: ${text(error)}`);
         }
       }
-    }
-    if (IS_WIN32 && !claimState.observedContention && claimState.lastRenameErr !== undefined && safeOccupancy(path) !== "present") {
-      throw claimState.lastRenameErr;
     }
     throw held(path, false, lastSeenKind);
   }
