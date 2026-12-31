@@ -2616,7 +2616,16 @@ test("Qwen B5: allocateDetachedRunDir writes starting/pid=0 placeholder handled 
   const alloc2 = allocateDetachedRunDir(h.stateDir, "direct", { dir: h.repoDir, jsonMode: true });
   const workerScript = join(h.root, "b5-worker", "ds-worker.mjs");
   mkdirSync(join(h.root, "b5-worker"), { recursive: true, mode: 0o700 });
-  writeFileSync(workerScript, "setTimeout(() => {}, 30000);\n", { mode: 0o700 });
+  const ready = join(h.root, "b5-ready");
+  const applyUrl = new URL("../../src/apply/apply.mjs", import.meta.url).href;
+  writeFileSync(workerScript, `
+    import { writeFileSync } from "node:fs";
+    import { lock } from ${JSON.stringify(applyUrl)};
+    const key = ${JSON.stringify(alloc2.runDir)};
+    const release = lock(${JSON.stringify(h.stateDir)}, key, key, [], "reader");
+    writeFileSync(${JSON.stringify(ready)}, "ready");
+    setTimeout(release, 30000);
+  `, { mode: 0o700 });
   writeDetachedMetaAtomic(alloc2.runDir, {
     ...readDetachedMeta(alloc2.runDir)!,
     script_path: workerScript,
@@ -2637,15 +2646,11 @@ test("Qwen B5: allocateDetachedRunDir writes starting/pid=0 placeholder handled 
     try { process.kill(-livePid, "SIGKILL"); } catch {}
     try { process.kill(livePid, "SIGKILL"); } catch {}
   });
-  const releaseLock = lock(h.stateDir, alloc2.runDir, alloc2.runDir, [], "reader");
-  const locksDir = join(h.stateDir, "locks");
-  for (const entry of readdirSync(locksDir)) {
-    const pidFile = join(locksDir, entry, "pid");
-    if (existsSync(pidFile) && readFileSync(pidFile, "utf8").startsWith(`${process.pid} `)) {
-      writeFileSync(pidFile, `${livePid} deadbeef reader\n`, { mode: 0o600 });
-    }
+  const deadline = Date.now() + 10000;
+  while (!existsSync(ready) && liveChild.exitCode === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
   }
-  t.after(() => { try { releaseLock(); } catch {} });
+  assert.ok(existsSync(ready), "child reader lock did not become ready");
 
   const liveInsp = inspectDetachedRun(h.stateDir, alloc2.runDir, alloc2.run, snap, h.env).inspection;
   assert.equal(liveInsp.state, "running");
