@@ -10,7 +10,9 @@ import {
   mkdtempSync,
   rmdirSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -20,7 +22,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, sandboxPolicy } from "./config.mts";
 import type { V3Role } from "./config.mts";
@@ -422,54 +424,271 @@ function buildNonSandboxEnv(ctx: HandsContext): Record<string, string> {
   };
 }
 
-function tryRemoveShortCwdOnce(shortLink: string | null, shortTmp: string | null): boolean {
-  let done = true;
-  if (shortLink !== null) {
-    try {
-      const st = lstatSync(shortLink, { throwIfNoEntry: false });
-      if (st !== undefined && st.isSymbolicLink()) {
-        rmdirSync(shortLink);
-      }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") done = false;
-    }
-  }
-  if (done && shortTmp !== null) {
-    try {
-      const st = lstatSync(shortTmp, { throwIfNoEntry: false });
-      if (st !== undefined) {
-        rmdirSync(shortTmp);
-      }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") done = false;
-    }
-  }
-  return done;
+type ShortCwdAliasRecord = {
+  shortTmp: string;
+  shortLink: string;
+  parentDev: bigint;
+  parentIno: bigint;
+  linkDev?: bigint;
+  linkIno?: bigint;
+  linkTarget?: string;
+  stateDir?: string;
+  ownerPid: number;
+  createdAt: number;
+};
+
+type ShortCwdRemoveOutcome = "removed" | "retry" | "retired";
+
+type PendingShortCwdEntry = {
+  record: ShortCwdAliasRecord;
+  fastTicksLeft: number;
+  deadlineAt: number;
+  ledgerPath: string | null;
+};
+
+const SHORT_CWD_PENDING_DIR = "win32-hcwd-pending";
+const SHORT_CWD_FAST_MS = 150;
+const SHORT_CWD_SLOW_MS = 500;
+const SHORT_CWD_FAST_TICKS = 20;
+const SHORT_CWD_TOTAL_MS = 15_000;
+const RETRYABLE_RMDIR_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+const pendingShortCwdCleanups = new Map<string, PendingShortCwdEntry>();
+let shortCwdRetryTimer: NodeJS.Timeout | null = null;
+let shortCwdExitHookRegistered = false;
+
+function isSafeShortCwdRecord(record: ShortCwdAliasRecord): boolean {
+  return dirname(record.shortTmp) === tmpdir()
+    && basename(record.shortTmp).startsWith("ds-hcwd-")
+    && record.shortLink === join(record.shortTmp, "c");
 }
 
-function cleanupShortCwdAlias(shortLink: string | null, shortTmp: string | null): void {
-  if (shortLink === null && shortTmp === null) return;
+function tryRemoveShortCwdOnce(record: ShortCwdAliasRecord): ShortCwdRemoveOutcome {
+  if (!isSafeShortCwdRecord(record)) return "retired";
+  const pStat = lstatSync(record.shortTmp, { bigint: true, throwIfNoEntry: false });
+  if (pStat === undefined) return "removed";
+  if (!pStat.isDirectory() || pStat.dev !== record.parentDev || pStat.ino !== record.parentIno) return "retired";
+  const lStat = lstatSync(record.shortLink, { bigint: true, throwIfNoEntry: false });
+  if (lStat !== undefined) {
+    if (
+      record.linkDev === undefined
+      || record.linkIno === undefined
+      || record.linkTarget === undefined
+      || !lStat.isSymbolicLink()
+      || lStat.dev !== record.linkDev
+      || lStat.ino !== record.linkIno
+    ) {
+      return "retired";
+    }
+    let curTarget: string;
+    try {
+      curTarget = readlinkSync(record.shortLink);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        curTarget = record.linkTarget;
+      } else {
+        return RETRYABLE_RMDIR_CODES.has(code ?? "") ? "retry" : "retired";
+      }
+    }
+    if (curTarget !== record.linkTarget) return "retired";
+    try {
+      rmdirSync(record.shortLink);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        return RETRYABLE_RMDIR_CODES.has(code ?? "") ? "retry" : "retired";
+      }
+    }
+  }
+  if (lstatSync(record.shortLink, { throwIfNoEntry: false }) !== undefined) return "retry";
+  const pStat2 = lstatSync(record.shortTmp, { bigint: true, throwIfNoEntry: false });
+  if (pStat2 === undefined) return "removed";
+  if (!pStat2.isDirectory() || pStat2.dev !== record.parentDev || pStat2.ino !== record.parentIno) return "retired";
+  try {
+    rmdirSync(record.shortTmp);
+    return "removed";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") return "removed";
+    return RETRYABLE_RMDIR_CODES.has(code ?? "") ? "retry" : "retired";
+  }
+}
+
+function persistShortCwdLedger(record: ShortCwdAliasRecord, exhaustedAt?: number): string | null {
+  if (!record.stateDir || !isSafeShortCwdRecord(record)) return null;
+  try {
+    const dir = join(record.stateDir, SHORT_CWD_PENDING_DIR);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const ledgerPath = join(dir, `${basename(record.shortTmp)}.json`);
+    const payload: Record<string, unknown> = {
+      shortTmp: record.shortTmp,
+      shortLink: record.shortLink,
+      parentDev: record.parentDev.toString(),
+      parentIno: record.parentIno.toString(),
+      ownerPid: record.ownerPid,
+      createdAt: record.createdAt,
+    };
+    if (record.linkDev !== undefined) payload.linkDev = record.linkDev.toString();
+    if (record.linkIno !== undefined) payload.linkIno = record.linkIno.toString();
+    if (record.linkTarget !== undefined) payload.linkTarget = record.linkTarget;
+    if (exhaustedAt !== undefined) payload.exhaustedAt = exhaustedAt;
+    writeFileSync(ledgerPath, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+    return ledgerPath;
+  } catch {
+    return null;
+  }
+}
+
+function removeShortCwdLedger(ledgerPath: string | null): void {
+  if (!ledgerPath) return;
+  try { unlinkSync(ledgerPath); } catch {}
+  try { rmdirSync(dirname(ledgerPath)); } catch {}
+}
+
+function detachShortCwdLifecycleIfEmpty(): void {
+  if (pendingShortCwdCleanups.size > 0) return;
+  if (shortCwdRetryTimer !== null) {
+    clearTimeout(shortCwdRetryTimer);
+    shortCwdRetryTimer = null;
+  }
+  if (shortCwdExitHookRegistered) {
+    process.off("exit", onProcessExitShortCwdCleanup);
+    shortCwdExitHookRegistered = false;
+  }
+}
+
+function onProcessExitShortCwdCleanup(): void {
+  for (const [key, entry] of Array.from(pendingShortCwdCleanups.entries())) {
+    const res = tryRemoveShortCwdOnce(entry.record);
+    if (res === "removed" || res === "retired") {
+      pendingShortCwdCleanups.delete(key);
+      removeShortCwdLedger(entry.ledgerPath);
+    }
+  }
+  detachShortCwdLifecycleIfEmpty();
+}
+
+function scheduleShortCwdRetryTimer(): void {
+  if (pendingShortCwdCleanups.size === 0 || shortCwdRetryTimer !== null) return;
+  let delay = SHORT_CWD_SLOW_MS;
+  for (const entry of pendingShortCwdCleanups.values()) {
+    if (entry.fastTicksLeft > 0) {
+      delay = SHORT_CWD_FAST_MS;
+      break;
+    }
+  }
+  const t = setTimeout(runShortCwdRetryTick, delay);
+  t.unref();
+  shortCwdRetryTimer = t;
+}
+
+function runShortCwdRetryTick(): void {
+  shortCwdRetryTimer = null;
+  const now = Date.now();
+  for (const [key, entry] of Array.from(pendingShortCwdCleanups.entries())) {
+    const res = tryRemoveShortCwdOnce(entry.record);
+    if (res === "removed" || res === "retired") {
+      pendingShortCwdCleanups.delete(key);
+      removeShortCwdLedger(entry.ledgerPath);
+      continue;
+    }
+    if (entry.fastTicksLeft > 0) entry.fastTicksLeft -= 1;
+    if (now >= entry.deadlineAt) {
+      persistShortCwdLedger(entry.record, now);
+      pendingShortCwdCleanups.delete(key);
+    }
+  }
+  if (pendingShortCwdCleanups.size === 0) {
+    detachShortCwdLifecycleIfEmpty();
+  } else {
+    scheduleShortCwdRetryTimer();
+  }
+}
+
+function cleanupShortCwdAlias(record: ShortCwdAliasRecord | null): void {
+  if (record === null) return;
   const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    if (tryRemoveShortCwdOnce(shortLink, shortTmp)) return;
+    const res = tryRemoveShortCwdOnce(record);
+    if (res === "removed" || res === "retired") return;
     if (attempt + 1 < 5) Atomics.wait(sleepBuf, 0, 0, 25);
   }
-  let remaining = 20;
-  const retry = (): void => {
-    if (tryRemoveShortCwdOnce(shortLink, shortTmp)) return;
-    remaining -= 1;
-    if (remaining > 0) {
-      const t = setTimeout(retry, 150);
-      t.unref();
-    }
-  };
-  const t = setTimeout(retry, 150);
-  t.unref();
-  process.once("exit", () => {
-    tryRemoveShortCwdOnce(shortLink, shortTmp);
+  const ledgerPath = persistShortCwdLedger(record);
+  pendingShortCwdCleanups.set(record.shortTmp, {
+    record,
+    fastTicksLeft: SHORT_CWD_FAST_TICKS,
+    deadlineAt: Date.now() + SHORT_CWD_TOTAL_MS,
+    ledgerPath,
   });
+  if (!shortCwdExitHookRegistered) {
+    process.on("exit", onProcessExitShortCwdCleanup);
+    shortCwdExitHookRegistered = true;
+  }
+  scheduleShortCwdRetryTimer();
+}
+
+export function sweepPendingShortCwdAliases(stateDir: string): number {
+  if (!IS_WIN32 || !stateDir) return 0;
+  const pendingDir = join(stateDir, SHORT_CWD_PENDING_DIR);
+  let files: string[];
+  try {
+    files = readdirSync(pendingDir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const file of files) {
+    if (!file.startsWith("ds-hcwd-") || !file.endsWith(".json")) continue;
+    const ledgerPath = join(pendingDir, file);
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(readFileSync(ledgerPath, "utf8")) as Record<string, unknown>;
+    } catch {
+      try { unlinkSync(ledgerPath); } catch {}
+      continue;
+    }
+    let record: ShortCwdAliasRecord;
+    try {
+      if (
+        typeof parsed.shortTmp !== "string"
+        || typeof parsed.shortLink !== "string"
+        || typeof parsed.parentDev !== "string"
+        || typeof parsed.parentIno !== "string"
+        || typeof parsed.ownerPid !== "number"
+        || typeof parsed.createdAt !== "number"
+      ) {
+        throw new Error("invalid ledger");
+      }
+      record = {
+        shortTmp: parsed.shortTmp,
+        shortLink: parsed.shortLink,
+        parentDev: BigInt(parsed.parentDev),
+        parentIno: BigInt(parsed.parentIno),
+        ...(typeof parsed.linkDev === "string" ? { linkDev: BigInt(parsed.linkDev) } : {}),
+        ...(typeof parsed.linkIno === "string" ? { linkIno: BigInt(parsed.linkIno) } : {}),
+        ...(typeof parsed.linkTarget === "string" ? { linkTarget: parsed.linkTarget } : {}),
+        stateDir,
+        ownerPid: parsed.ownerPid,
+        createdAt: parsed.createdAt,
+      };
+      if (!isSafeShortCwdRecord(record) || `${basename(record.shortTmp)}.json` !== file) {
+        throw new Error("unsafe ledger");
+      }
+    } catch {
+      try { unlinkSync(ledgerPath); } catch {}
+      continue;
+    }
+    if (pendingShortCwdCleanups.has(record.shortTmp)) continue;
+    const res = tryRemoveShortCwdOnce(record);
+    if (res === "removed") {
+      removed += 1;
+      try { unlinkSync(ledgerPath); } catch {}
+    } else if (res === "retired") {
+      try { unlinkSync(ledgerPath); } catch {}
+    }
+  }
+  try { rmdirSync(pendingDir); } catch {}
+  return removed;
 }
 
 export async function runFileToolInHands(
@@ -483,6 +702,7 @@ export async function runFileToolInHands(
   if (ctx.deadlineMs !== undefined && performance.now() >= ctx.deadlineMs) {
     return { ok: false, output: "error: max-runtime exceeded", sweepOk: true, survivors: [], timedOut: true };
   }
+  if (IS_WIN32 && ctx.stateDir) { try { sweepPendingShortCwdAliases(ctx.stateDir); } catch {} }
 
   mkdirSync(ctx.fakeHome, { recursive: true, mode: 0o700 });
   if (ctx.role === "worker") mkdirSync(ctx.tmpDir, { recursive: true, mode: 0o700 });
@@ -539,14 +759,28 @@ export async function runFileToolInHands(
   }
 
   let spawnCwd = ctx.cwd;
-  let shortTmp: string | null = null;
-  let shortLink: string | null = null;
+  let shortAlias: ShortCwdAliasRecord | null = null;
   if (IS_WIN32 && ctx.cwd.length >= 240) {
     if (!/^\\\\/.test(ctx.cwd)) {
       try {
-        shortTmp = mkdtempSync(join(tmpdir(), "ds-hcwd-"));
-        shortLink = join(shortTmp, "c");
+        const shortTmp = mkdtempSync(join(tmpdir(), "ds-hcwd-"));
+        const parentSt = lstatSync(shortTmp, { bigint: true });
+        const shortLink = join(shortTmp, "c");
+        const record: ShortCwdAliasRecord = {
+          shortTmp,
+          shortLink,
+          parentDev: parentSt.dev,
+          parentIno: parentSt.ino,
+          stateDir: ctx.stateDir,
+          ownerPid: process.pid,
+          createdAt: Date.now(),
+        };
+        shortAlias = record;
         symlinkSync(ctx.cwd, shortLink, "junction");
+        const linkLStat = lstatSync(shortLink, { bigint: true });
+        record.linkDev = linkLStat.dev;
+        record.linkIno = linkLStat.ino;
+        record.linkTarget = readlinkSync(shortLink);
         const expectedSt = lstatSync(ctx.cwd, { bigint: true });
         const linkSt = statSync(shortLink, { bigint: true });
         if (
@@ -559,9 +793,8 @@ export async function runFileToolInHands(
         }
         spawnCwd = shortLink;
       } catch {
-        cleanupShortCwdAlias(shortLink, shortTmp);
-        shortLink = null;
-        shortTmp = null;
+        cleanupShortCwdAlias(shortAlias);
+        shortAlias = null;
         spawnCwd = tmpdir();
       }
     } else {
@@ -719,7 +952,7 @@ export async function runFileToolInHands(
       return { ok: false, output: "error: invalid JSON in hands IPC response", sweepOk: waited.sweepOk, survivors: waited.survivors };
     }
   } finally {
-    cleanupShortCwdAlias(shortLink, shortTmp);
+    cleanupShortCwdAlias(shortAlias);
   }
 }
 

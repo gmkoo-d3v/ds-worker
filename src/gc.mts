@@ -6,7 +6,7 @@ import { alive, inspectLock, isProcessAliveNonZombie, lock, LockHeldError, parse
 import type { LifecycleRecord } from "./apply.mts";
 import { readProcessInfo } from "./detach-process.mts";
 import { IS_WIN32, absent, foldPath, isAbsCleanPath, openNoFollowSync, realPath } from "./io.mts";
-import { removeRunInHelperSandboxSync } from "./hands.mts";
+import { removeRunInHelperSandboxSync, sweepPendingShortCwdAliases } from "./hands.mts";
 import { removeRun } from "./isolated-copy.mts";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mts";
 
@@ -640,6 +640,7 @@ export function runGc(stateDir: string, opts: GcOptions): GcResult {
     kept: [],
     errors: [],
   };
+  if (IS_WIN32 && !opts.dryRun) { try { sweepPendingShortCwdAliases(stateDir); } catch {} }
   const now = Date.now();
   const runsDir = join(stateDir, "runs");
   let realRuns: string | null = null;

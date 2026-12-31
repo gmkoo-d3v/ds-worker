@@ -1,7 +1,7 @@
 import "./isolated-env.mts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import { LockHeldError, applyNamed, lock, readLifecycle, writeLifecycle } from "
 import { capture } from "../../src/capture.mts";
 import { pathsOverlap } from "../../src/config.mts";
 import { classifyDetachedRunPsArgs, matchesDetachedRunArgs } from "../../src/detach-process.mts";
-import { runFileToolInHands } from "../../src/hands.mts";
+import { runFileToolInHands, sweepPendingShortCwdAliases } from "../../src/hands.mts";
 import { isAbsCleanPath, isInvalidWin32Segment } from "../../src/io.mts";
 import { prepareRun, removeRun } from "../../src/isolated-copy.mts";
 import { DeadlineExceeded } from "../../src/process-watchdog.mts";
@@ -858,6 +858,294 @@ test("R4-02 (win32): lock rethrows exact Windows renameSync error on empty lock 
     }
   } finally {
     fsCjs.renameSync = origRename;
+    syncBuiltinESMExports();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R5-01 (win32): lock handoff releasing right after Windows EPERM rename throws LockHeldError while empty-dir EPERM rethrows exact error", { skip: process.platform !== "win32" }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r501-"));
+  const st = join(base, "st");
+  mkdirSync(st, { recursive: true });
+  const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const origRename = fsCjs.renameSync;
+  try {
+    let owner: (() => void) | null = lock(st, "handoff-key", "owner", [], "worker");
+    let inside = false;
+    const heldAtRename: boolean[] = [];
+    const nativeCodes: string[] = [];
+    fsCjs.renameSync = ((...rArgs: Parameters<typeof origRename>) => {
+      const from = rArgs[0];
+      const to = rArgs[1];
+      if (inside || !basename(String(from)).startsWith(".new-")) return Reflect.apply(origRename, fsCjs, rArgs);
+      inside = true;
+      try {
+        const heldOwner: () => void = owner ?? lock(st, "handoff-key", "new-owner", [], "worker");
+        if (owner === null) owner = heldOwner;
+        heldAtRename.push(existsSync(join(String(to), "pid")));
+        try {
+          return Reflect.apply(origRename, fsCjs, rArgs);
+        } catch (e) {
+          nativeCodes.push((e as NodeJS.ErrnoException).code ?? "");
+          heldOwner();
+          owner = null;
+          throw e;
+        }
+      } finally {
+        inside = false;
+      }
+    }) as typeof origRename;
+    syncBuiltinESMExports();
+    let caught: unknown = null;
+    try {
+      lock(st, "handoff-key", "contender", [], "worker")();
+    } catch (e) {
+      caught = e;
+    } finally {
+      fsCjs.renameSync = origRename;
+      syncBuiltinESMExports();
+      owner?.();
+    }
+    assert.ok(heldAtRename.length === 2 && heldAtRename.every(Boolean));
+    assert.ok(caught instanceof LockHeldError);
+    assert.equal(readdirSync(join(st, "locks")).length, 0);
+
+    const failure = Object.assign(new Error("empty EPERM"), { code: "EPERM" }) as NodeJS.ErrnoException;
+    fsCjs.renameSync = ((...rArgs: Parameters<typeof origRename>) => {
+      if (basename(String(rArgs[0])).startsWith(".new-")) throw failure;
+      return Reflect.apply(origRename, fsCjs, rArgs);
+    }) as typeof origRename;
+    syncBuiltinESMExports();
+    let seen: unknown = null;
+    try {
+      lock(st, "empty-eperm", "contender", [], "worker")();
+    } catch (e) {
+      seen = e;
+    } finally {
+      fsCjs.renameSync = origRename;
+      syncBuiltinESMExports();
+    }
+    assert.equal(seen, failure);
+    assert.equal(readdirSync(join(st, "locks")).length, 0);
+  } finally {
+    fsCjs.renameSync = origRename;
+    syncBuiltinESMExports();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R5-02 (win32): 12 consecutive deferred EBUSY short-cwd cleanups return exit listeners to baseline with zero warnings", { skip: process.platform !== "win32" }, async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r502-"));
+  let deepCwd = join(base, "cwd");
+  while (deepCwd.length < 250) {
+    deepCwd = join(deepCwd, "deepsegment1234567890");
+  }
+  mkdirSync(deepCwd, { recursive: true });
+  const runDir = join(base, "run");
+  const tmpDir = join(base, "tmp");
+  const fakeHome = join(base, "home");
+  const stateDir = join(base, "st");
+  for (const dir of [runDir, tmpDir, fakeHome, stateDir]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const ctx = {
+    role: "worker" as const,
+    rootDir: deepCwd,
+    cwd: deepCwd,
+    runDir,
+    tmpDir,
+    fakeHome,
+    stateDir,
+    sandbox: "off" as const,
+    cancel: new AbortController().signal,
+    redact: (s: string) => s,
+  };
+  const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const origRmdir = fsCjs.rmdirSync;
+  const baseExitListeners = process.listenerCount("exit");
+  const beforeHcwd = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-hcwd-")));
+  const warnings: string[] = [];
+  const onWarn = (w: Error) => {
+    warnings.push(w.name);
+  };
+  process.on("warning", onWarn);
+  let attempts = 0;
+  fsCjs.rmdirSync = ((...rArgs: Parameters<typeof origRmdir>) => {
+    if (basename(String(rArgs[0])).startsWith("ds-hcwd-") && ++attempts <= 6) {
+      throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    }
+    return Reflect.apply(origRmdir, fsCjs, rArgs);
+  }) as typeof origRmdir;
+  syncBuiltinESMExports();
+  try {
+    for (let i = 1; i <= 12; i += 1) {
+      attempts = 0;
+      const res = await runFileToolInHands(ctx, "write", { path: "x.txt", content: String(i) });
+      assert.equal(res.ok, true);
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("ds-hcwd-") && !beforeHcwd.has(n));
+        if (leaked.length === 0) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    assert.deepEqual(readdirSync(tmpdir()).filter((n) => n.startsWith("ds-hcwd-") && !beforeHcwd.has(n)), []);
+    assert.equal(process.listenerCount("exit") - baseExitListeners, 0);
+    assert.deepEqual(warnings.filter((w) => w === "MaxListenersExceededWarning"), []);
+  } finally {
+    process.off("warning", onWarn);
+    fsCjs.rmdirSync = origRmdir;
+    syncBuiltinESMExports();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R5-03 (win32): sweepPendingShortCwdAliases cleans up persisted ds-hcwd-* ledger and retires replacement junctions", { skip: process.platform !== "win32" }, () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r503-"));
+  const stateDir = join(base, "state");
+  const targetDir = join(base, "target");
+  const otherDir = join(base, "other");
+  let shortTmpA = "";
+  let shortTmpB = "";
+  let shortLinkA = "";
+  let shortLinkB = "";
+  try {
+    for (const dir of [stateDir, targetDir, otherDir]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    writeFileSync(join(otherDir, "stay.txt"), "untouched");
+    const pendingDir = join(stateDir, "win32-hcwd-pending");
+    mkdirSync(pendingDir, { recursive: true });
+
+    shortTmpA = mkdtempSync(join(tmpdir(), "ds-hcwd-"));
+    shortLinkA = join(shortTmpA, "c");
+    symlinkSync(targetDir, shortLinkA, "junction");
+    const pStA = lstatSync(shortTmpA, { bigint: true });
+    const lStA = lstatSync(shortLinkA, { bigint: true });
+    const lTargetA = readlinkSync(shortLinkA);
+    writeFileSync(join(pendingDir, `${basename(shortTmpA)}.json`), JSON.stringify({
+      shortTmp: shortTmpA,
+      shortLink: shortLinkA,
+      parentDev: pStA.dev.toString(),
+      parentIno: pStA.ino.toString(),
+      linkDev: lStA.dev.toString(),
+      linkIno: lStA.ino.toString(),
+      linkTarget: lTargetA,
+      ownerPid: process.pid,
+      createdAt: Date.now(),
+    }));
+
+    shortTmpB = mkdtempSync(join(tmpdir(), "ds-hcwd-"));
+    shortLinkB = join(shortTmpB, "c");
+    symlinkSync(targetDir, shortLinkB, "junction");
+    const pStB = lstatSync(shortTmpB, { bigint: true });
+    const lStB = lstatSync(shortLinkB, { bigint: true });
+    const lTargetB = readlinkSync(shortLinkB);
+    writeFileSync(join(pendingDir, `${basename(shortTmpB)}.json`), JSON.stringify({
+      shortTmp: shortTmpB,
+      shortLink: shortLinkB,
+      parentDev: pStB.dev.toString(),
+      parentIno: pStB.ino.toString(),
+      linkDev: lStB.dev.toString(),
+      linkIno: lStB.ino.toString(),
+      linkTarget: lTargetB,
+      ownerPid: process.pid,
+      createdAt: Date.now(),
+    }));
+    rmdirSync(shortLinkB);
+    symlinkSync(otherDir, shortLinkB, "junction");
+
+    const removed = sweepPendingShortCwdAliases(stateDir);
+    assert.equal(removed, 1);
+    assert.equal(existsSync(shortTmpA), false);
+    assert.equal(existsSync(shortLinkB), true);
+    assert.equal(existsSync(shortTmpB), true);
+    assert.equal(readFileSync(join(otherDir, "stay.txt"), "utf8"), "untouched");
+    assert.equal(existsSync(pendingDir), false);
+  } finally {
+    if (shortLinkB !== "" && existsSync(shortLinkB)) rmdirSync(shortLinkB);
+    if (shortTmpB !== "" && existsSync(shortTmpB)) rmdirSync(shortTmpB);
+    if (shortLinkA !== "" && existsSync(shortLinkA)) rmdirSync(shortLinkA);
+    if (shortTmpA !== "" && existsSync(shortTmpA)) rmdirSync(shortTmpA);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("R5-04 (win32): deferred cleanup removes original junction but retires replacement junction and ordinary dir without deleting them", { skip: process.platform !== "win32" }, async () => {
+  const base = mkdtempSync(join(tmpdir(), "ds-r504-"));
+  let deepCwd = join(base, "cwd");
+  while (deepCwd.length < 250) {
+    deepCwd = join(deepCwd, "deepsegment1234567890");
+  }
+  const otherDir = join(base, "other");
+  const runDir = join(base, "run");
+  const tmpDir = join(base, "tmp");
+  const fakeHome = join(base, "home");
+  const stateDir = join(base, "st");
+  const ctx = {
+    role: "worker" as const,
+    rootDir: deepCwd,
+    cwd: deepCwd,
+    runDir,
+    tmpDir,
+    fakeHome,
+    stateDir,
+    sandbox: "off" as const,
+    cancel: new AbortController().signal,
+    redact: (s: string) => s,
+  };
+  const fsCjs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const origRmdir = fsCjs.rmdirSync;
+  const baseExitListeners = process.listenerCount("exit");
+  try {
+    for (const dir of [deepCwd, otherDir, runDir, tmpDir, fakeHome, stateDir]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    writeFileSync(join(otherDir, "stay.txt"), "untouched");
+    for (const mode of ["same", "new-junction", "ordinary-dir"] as const) {
+      let blocked = 0;
+      let where = "";
+      fsCjs.rmdirSync = ((...rArgs: Parameters<typeof origRmdir>) => {
+        const p = String(rArgs[0]);
+        if (p.includes("ds-hcwd-") && basename(p) === "c" && blocked < 5) {
+          where = p;
+          blocked += 1;
+          throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+        }
+        return Reflect.apply(origRmdir, fsCjs, rArgs);
+      }) as typeof origRmdir;
+      syncBuiltinESMExports();
+      let res;
+      try {
+        res = await runFileToolInHands(ctx, "write", { path: "x.txt", content: mode });
+      } finally {
+        fsCjs.rmdirSync = origRmdir;
+        syncBuiltinESMExports();
+      }
+      assert.equal(res.ok, true);
+      assert.notEqual(where, "");
+      if (mode === "new-junction") {
+        origRmdir(where);
+        symlinkSync(otherDir, where, "junction");
+      } else if (mode === "ordinary-dir") {
+        origRmdir(where);
+        mkdirSync(where);
+      }
+      await new Promise((r) => setTimeout(r, 450));
+      if (mode === "same") {
+        assert.equal(existsSync(where), false);
+        assert.equal(existsSync(dirname(where)), false);
+      } else {
+        assert.equal(existsSync(where), true);
+        assert.equal(existsSync(dirname(where)), true);
+      }
+      assert.equal(readFileSync(join(otherDir, "stay.txt"), "utf8"), "untouched");
+      if (existsSync(where)) origRmdir(where);
+      if (existsSync(dirname(where))) origRmdir(dirname(where));
+    }
+    assert.equal(process.listenerCount("exit") - baseExitListeners, 0);
+  } finally {
+    fsCjs.rmdirSync = origRmdir;
     syncBuiltinESMExports();
     rmSync(base, { recursive: true, force: true });
   }

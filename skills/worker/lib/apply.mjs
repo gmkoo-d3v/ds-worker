@@ -1793,7 +1793,7 @@ function remove(guard, change, hash, written, rescueDir, onMutated) {
 function listing(paths) {
     return paths.map((path) => `\n  ${path}`).join("");
 }
-function claim(locks, at, token, warnings, lastRenameErr) {
+function claim(locks, at, token, warnings, state) {
     let fresh = "";
     for (let i = 0; i < 8; i += 1) {
         const cand = join(locks, `.new-${randomBytes(6).toString("hex")}`);
@@ -1811,27 +1811,36 @@ function claim(locks, at, token, warnings, lastRenameErr) {
     if (fresh === "")
         throw new Error(`could not create unique lock staging folder in ${locks}`);
     let renaming = false;
+    let preOccupied = false;
     try {
         chmodSync(fresh, 0o700);
         writeFileSync(join(fresh, "pid"), `${token}\n`, { mode: 0o600 });
         chmodSync(join(fresh, "pid"), 0o600);
         renaming = true;
+        preOccupied = lstatSync(at, { throwIfNoEntry: false }) !== undefined;
         renameSync(fresh, at);
         return true;
     }
     catch (error) {
+        const postOccupied = renaming && lstatSync(at, { throwIfNoEntry: false }) !== undefined;
         const left = removeRun(fresh);
         if (left.length > 0)
             warnings.push(`could not remove ${left.join(", ")}`);
         if (renaming) {
             const code = error.code;
-            if (code === "EEXIST" || code === "ENOTEMPTY")
+            if (code === "EEXIST" || code === "ENOTEMPTY") {
+                if (state !== undefined)
+                    state.observedContention = true;
                 return false;
+            }
             if (IS_WIN32 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-                if (lstatSync(at, { throwIfNoEntry: false }) !== undefined)
+                if (preOccupied || postOccupied) {
+                    if (state !== undefined)
+                        state.observedContention = true;
                     return false;
-                if (lastRenameErr !== undefined) {
-                    lastRenameErr.err = error;
+                }
+                if (state !== undefined) {
+                    state.lastRenameErr = error;
                     return false;
                 }
             }
@@ -1947,10 +1956,10 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
     };
     const token = `${process.pid} ${randomBytes(8).toString("hex")} ${kind}`;
     let lastSeenKind = "apply";
-    const lastRenameErr = { err: undefined };
+    const claimState = { observedContention: false, lastRenameErr: undefined };
     for (let attempt = 0; attempt < 2; attempt += 1) {
-        lastRenameErr.err = undefined;
-        if (claim(locks, path, token, warnings, lastRenameErr))
+        claimState.lastRenameErr = undefined;
+        if (claim(locks, path, token, warnings, claimState))
             return () => {
                 if (holder(path) === token) {
                     const left = atomicReleaseLockDir(path);
@@ -1975,8 +1984,12 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
         try {
             if (holder(path) === seen) {
                 const left = atomicReleaseLockDir(path);
-                if (left.length > 0)
+                if (left.length > 0) {
                     warnings.push(`could not remove ${left.join(", ")}`);
+                }
+                else {
+                    claimState.observedContention = false;
+                }
             }
         }
         finally {
@@ -1991,8 +2004,8 @@ export function lock(stateDir, key, what, warnings, kind = "apply") {
             }
         }
     }
-    if (lastRenameErr.err !== undefined && lstatSync(path, { throwIfNoEntry: false }) === undefined) {
-        throw lastRenameErr.err;
+    if (!claimState.observedContention && claimState.lastRenameErr !== undefined && lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+        throw claimState.lastRenameErr;
     }
     throw held(path, false, lastSeenKind);
 }

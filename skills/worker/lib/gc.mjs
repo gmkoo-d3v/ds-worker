@@ -5,7 +5,7 @@ import { join, sep } from "node:path";
 import { alive, inspectLock, isProcessAliveNonZombie, lock, LockHeldError, parsePid, parseTimestampedRunRole, readLifecycle } from "./apply.mjs";
 import { readProcessInfo } from "./detach-process.mjs";
 import { IS_WIN32, absent, foldPath, isAbsCleanPath, openNoFollowSync, realPath } from "./io.mjs";
-import { removeRunInHelperSandboxSync } from "./hands.mjs";
+import { removeRunInHelperSandboxSync, sweepPendingShortCwdAliases } from "./hands.mjs";
 import { removeRun } from "./isolated-copy.mjs";
 import { validateNonWorkerResultV2, validateWorkerResultV2 } from "./outcome.mjs";
 export const DEFAULT_GC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -590,6 +590,12 @@ export function runGc(stateDir, opts) {
         kept: [],
         errors: [],
     };
+    if (IS_WIN32 && !opts.dryRun) {
+        try {
+            sweepPendingShortCwdAliases(stateDir);
+        }
+        catch { }
+    }
     const now = Date.now();
     const runsDir = join(stateDir, "runs");
     let realRuns = null;
