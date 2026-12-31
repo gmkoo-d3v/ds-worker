@@ -1,3 +1,4 @@
+import { maskFlag, isPlainObject } from "./platform/guards.mts";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { isAbsolute, join, resolve } from "node:path";
@@ -85,14 +86,7 @@ export type ToolHandler = (
   progressToken: ProgressToken | undefined,
 ) => Promise<void>;
 
-function maskFlag(arg: string): string {
-  const eq = arg.indexOf("=");
-  return eq >= 0 ? `${arg.slice(0, eq)}=...` : arg;
-}
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+export { isPlainObject };
 
 export function isValidRpcId(value: unknown): value is JsonRpcRequestId {
   return typeof value === "string" || (typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value));
@@ -284,18 +278,41 @@ type SpawnContext = {
   maxChildStdoutBytes: number;
   maxChildStderrBytes: number;
   childKillGraceMs: number;
-  activeChildren: Set<ManagedChild>;
-  cancelChildren: Set<ManagedChild>;
 };
 
-export function createMcpSpawnCli({
-  buildChildEnv, dsWorkerScript, maxChildStdoutBytes, maxChildStderrBytes,
-  childKillGraceMs, activeChildren, cancelChildren,
-}: SpawnContext) {
-  const spawnCli = (
+export class McpProcessSupervisor {
+  private readonly config: SpawnContext;
+  private readonly activeChildren: Set<ManagedChild>;
+  private readonly cancelChildren: Set<ManagedChild>;
+
+  constructor(config: SpawnContext, activeChildren = new Set<ManagedChild>(), cancelChildren = new Set<ManagedChild>()) {
+    this.activeChildren = activeChildren;
+    this.cancelChildren = cancelChildren;
+    this.config = config;
+  }
+
+  terminateNonDeferred(deferred: ReadonlySet<ManagedChild>): Promise<void>[] {
+    return [...this.activeChildren].filter(child => !deferred.has(child)).map(child => child.terminate());
+  }
+
+  terminateAll(): Promise<void>[] {
+    return [...this.activeChildren].map(child => child.terminate());
+  }
+
+  hasCancelChildren(): boolean {
+    return this.cancelChildren.size > 0;
+  }
+
+  terminateCancels(): Promise<void>[] {
+    return [...this.cancelChildren].map(child => child.terminate());
+  }
+
+  readonly spawn = (
     cliArgs: string[],
     spawnOpts: { cwd: string; stdinText?: string; attachToJob?: ActiveJob; isCancel?: boolean; envOverride?: NodeJS.ProcessEnv },
   ): Promise<SpawnCliResult> => {
+    const { buildChildEnv, dsWorkerScript, maxChildStdoutBytes, maxChildStderrBytes, childKillGraceMs } = this.config;
+    const { activeChildren, cancelChildren } = this;
     return new Promise<SpawnCliResult>((resolveSpawn) => {
       let childEnv: NodeJS.ProcessEnv;
       if (spawnOpts.envOverride !== undefined) {
@@ -480,7 +497,13 @@ export function createMcpSpawnCli({
       }
     });
   };
-  return spawnCli;
+}
+
+export function createMcpSpawnCli(config: SpawnContext & {
+  activeChildren: Set<ManagedChild>;
+  cancelChildren: Set<ManagedChild>;
+}) {
+  return new McpProcessSupervisor(config, config.activeChildren, config.cancelChildren).spawn;
 }
 
 export type RpcContext = {

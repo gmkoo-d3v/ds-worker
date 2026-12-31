@@ -1,5 +1,6 @@
+import { FsRetry, WIN_RENAME_EACCES_POLICY, restoreMovedEntryBestEffort } from "./platform/fs-retry.mjs";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
 import { delimiter, dirname, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, overlapsPi, readConfigSnapshot, validateConfigDirAncestors } from "./config.mjs";
@@ -53,20 +54,6 @@ function createLink(source, dest, asJunction) {
     }
     else {
         symlinkSync(source, dest);
-    }
-}
-function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink, asJunction = false) {
-    try {
-        if (wasSymlink) {
-            createLink(readlinkSync(savedPath, { encoding: "buffer" }), dest, asJunction);
-            unlinkSync(savedPath);
-        }
-        else {
-            linkSync(savedPath, dest);
-            unlinkSync(savedPath);
-        }
-    }
-    catch {
     }
 }
 function link(source, dest, asJunction = false) {
@@ -214,23 +201,7 @@ function link(source, dest, asJunction = false) {
     }
     die(`could not link ${dest}: concurrent destination changes`);
 }
-function renameWithWinRetry(src, dst) {
-    const maxAttempts = IS_WIN32 ? 3 : 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        try {
-            renameSync(src, dst);
-            return;
-        }
-        catch (error) {
-            const code = error?.code;
-            if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
-                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-                continue;
-            }
-            throw error;
-        }
-    }
-}
+const retry = new FsRetry();
 function installWinCmdShim(sourceCmd, destCmd) {
     const writeFileWithBackup = (dest, content, encoding) => {
         const st = lstatSync(dest, { throwIfNoEntry: false });
@@ -241,13 +212,13 @@ function installWinCmdShim(sourceCmd, destCmd) {
             if (readFileSync(dest, "utf8") === content)
                 return;
             const backup = `${dest}.bak.${randomBytes(4).toString("hex")}`;
-            renameWithWinRetry(dest, backup);
+            retry.rename(dest, backup, WIN_RENAME_EACCES_POLICY);
             console.log(`backed up ${dest} -> ${backup}`);
         }
         const tmp = `${dest}.tmp.${randomBytes(6).toString("hex")}`;
         try {
             writeFileSync(tmp, content, { encoding, flag: "wx" });
-            renameWithWinRetry(tmp, dest);
+            retry.rename(tmp, dest, WIN_RENAME_EACCES_POLICY);
         }
         catch (error) {
             try {
@@ -360,8 +331,6 @@ try {
         if (overlapsPi(dest, undefined, HOME))
             die(`skill path (${dest}) overlaps ~/.pi`);
     }
-    // Validate target config path, ancestor directories, and all requested CLI config flags
-    // BEFORE creating any symlinks, config directories, or config templates.
     const configLstat = lstatSync(configPath, { throwIfNoEntry: false });
     if (configLstat !== undefined) {
         if (configLstat.isSymbolicLink()) {

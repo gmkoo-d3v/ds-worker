@@ -1,3 +1,4 @@
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "./platform/path-match.mjs";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { canonicalPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "./config.mjs";
@@ -12,15 +13,6 @@ export function expandTildePath(raw, env) {
     if (raw.startsWith("~/") || (IS_WIN32 && raw.startsWith("~\\")))
         return join(home, raw.slice(2));
     return raw;
-}
-function isSameOrInsidePath(child, parent) {
-    const c = foldPath(stripTrailingSep(child));
-    const p = foldPath(stripTrailingSep(parent));
-    if (c === "" || p === "")
-        return false;
-    if (parse(p).root === p)
-        return c.startsWith(p);
-    return c === p || c.startsWith(`${p}${sep}`);
 }
 export function collectDeniedRoots(cfgPath, env, serverCwd) {
     const roots = new Set();
@@ -127,9 +119,6 @@ export function isInsideDenied(rawPath, realPathStr, baseDir, env, deniedRoots) 
     }
     return false;
 }
-function stripDataVolumePrefix(pathStr) {
-    return pathStr.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "") || "/";
-}
 export function overlapsDenied(rawPath, realOrCanPath, baseDir, env, deniedRoots) {
     if (overlapsPi(rawPath, baseDir, env.HOME))
         return true;
@@ -179,9 +168,7 @@ function hasPathHygieneError(label, value) {
         return `${label} must not contain '~'`;
     return null;
 }
-export function hasGitSegment(pathStr) {
-    return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
-}
+export { hasGitSegment };
 export function validateConfinementRoot(rawRoot, label, serverCwd, env, deniedRoots) {
     const hygiene = hasPathHygieneError(label, rawRoot);
     if (hygiene !== null)

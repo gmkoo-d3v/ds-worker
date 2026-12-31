@@ -2,8 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { RefusalError, runAgentLoop } from "./agent-loop.mts";
-import { writeLifecycle } from "./apply.mts";
-import { startProgressHeartbeat, updateDetachedCompleted } from "./detach.mts";
+import { startProgressHeartbeat } from "./detach.mts";
 import type { HandsContext } from "./hands.mts";
 import { settle } from "./io.mts";
 import { removeRun, runStamp } from "./isolated-copy.mts";
@@ -15,9 +14,7 @@ import { Refusal } from "./ds-worker-cli.mts";
 import type { Logs, Result, RunContext } from "./ds-worker-cli.mts";
 import {
   safeJson,
-  stageResultAtomically,
-  syncDegradedResult,
-  publishStagedResult,
+  DetachedRunFinalizer,
   acquireRunLock,
   writeV3Log,
 } from "./ds-worker-result.mts";
@@ -200,28 +197,14 @@ export async function runReaderV3(
     }
     let effectiveResult = result;
     if (detachedRunDir !== null) {
-      const { staged: stagedResult, serialized: stagedJson } = stageResultAtomically(redact, detachedRunDir, result);
-      effectiveResult = syncDegradedResult(result, stagedJson);
-      try {
-        writeLifecycle(detachedRunDir, "finalized");
-      } catch {}
-      try {
-        updateDetachedCompleted(detachedRunDir, {
-          exit: effectiveResult.exit,
-          outcome: effectiveResult.outcome,
-          verdict: effectiveResult.verdict,
-          role: options.role,
-          dir: options.dir,
-          failOnVerdict: options.failOnVerdict,
-          jsonMode: options.json,
-        });
-      } catch {}
-      if (releaseReaderLock !== null) {
-        const rel = releaseReaderLock;
-        releaseReaderLock = null;
-        try { rel(); } catch {}
-      }
-      publishStagedResult(detachedRunDir, stagedResult);
+      effectiveResult = new DetachedRunFinalizer({
+        runDir: detachedRunDir, detachedRunDir, options, redact, strictLifecycle: false,
+        releaseLock: () => {
+          const release = releaseReaderLock;
+          releaseReaderLock = null;
+          release?.();
+        },
+      }).finish(result);
     }
     return { result: effectiveResult, logs };
   } finally {

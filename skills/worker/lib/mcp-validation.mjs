@@ -1,10 +1,8 @@
+import { isPlainObject } from "./platform/guards.mjs";
 import { realpathSync, statSync } from "node:fs";
 import { VALID_EFFORT_VALUES } from "./config.mjs";
 import { CTRL_CHAR_RE, expandTildePath, collectDeniedRoots, isInsideDenied, overlapsDenied, isHomeOrAbove, hasGitSegment, validateConfinementRoot, validateAttachedFile, } from "./mcp-validation-paths.mjs";
 export { CTRL_CHAR_RE, expandTildePath, collectDeniedRoots, overlapsDenied };
-function isPlainObject(value) {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 export const MAX_ATTACHED_FILES = 64;
 const ALLOWED_ROLES = new Set(["explorer", "reviewer", "worker", "critic", "direct"]);
 const WORKSPACE_ROLES = new Set(["explorer", "reviewer", "worker"]);

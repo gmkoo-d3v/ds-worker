@@ -1,3 +1,4 @@
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "./platform/path-match.mts";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
@@ -19,14 +20,6 @@ export function expandTildePath(raw: string, env: NodeJS.ProcessEnv): string {
   if (raw === "~") return home;
   if (raw.startsWith("~/") || (IS_WIN32 && raw.startsWith("~\\"))) return join(home, raw.slice(2));
   return raw;
-}
-
-function isSameOrInsidePath(child: string, parent: string): boolean {
-  const c = foldPath(stripTrailingSep(child));
-  const p = foldPath(stripTrailingSep(parent));
-  if (c === "" || p === "") return false;
-  if (parse(p).root === p) return c.startsWith(p);
-  return c === p || c.startsWith(`${p}${sep}`);
 }
 
 export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serverCwd: string): string[] {
@@ -129,10 +122,6 @@ export function isInsideDenied(
   return false;
 }
 
-function stripDataVolumePrefix(pathStr: string): string {
-  return pathStr.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "") || "/";
-}
-
 export function overlapsDenied(
   rawPath: string,
   realOrCanPath: string | null,
@@ -188,9 +177,7 @@ function hasPathHygieneError(label: string, value: string): string | null {
   return null;
 }
 
-export function hasGitSegment(pathStr: string): boolean {
-  return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
-}
+export { hasGitSegment };
 
 export function validateConfinementRoot(
   rawRoot: string,

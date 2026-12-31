@@ -91,6 +91,77 @@ function collectMcpEnvVars(cfgPath, env) {
     }
     return out;
 }
+class CodexConfigStore {
+    codexConfig;
+    constructor(codexConfig) {
+        this.codexConfig = codexConfig;
+    }
+    read() {
+        return readCodexConfigNoFollow(this.codexConfig);
+    }
+    write(existing, nextText, stdout) {
+        const { codexConfig } = this;
+        const mode = existing.exists ? ((existing.stat.mode & 0o777) || 0o600) : 0o600;
+        withCodexConfigLock(codexConfig, () => {
+            const current = this.read();
+            if (!sameCodexSnapshot(current, existing)) {
+                throw new CodexMcpError(`refused codex mcp: ${codexConfig} was modified concurrently; aborting write`);
+            }
+            if (existing.exists) {
+                backupFile(codexConfig, stdout, { bytes: existing.bytes, stat: existing.stat });
+            }
+            writeCodexConfigAtomic(codexConfig, nextText, mode, existing);
+        });
+    }
+    status() {
+        const { codexConfig } = this;
+        const snap = this.read();
+        if (!snap.exists) {
+            return { state: "not configured", path: codexConfig };
+        }
+        const analysis = analyzeCodexToml(snap.text);
+        const configured = analysis.exactTables.length > 0 || analysis.dottedEntries.length > 0;
+        return { state: configured ? "configured" : "not configured", path: codexConfig };
+    }
+    prepare(commandPath, envVars) {
+        const { codexConfig } = this;
+        const existing = this.read();
+        const updated = updateCodexMcpToml(existing.text, { mode: "upsert", commandPath, envVars });
+        return { codexConfig, existing, nextText: updated.text, changed: updated.changed };
+    }
+    install(plan, stdout) {
+        const { codexConfig, existing, nextText, changed } = plan;
+        if (existing.exists && !changed) {
+            stdout.write(`ok     codex mcp already configured -> ${codexConfig}\n`);
+            return true;
+        }
+        ensureCodexDirSafe(dirname(resolve(codexConfig)));
+        this.write(existing, nextText, stdout);
+        if (existing.exists) {
+            stdout.write(`updated codex mcp ${codexConfig}\n`);
+        }
+        else {
+            stdout.write(`configured codex mcp ${codexConfig}\n`);
+        }
+        return true;
+    }
+    unlink(stdout) {
+        const { codexConfig } = this;
+        const existing = this.read();
+        if (!existing.exists) {
+            stdout.write(`skip   codex mcp not configured (${codexConfig})\n`);
+            return true;
+        }
+        const updated = updateCodexMcpToml(existing.text, { mode: "remove" });
+        if (!updated.existed) {
+            stdout.write(`skip   codex mcp not configured (${codexConfig})\n`);
+            return true;
+        }
+        this.write(existing, updated.text, stdout);
+        stdout.write(`removed codex mcp ${codexConfig}\n`);
+        return true;
+    }
+}
 export function getCodexMcpStatus(opts = {}) {
     const env = opts.env ?? process.env;
     const home = opts.home ?? resolveHome(env);
@@ -104,13 +175,7 @@ export function getCodexMcpStatus(opts = {}) {
     const codexConfig = join(codexHome, "config.toml");
     try {
         checkCodexPathSafety(codexHome, codexConfig, home);
-        const snap = readCodexConfigNoFollow(codexConfig);
-        if (!snap.exists) {
-            return { state: "not configured", path: codexConfig };
-        }
-        const analysis = analyzeCodexToml(snap.text);
-        const configured = analysis.exactTables.length > 0 || analysis.dottedEntries.length > 0;
-        return { state: configured ? "configured" : "not configured", path: codexConfig };
+        return new CodexConfigStore(codexConfig).status();
     }
     catch (error) {
         return {
@@ -131,36 +196,11 @@ export function prepareCodexMcpInstall(home, xdgConfigHome, skillDir, codexHomeO
         throw new CodexMcpError(`refused codex mcp: DS_CONFIG path (${cfgPath}) overlaps ~/.pi`);
     }
     const envVars = collectMcpEnvVars(cfgPath, env);
-    const existing = readCodexConfigNoFollow(codexConfig);
-    const updated = updateCodexMcpToml(existing.text, { mode: "upsert", commandPath, envVars });
-    return { codexConfig, existing, nextText: updated.text, changed: updated.changed };
+    return new CodexConfigStore(codexConfig).prepare(commandPath, envVars);
 }
 export function commitCodexMcpInstall(plan, stdout, stderr) {
     try {
-        const { codexConfig, existing, nextText, changed } = plan;
-        if (existing.exists && !changed) {
-            stdout.write(`ok     codex mcp already configured -> ${codexConfig}\n`);
-            return true;
-        }
-        ensureCodexDirSafe(dirname(resolve(codexConfig)));
-        const mode = existing.exists ? ((existing.stat.mode & 0o777) || 0o600) : 0o600;
-        withCodexConfigLock(codexConfig, () => {
-            const current = readCodexConfigNoFollow(codexConfig);
-            if (!sameCodexSnapshot(current, existing)) {
-                throw new CodexMcpError(`refused codex mcp: ${codexConfig} was modified concurrently; aborting write`);
-            }
-            if (existing.exists) {
-                backupFile(codexConfig, stdout, { bytes: existing.bytes, stat: existing.stat });
-            }
-            writeCodexConfigAtomic(codexConfig, nextText, mode, existing);
-        });
-        if (existing.exists) {
-            stdout.write(`updated codex mcp ${codexConfig}\n`);
-        }
-        else {
-            stdout.write(`configured codex mcp ${codexConfig}\n`);
-        }
-        return true;
+        return new CodexConfigStore(plan.codexConfig).install(plan, stdout);
     }
     catch (error) {
         stderr.write(`ds-worker connect: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -172,27 +212,7 @@ export function applyCodexMcpUnlink(home, codexHomeOpt, env, stdout, stderr) {
         const codexHome = resolveCodexHome(home, codexHomeOpt, env);
         const codexConfig = join(codexHome, "config.toml");
         checkCodexPathSafety(codexHome, codexConfig, home);
-        const existing = readCodexConfigNoFollow(codexConfig);
-        if (!existing.exists) {
-            stdout.write(`skip   codex mcp not configured (${codexConfig})\n`);
-            return true;
-        }
-        const updated = updateCodexMcpToml(existing.text, { mode: "remove" });
-        if (!updated.existed) {
-            stdout.write(`skip   codex mcp not configured (${codexConfig})\n`);
-            return true;
-        }
-        const mode = (existing.stat.mode & 0o777) || 0o600;
-        withCodexConfigLock(codexConfig, () => {
-            const current = readCodexConfigNoFollow(codexConfig);
-            if (!sameCodexSnapshot(current, existing)) {
-                throw new CodexMcpError(`refused codex mcp: ${codexConfig} was modified concurrently; aborting write`);
-            }
-            backupFile(codexConfig, stdout, { bytes: existing.bytes, stat: existing.stat });
-            writeCodexConfigAtomic(codexConfig, updated.text, mode, existing);
-        });
-        stdout.write(`removed codex mcp ${codexConfig}\n`);
-        return true;
+        return new CodexConfigStore(codexConfig).unlink(stdout);
     }
     catch (error) {
         stderr.write(`ds-worker connect: ${error instanceof Error ? error.message : String(error)}\n`);

@@ -2,15 +2,14 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { RefusalError, runAgentLoop } from "./agent-loop.mjs";
-import { writeLifecycle } from "./apply.mjs";
-import { startProgressHeartbeat, updateDetachedCompleted } from "./detach.mjs";
+import { startProgressHeartbeat } from "./detach.mjs";
 import { settle } from "./io.mjs";
 import { removeRun, runStamp } from "./isolated-copy.mjs";
 import { exitWithFailOnVerdict, totalReserveMs } from "./outcome.mjs";
 import { DeadlineExceeded } from "./process-watchdog.mjs";
 import { sandboxBackendForPlatform, v3SandboxProblem } from "./sandbox.mjs";
 import { Refusal } from "./ds-worker-cli.mjs";
-import { safeJson, stageResultAtomically, syncDegradedResult, publishStagedResult, acquireRunLock, writeV3Log, } from "./ds-worker-result.mjs";
+import { safeJson, DetachedRunFinalizer, acquireRunLock, writeV3Log, } from "./ds-worker-result.mjs";
 export async function runReaderV3(context, runsDir) {
     const { options, stateDir, snapshot, policy, validated, detachedRunDir, lifecycle, cancelSignal, processStartMs } = context;
     const { resolved, redact, attachments } = validated;
@@ -187,33 +186,14 @@ export async function runReaderV3(context, runsDir) {
         }
         let effectiveResult = result;
         if (detachedRunDir !== null) {
-            const { staged: stagedResult, serialized: stagedJson } = stageResultAtomically(redact, detachedRunDir, result);
-            effectiveResult = syncDegradedResult(result, stagedJson);
-            try {
-                writeLifecycle(detachedRunDir, "finalized");
-            }
-            catch { }
-            try {
-                updateDetachedCompleted(detachedRunDir, {
-                    exit: effectiveResult.exit,
-                    outcome: effectiveResult.outcome,
-                    verdict: effectiveResult.verdict,
-                    role: options.role,
-                    dir: options.dir,
-                    failOnVerdict: options.failOnVerdict,
-                    jsonMode: options.json,
-                });
-            }
-            catch { }
-            if (releaseReaderLock !== null) {
-                const rel = releaseReaderLock;
-                releaseReaderLock = null;
-                try {
-                    rel();
-                }
-                catch { }
-            }
-            publishStagedResult(detachedRunDir, stagedResult);
+            effectiveResult = new DetachedRunFinalizer({
+                runDir: detachedRunDir, detachedRunDir, options, redact, strictLifecycle: false,
+                releaseLock: () => {
+                    const release = releaseReaderLock;
+                    releaseReaderLock = null;
+                    release?.();
+                },
+            }).finish(result);
         }
         return { result: effectiveResult, logs };
     }

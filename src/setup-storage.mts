@@ -1,3 +1,4 @@
+import { writeAllSync } from "./platform/fs-retry.mts";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -10,7 +11,6 @@ import {
   renameSync,
   rmdirSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -288,10 +288,7 @@ export function updateConfigFileAtomic(
   if (fd < 0) throw new SetupError("failed to create unique temporary config file", 2);
 
   try {
-    let off = 0;
-    while (off < data.length) {
-      off += writeSync(fd, data, off, data.length - off);
-    }
+    writeAllSync(fd, data);
     fsyncSync(fd);
     if (IS_WIN32 && hasDirectApiKey) {
       hardenWindowsDirectKeyAcl(tmpPath);

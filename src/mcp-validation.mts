@@ -1,3 +1,4 @@
+import { isPlainObject } from "./platform/guards.mts";
 import { realpathSync, statSync } from "node:fs";
 import { VALID_EFFORT_VALUES } from "./config.mts";
 import {
@@ -13,10 +14,6 @@ import {
 } from "./mcp-validation-paths.mts";
 
 export { CTRL_CHAR_RE, expandTildePath, collectDeniedRoots, overlapsDenied };
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 export const MAX_ATTACHED_FILES = 64;
 const ALLOWED_ROLES = new Set(["explorer", "reviewer", "worker", "critic", "direct"]);

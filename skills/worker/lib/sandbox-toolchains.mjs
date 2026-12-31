@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { safeRealpathOrCanonical as safeRealpath, isSameOrInsidePath } from "./platform/path-match.mjs";
+import { existsSync, lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { canonicalPath, pathsOverlap, realHome } from "./config.mjs";
+import { pathsOverlap, realHome } from "./config.mjs";
 import { findOnPath, foldPath, resolveGitBashPath, stripTrailingSep } from "./io.mjs";
 export const FIXED_LINUX_SYSTEM_READ_ROOTS = [
     "/usr",
@@ -116,23 +117,12 @@ export function escapeSbplString(value) {
     return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 export function isInsideOrEqual(target, root) {
-    const t = foldPath(target);
-    const r = foldPath(root);
-    if (r === sep)
-        return t.startsWith(sep);
-    return t === r || t.startsWith(`${r}${sep}`);
+    return isSameOrInsidePath(target, root, { stripTrailing: false, checkWinRoot: false, rejectEmpty: false });
 }
 function isStrictOrEqualAncestor(ancestor, descendant) {
     return isInsideOrEqual(descendant, ancestor);
 }
-export function safeRealpath(p) {
-    try {
-        return realpathSync.native(p);
-    }
-    catch {
-        return canonicalPath(p);
-    }
-}
+export { safeRealpath };
 export function userSecretDenyPaths() {
     const out = new Set();
     const home = realHome();

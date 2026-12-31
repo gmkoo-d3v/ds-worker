@@ -1,6 +1,7 @@
+import { maskFlag } from "./platform/guards.mjs";
+import { hasGitSegment } from "./platform/path-match.mjs";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { fold } from "./capture.mjs";
 import { normalizeEffort } from "./config.mjs";
 import { DEFAULT_PROGRESS_INTERVAL_SEC, isSafeRunId } from "./detach.mjs";
 import { IS_WIN32, callerDir, foldPath, onPath } from "./io.mjs";
@@ -81,10 +82,7 @@ export function usage() {
 export function isOptionLikeValue(v) {
     return v.startsWith("--") || v === "-h" || v === "-q";
 }
-export function maskFlag(arg) {
-    const eq = arg.indexOf("=");
-    return eq >= 0 ? `${arg.slice(0, eq)}=...` : arg;
-}
+export { maskFlag };
 export async function parseArgs(argv, snapshot, lifecycle, cancelSignal, processStartMs, onOutputJson) {
     if (argv.length === 0)
         usage();
@@ -392,7 +390,7 @@ export async function parseArgs(argv, snapshot, lifecycle, cancelSignal, process
         throw new Refusal("--dir does not exist");
     if (foldPath(named) !== foldPath(real))
         throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-    if (real.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => fold(part) === ".git")) {
+    if (hasGitSegment(real)) {
         throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
     }
     if (!onPath("git"))

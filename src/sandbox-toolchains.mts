@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { safeRealpathOrCanonical as safeRealpath, isSameOrInsidePath } from "./platform/path-match.mts";
+import { existsSync, lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { canonicalPath, pathsOverlap, realHome } from "./config.mts";
+import { pathsOverlap, realHome } from "./config.mts";
 import { findOnPath, foldPath, resolveGitBashPath, stripTrailingSep } from "./io.mts";
 
 export type SandboxBackend = "seatbelt" | "bwrap" | "none";
@@ -127,23 +128,14 @@ export function escapeSbplString(value: string): string {
 }
 
 export function isInsideOrEqual(target: string, root: string): boolean {
-  const t = foldPath(target);
-  const r = foldPath(root);
-  if (r === sep) return t.startsWith(sep);
-  return t === r || t.startsWith(`${r}${sep}`);
+  return isSameOrInsidePath(target, root, { stripTrailing: false, checkWinRoot: false, rejectEmpty: false });
 }
 
 function isStrictOrEqualAncestor(ancestor: string, descendant: string): boolean {
   return isInsideOrEqual(descendant, ancestor);
 }
 
-export function safeRealpath(p: string): string {
-  try {
-    return realpathSync.native(p);
-  } catch {
-    return canonicalPath(p);
-  }
-}
+export { safeRealpath };
 
 export function userSecretDenyPaths(): string[] {
   const out = new Set<string>();

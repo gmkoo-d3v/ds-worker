@@ -1,12 +1,11 @@
+import { FsRetry, WIN_RENAME_CHMOD_POLICY, fsyncDir } from "./platform/fs-retry.mts";
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
   fchmodSync,
   fsyncSync,
-  openSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -26,48 +25,13 @@ import { redactJsonValue } from "./config.mts";
 import { RESULT_MAX_BYTES, STAGED_RESULT_FILENAME, serializeBoundedResultJson, updateDetachedCompleted } from "./detach.mts";
 import { IS_WIN32, openNoFollowSync } from "./io.mts";
 import { executionOf } from "./outcome.mts";
-import type { Result, Redact, ActiveDetachedContext } from "./ds-worker-cli.mts";
+import type { Options, Result, Redact, ActiveDetachedContext } from "./ds-worker-cli.mts";
 
 export function safeJson(redact: Redact, value: unknown, opts?: { preserveApplyPaths?: boolean }): string {
   return JSON.stringify(redactJsonValue(value, redact, opts), null, 2);
 }
 
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function renameWithWinRetry(src: string, dst: string): void {
-  const maxAttempts = IS_WIN32 ? 3 : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    try {
-      renameSync(src, dst);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (IS_WIN32 && attempt + 1 < maxAttempts && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
-        if (code === "EPERM" || code === "EACCES") {
-          try { chmodSync(dst, 0o666); } catch {}
-          try { chmodSync(src, 0o666); } catch {}
-        }
-        sleepSyncMs(20);
-        continue;
-      }
-      throw error;
-    }
-  }
-}
-
-function fsyncDirBestEffort(dir: string): void {
-  if (IS_WIN32) return;
-  let dfd: number | null = null;
-  try {
-    dfd = openSync(dir, constants.O_RDONLY);
-    fsyncSync(dfd);
-  } catch {
-  } finally {
-    if (dfd !== null) try { closeSync(dfd); } catch {}
-  }
-}
+const retry = new FsRetry();
 
 export function stageResultAtomically(redact: Redact, runDir: string, record: Record<string, unknown>): { staged: string; serialized: string } {
   const tmp = join(runDir, `.result-${randomBytes(8).toString("hex")}`);
@@ -85,8 +49,8 @@ export function stageResultAtomically(redact: Redact, runDir: string, record: Re
   }
   closeSync(fd);
   try {
-    renameWithWinRetry(tmp, staged);
-    fsyncDirBestEffort(runDir);
+    retry.rename(tmp, staged, WIN_RENAME_CHMOD_POLICY);
+    fsyncDir(runDir);
     return { staged, serialized: safe };
   } catch (error) {
     rmSync(tmp, { force: true });
@@ -127,7 +91,7 @@ export function publishStagedResult(runDir: string, staged: string): void {
   const final = join(runDir, "result.json");
   try {
     renameSync(staged, final);
-    fsyncDirBestEffort(runDir);
+    fsyncDir(runDir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && existsSync(final)) {
       return;
@@ -265,4 +229,55 @@ export function recordDetachedFailure(
       } catch {}
     }
   } catch {} finally { try { release(); } catch {} }
+}
+
+type FinalizerOptions = {
+  runDir: string;
+  detachedRunDir: string | null;
+  options: Options;
+  redact: Redact;
+  strictLifecycle: boolean;
+  releaseLock: () => void;
+};
+
+export class DetachedRunFinalizer {
+  private readonly context: FinalizerOptions;
+  finalized = false;
+
+  constructor(context: FinalizerOptions) {
+    this.context = context;
+  }
+
+  finish(result: Result, record: Record<string, unknown> = result): Result {
+    const { runDir, detachedRunDir, options, redact, strictLifecycle, releaseLock } = this.context;
+    const { staged, serialized } = stageResultAtomically(redact, runDir, record);
+    const effective = syncDegradedResult(result, serialized);
+    try {
+      writeLifecycle(runDir, "finalized");
+    } catch (error) {
+      if (strictLifecycle) {
+        rmSync(staged, { force: true });
+        throw error;
+      }
+    }
+    this.finalized = true;
+    if (detachedRunDir !== null) {
+      try {
+        updateDetachedCompleted(detachedRunDir, {
+          exit: effective.exit,
+          outcome: effective.outcome,
+          verdict: effective.verdict,
+          role: options.role,
+          dir: options.dir,
+          failOnVerdict: options.failOnVerdict,
+          jsonMode: options.json,
+        });
+      } catch (error) {
+        if (strictLifecycle) throw error;
+      }
+    }
+    try { releaseLock(); } catch {}
+    publishStagedResult(runDir, staged);
+    return effective;
+  }
 }

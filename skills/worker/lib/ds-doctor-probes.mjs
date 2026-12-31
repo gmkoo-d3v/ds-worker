@@ -17,7 +17,7 @@ function isOutputCapExhaustedError(error) {
     }
     return /finish_reason='(?:length|max_tokens|max_output_tokens)'/i.test(error.message);
 }
-export function runSandboxProbes(snapshot, sbPolicy, netPolicy, report, out) {
+export function runSandboxProbes(snapshot, sbPolicy, netPolicy, { report, out }) {
     const sbBackend = sandboxBackendForPlatform(process.platform);
     if (sbPolicy.value === "on" && !isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
         report("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", false);
@@ -96,7 +96,7 @@ export function runSandboxProbes(snapshot, sbPolicy, netPolicy, report, out) {
         }
     }
 }
-export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, report, out, redact, stopped, cancelSignal) {
+export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { report, out, redact, stopped, cancelSignal }) {
     const modelProbes = new Map();
     const modelProbeKeyByRole = new Map();
     for (const cfg of resolvedRoles) {

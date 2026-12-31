@@ -1,7 +1,5 @@
+import { isPlainObject } from "./platform/guards.mjs";
 import { isSafeRunId, redactStatusPayloadJson } from "./detach.mjs";
-function isPlainObject(value) {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 export const MCP_SERVER_NAME = "ds-worker";
 export const MCP_SERVER_VERSION = "3.0.0";
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
@@ -189,9 +187,7 @@ export function formatToolOutput(res, redact, maxStdoutBytes) {
                 return JSON.stringify(redactStatusPayloadJson(parsed, redact), null, 2);
             }
         }
-        catch {
-            // Non-JSON stdout falls back to plain-text redaction.
-        }
+        catch { }
         return redact(outTrim);
     }
     const errTrim = res.stderr.trim();
@@ -220,9 +216,7 @@ export function attachRunIdToToolOutput(baseText, runId) {
                 return baseText;
             }
         }
-        catch {
-            // Fall through to plain-text formatting when output is not valid JSON.
-        }
+        catch { }
     }
     return baseText.includes(`run=${runId}`) ? baseText : `${baseText} (run=${runId})`;
 }

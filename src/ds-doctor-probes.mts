@@ -36,12 +36,19 @@ function isOutputCapExhaustedError(error: unknown): boolean {
 
 type Report = (what: string, ok: boolean) => void;
 
+interface DoctorContext {
+  report: Report;
+  out: (line: string) => void;
+  redact: (s: string) => string;
+  stopped: () => Promise<boolean>;
+  cancelSignal: AbortSignal;
+}
+
 export function runSandboxProbes(
   snapshot: ConfigSnapshot,
   sbPolicy: ReturnType<typeof sandboxPolicy>,
   netPolicy: ReturnType<typeof verifyNetworkPolicy>,
-  report: Report,
-  out: (line: string) => void,
+  { report, out }: Pick<DoctorContext, "report" | "out">,
 ): void {
   const sbBackend = sandboxBackendForPlatform(process.platform);
   if (sbPolicy.value === "on" && !isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
@@ -123,11 +130,7 @@ export async function runModelAndLiveProbes(
   resolvedRoles: ResolvedRoleConfig[],
   live: boolean,
   probeEffort: boolean,
-  report: Report,
-  out: (line: string) => void,
-  redact: (s: string) => string,
-  stopped: () => Promise<boolean>,
-  cancelSignal: AbortSignal,
+  { report, out, redact, stopped, cancelSignal }: DoctorContext,
 ): Promise<boolean> {
   const modelProbes = new Map<string, { endpoint: string; apiKey: string; roles: string[] }>();
   const modelProbeKeyByRole = new Map<string, string>();

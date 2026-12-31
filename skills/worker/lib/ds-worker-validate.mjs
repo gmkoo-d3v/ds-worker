@@ -1,30 +1,16 @@
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "./platform/path-match.mjs";
 import { realpathSync } from "node:fs";
-import { join, parse, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { RefusalError, estimateTokens, loadAttachmentsNoFollow } from "./agent-loop.mjs";
-import { fold } from "./capture.mjs";
 import { buildRedactor, canonicalPath, collectSecretValues, configPath, detectLegacyV2Config, overlapsPi, protectedPaths, readConfigSnapshot, realHome, resolveAllowDotenv, resolveRoleConfig, resolveStateDirFromSnapshot, sandboxPolicy, shouldBlockProjectSecrets, verifyNetworkPolicy, } from "./config.mjs";
 import { validateV3Endpoint } from "./http-client.mjs";
-import { IS_WIN32, callerDir, foldPath, resolveHome, stripTrailingSep } from "./io.mjs";
+import { callerDir, resolveHome } from "./io.mjs";
 import { stateChild } from "./isolated-copy.mjs";
 import { buildUserMessage, getRolePrompt } from "./prompts.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, isOsSandboxSupportedPlatform } from "./sandbox.mjs";
 import { isProjectSecretPath, projectSecretBlockedMessage } from "./tools.mjs";
 import { Refusal } from "./ds-worker-cli.mjs";
-export function stripDataVolumePrefix(pathStr) {
-    return pathStr.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "") || "/";
-}
-export function isSameOrInsidePath(child, parent) {
-    const c = foldPath(stripTrailingSep(child));
-    const p = foldPath(stripTrailingSep(parent));
-    if (c === "" || p === "")
-        return false;
-    if (parse(p).root === p)
-        return c.startsWith(p);
-    return c === p || c.startsWith(`${p}${sep}`);
-}
-export function hasGitSegment(pathStr) {
-    return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
-}
+export { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment };
 export function isInsidePi(pathStr, base) {
     const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];
     const homes = new Set([realHome(), resolveHome(process.env), process.env.HOME]);

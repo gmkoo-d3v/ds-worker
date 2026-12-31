@@ -1,6 +1,7 @@
+import { maskFlag } from "./platform/guards.mts";
+import { hasGitSegment } from "./platform/path-match.mts";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { fold } from "./capture.mts";
 import type { VerifyChanges } from "./capture.mts";
 import { normalizeEffort } from "./config.mts";
 import type { ConfigSnapshot, ResolvedRoleConfig, SandboxPolicy, VerifyNetworkPolicy } from "./config.mts";
@@ -187,10 +188,7 @@ export function isOptionLikeValue(v: string): boolean {
   return v.startsWith("--") || v === "-h" || v === "-q";
 }
 
-export function maskFlag(arg: string): string {
-  const eq = arg.indexOf("=");
-  return eq >= 0 ? `${arg.slice(0, eq)}=...` : arg;
-}
+export { maskFlag };
 
 export async function parseArgs(
   argv: string[],
@@ -440,7 +438,7 @@ export async function parseArgs(
   } catch {}
   if (real === "" || !statSync(real).isDirectory()) throw new Refusal("--dir does not exist");
   if (foldPath(named) !== foldPath(real)) throw new Refusal(`--dir ${given} names ${named} here, but ${real} through the links it passes: give the folder without ..`);
-  if (real.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => fold(part) === ".git")) {
+  if (hasGitSegment(real)) {
     throw new Refusal(`${role === "direct" ? "the current folder" : `--dir ${given}`} is inside a repository's .git folder (${real}): give the project folder`);
   }
   if (!onPath("git")) throw new Refusal("git not found on PATH");

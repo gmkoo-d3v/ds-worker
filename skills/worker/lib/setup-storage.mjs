@@ -1,5 +1,6 @@
+import { writeAllSync } from "./platform/fs-retry.mjs";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeSync, } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, readSync, renameSync, rmdirSync, unlinkSync, } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ConfigError, overlapsPi, serializeConfigValue } from "./config.mjs";
 import { IS_WIN32, absent, callerDir, openNoFollowSync } from "./io.mjs";
@@ -219,10 +220,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
     if (fd < 0)
         throw new SetupError("failed to create unique temporary config file", 2);
     try {
-        let off = 0;
-        while (off < data.length) {
-            off += writeSync(fd, data, off, data.length - off);
-        }
+        writeAllSync(fd, data);
         fsyncSync(fd);
         if (IS_WIN32 && hasDirectApiKey) {
             hardenWindowsDirectKeyAcl(tmpPath);

@@ -79,28 +79,12 @@ export function resolveV3ProfilePath(kind: V3ProfileKind): string {
   return fileURLToPath(new URL(relCandidates[0]!, import.meta.url));
 }
 
-const v3ProfileCache = new Map<V3ProfileKind, string>();
-const mktempShimCache = new Map<string, string>();
-
 export function loadV3Profile(kind: V3ProfileKind): string {
-  const cached = v3ProfileCache.get(kind);
-  if (cached !== undefined) return cached;
-  try {
-    const text = readFileSync(resolveV3ProfilePath(kind), "utf8").replace(/\r\n/g, "\n");
-    v3ProfileCache.set(kind, text);
-    return text;
-  } catch {
-    return "";
-  }
+  return builder.loadV3Profile(kind);
 }
 
 export function ensureMktempShim(run: string): string {
-  const cached = mktempShimCache.get(run);
-  if (cached !== undefined && existsSync(cached)) return cached;
-  const dir = shims(run);
-  const real = realpathSync.native(join(dir, "mktemp"));
-  mktempShimCache.set(run, real);
-  return real;
+  return builder.ensureMktempShim(run);
 }
 
 function collectAncestors(paths: string[]): string[] {
@@ -403,68 +387,143 @@ export function buildSeatbeltSandboxCommand(
   return { command: cmd, profileText, env };
 }
 
+const BWRAP_INSTALL_HINT = "DS_WORKER_SANDBOX=on on Linux requires bubblewrap (bwrap); install it (e.g. sudo apt install bubblewrap) or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config";
+
+const UNSUPPORTED = "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)";
+
+interface SandboxBackendStrategy {
+  build: typeof buildV3SandboxCommand;
+  probeBinary(): string | null;
+  probeOptions(opts: V3SandboxOptions): V3SandboxOptions;
+  readonly statusPipe: boolean;
+  readonly missingBinaryHint: string;
+  formatRefusal(refused: string): string;
+}
+
+class BwrapSandboxStrategy implements SandboxBackendStrategy {
+  readonly build = buildBwrapSandboxCommand;
+  readonly statusPipe = true;
+  readonly missingBinaryHint = BWRAP_INSTALL_HINT;
+
+  probeBinary(): string | null {
+    if (resolveBwrapPath() === null) return null;
+    return existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
+  }
+
+  probeOptions(opts: V3SandboxOptions): V3SandboxOptions {
+    return { ...opts, jsonStatusFd: 4 };
+  }
+
+  formatRefusal(refused: string): string {
+    if (/uid map|userns|namespace|permission denied|operation not permitted/i.test(refused)) {
+      return `${refused} (check /proc/sys/kernel/apparmor_restrict_unprivileged_userns or install the bubblewrap AppArmor profile, or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config)`;
+    }
+    return refused;
+  }
+}
+
+class SeatbeltSandboxStrategy implements SandboxBackendStrategy {
+  readonly build = buildSeatbeltSandboxCommand;
+  readonly statusPipe = false;
+  readonly missingBinaryHint = UNSUPPORTED;
+
+  probeBinary(): string { return "/usr/bin/true"; }
+  probeOptions(opts: V3SandboxOptions): V3SandboxOptions { return opts; }
+  formatRefusal(refused: string): string { return refused; }
+}
+
+class SandboxCommandBuilder {
+  private readonly strategies: ReadonlyMap<ReturnType<typeof sandboxBackendForPlatform>, SandboxBackendStrategy>;
+  private readonly v3ProfileCache = new Map<V3ProfileKind, string>();
+  private readonly mktempShimCache = new Map<string, string>();
+
+  constructor(strategies: SandboxCommandBuilder["strategies"]) {
+    this.strategies = strategies;
+  }
+
+  loadV3Profile(kind: V3ProfileKind): string {
+    const cached = this.v3ProfileCache.get(kind);
+    if (cached !== undefined) return cached;
+    try {
+      const text = readFileSync(resolveV3ProfilePath(kind), "utf8").replace(/\r\n/g, "\n");
+      this.v3ProfileCache.set(kind, text);
+      return text;
+    } catch {
+      return "";
+    }
+  }
+
+  ensureMktempShim(run: string): string {
+    const cached = this.mktempShimCache.get(run);
+    if (cached !== undefined && existsSync(cached)) return cached;
+    const dir = shims(run);
+    const real = realpathSync.native(join(dir, "mktemp"));
+    this.mktempShimCache.set(run, real);
+    return real;
+  }
+
+  build(command: string[], opts: V3SandboxOptions) {
+    const strategy = this.strategies.get(sandboxBackendForPlatform(process.platform)) ?? this.strategies.get("seatbelt")!;
+    return strategy.build(command, opts);
+  }
+
+  problem(opts: V3SandboxOptions, deadlineMs?: number): string | null {
+    const strategy = this.strategies.get(sandboxBackendForPlatform(process.platform));
+    if (!strategy) return UNSUPPORTED;
+    const probeBin = strategy.probeBinary();
+    if (probeBin === null) return strategy.missingBinaryHint;
+    let built: { command: string[]; profileText: string; env: Record<string, string> };
+    try {
+      built = strategy.build([probeBin], strategy.probeOptions(opts));
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    let timeout = PROBE_TIMEOUT;
+    if (deadlineMs !== undefined && Number.isFinite(deadlineMs)) {
+      const left = deadlineMs - performance.now();
+      if (left <= 0) throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
+      timeout = Math.max(1, Math.min(PROBE_TIMEOUT, Math.floor(left)));
+    }
+    const check = spawnSync(built.command[0] ?? "", built.command.slice(1), {
+      env: { ...built.env, PWD: opts.cwd ?? opts.workDir ?? opts.runDir },
+      encoding: "utf8",
+      maxBuffer: Infinity,
+      timeout,
+      killSignal: "SIGKILL",
+      ...(strategy.statusPipe ? { stdio: ["ignore", "pipe", "pipe", "ignore", "pipe"] as const } : {}),
+    });
+    const code = (check.error as NodeJS.ErrnoException | undefined)?.code;
+    const bwrapChildStarted = strategy.statusPipe ? bwrapStatusHasChildPid(String(check.output?.[4] ?? "")) : undefined;
+    const refused = launchRefusal(check.status, check.stderr ?? "", process.platform, strategy.statusPipe ? { bwrapChildStarted } : undefined);
+    if (refused !== null) return strategy.formatRefusal(refused);
+    if (deadlineMs !== undefined && Number.isFinite(deadlineMs) && performance.now() >= deadlineMs) {
+      throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
+    }
+    if (check.status === 0) return null;
+    if (code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
+    if (code === "ENOENT") {
+      return strategy.missingBinaryHint;
+    }
+    const first = (check.stderr ?? "").split("\n")[0] ?? "";
+    return first !== "" ? first : `exit ${check.status ?? 127}`;
+  }
+}
+
+const builder = new SandboxCommandBuilder(new Map<ReturnType<typeof sandboxBackendForPlatform>, SandboxBackendStrategy>([
+  ["bwrap", new BwrapSandboxStrategy()],
+  ["seatbelt", new SeatbeltSandboxStrategy()],
+]));
+
 export function buildV3SandboxCommand(
   command: string[],
   opts: V3SandboxOptions,
 ): { command: string[]; profileText: string; env: Record<string, string> } {
-  if (sandboxBackendForPlatform(process.platform) === "bwrap") {
-    return buildBwrapSandboxCommand(command, opts);
-  }
-  return buildSeatbeltSandboxCommand(command, opts);
+  return builder.build(command, opts);
 }
-
-const BWRAP_INSTALL_HINT = "DS_WORKER_SANDBOX=on on Linux requires bubblewrap (bwrap); install it (e.g. sudo apt install bubblewrap) or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config";
 
 export function v3SandboxProblem(
   opts: V3SandboxOptions,
   deadlineMs?: number,
 ): string | null {
-  const backend = sandboxBackendForPlatform(process.platform);
-  if (backend === "none") {
-    return "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)";
-  }
-  if (backend === "bwrap" && resolveBwrapPath() === null) {
-    return BWRAP_INSTALL_HINT;
-  }
-  const probeBin = backend === "bwrap" && !existsSync("/usr/bin/true") ? "/bin/true" : "/usr/bin/true";
-  const isBwrap = backend === "bwrap";
-  let built: { command: string[]; profileText: string; env: Record<string, string> };
-  try {
-    built = buildV3SandboxCommand([probeBin], isBwrap ? { ...opts, jsonStatusFd: 4 } : opts);
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
-  }
-  let timeout = PROBE_TIMEOUT;
-  if (deadlineMs !== undefined && Number.isFinite(deadlineMs)) {
-    const left = deadlineMs - performance.now();
-    if (left <= 0) throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
-    timeout = Math.max(1, Math.min(PROBE_TIMEOUT, Math.floor(left)));
-  }
-  const check = spawnSync(built.command[0] ?? "", built.command.slice(1), {
-    env: { ...built.env, PWD: opts.cwd ?? opts.workDir ?? opts.runDir },
-    encoding: "utf8",
-    maxBuffer: Infinity,
-    timeout,
-    killSignal: "SIGKILL",
-    ...(isBwrap ? { stdio: ["ignore", "pipe", "pipe", "ignore", "pipe"] as const } : {}),
-  });
-  const code = (check.error as NodeJS.ErrnoException | undefined)?.code;
-  const bwrapChildStarted = isBwrap ? bwrapStatusHasChildPid(String(check.output?.[4] ?? "")) : undefined;
-  const refused = launchRefusal(check.status, check.stderr ?? "", process.platform, isBwrap ? { bwrapChildStarted } : undefined);
-  if (refused !== null) {
-    if (backend === "bwrap" && /uid map|userns|namespace|permission denied|operation not permitted/i.test(refused)) {
-      return `${refused} (check /proc/sys/kernel/apparmor_restrict_unprivileged_userns or install the bubblewrap AppArmor profile, or set DS_WORKER_SANDBOX=off in ~/.config/ds-worker/config)`;
-    }
-    return refused;
-  }
-  if (deadlineMs !== undefined && Number.isFinite(deadlineMs) && performance.now() >= deadlineMs) {
-    throw new DeadlineExceeded("max-runtime exceeded during sandbox probe");
-  }
-  if (check.status === 0) return null;
-  if (code === "ETIMEDOUT") return `the sandbox probe did not finish in ${PROBE_TIMEOUT / 1000} s`;
-  if (code === "ENOENT") {
-    return backend === "bwrap" ? BWRAP_INSTALL_HINT : "DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)";
-  }
-  const first = (check.stderr ?? "").split("\n")[0] ?? "";
-  return first !== "" ? first : `exit ${check.status ?? 127}`;
+  return builder.problem(opts, deadlineMs);
 }

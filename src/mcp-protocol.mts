@@ -1,8 +1,5 @@
+import { isPlainObject } from "./platform/guards.mts";
 import { isSafeRunId, redactStatusPayloadJson } from "./detach.mts";
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 export type SpawnCliResultLike = {
   code: number | null;
@@ -198,9 +195,7 @@ export function formatToolOutput(res: SpawnCliResultLike, redact: (s: string) =>
       if (parsed !== null && typeof parsed === "object") {
         return JSON.stringify(redactStatusPayloadJson(parsed, redact), null, 2);
       }
-    } catch {
-      // Non-JSON stdout falls back to plain-text redaction.
-    }
+    } catch {}
     return redact(outTrim);
   }
   const errTrim = res.stderr.trim();
@@ -228,9 +223,7 @@ export function attachRunIdToToolOutput(baseText: string, runId: string | null):
         }
         return baseText;
       }
-    } catch {
-      // Fall through to plain-text formatting when output is not valid JSON.
-    }
+    } catch {}
   }
   return baseText.includes(`run=${runId}`) ? baseText : `${baseText} (run=${runId})`;
 }

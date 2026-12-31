@@ -1,3 +1,5 @@
+import { fsyncDir, writeAllSync } from "./platform/fs-retry.mts";
+import { StaleLockRecovery } from "./platform/lock-file.mts";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -14,7 +16,6 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { dirname, join, parse, resolve, sep } from "node:path";
@@ -24,14 +25,6 @@ import { CodexMcpError } from "./connect-toml-lex.mts";
 
 const MAX_CODEX_CONFIG_BYTES = 2 * 1024 * 1024;
 const CODEX_LOCK_STALE_MS = 60_000;
-const MAX_CODEX_LOCK_META_BYTES = 4096;
-
-function writeAllSync(fd: number, data: Buffer): void {
-  let off = 0;
-  while (off < data.length) {
-    off += writeSync(fd, data, off, data.length - off);
-  }
-}
 
 export function backupFile(
   file: string,
@@ -87,93 +80,12 @@ export function sameCodexSnapshot(a: ReadCodexConfigResult, b: ReadCodexConfigRe
     && a.sha256 === b.sha256;
 }
 
-function isPidDead(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException | null)?.code === "ESRCH";
-  }
-}
-
-function parseCodexLockPid(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (trimmed === "") return null;
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      const pid = typeof parsed.pid === "number" ? parsed.pid : NaN;
-      if (Number.isSafeInteger(pid) && pid > 0) return pid;
-    } catch {
-      return null;
-    }
-    return null;
-  }
-  const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() ?? "";
-  if (/^\d+$/.test(firstLine)) {
-    const pid = Number(firstLine);
-    if (Number.isSafeInteger(pid) && pid > 0) return pid;
-  }
-  return null;
-}
-
-function readSmallCodexLockFile(file: string, expectedDev: number, expectedIno: number): string | null {
-  let fd = -1;
-  try {
-    fd = openNoFollowSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.dev !== expectedDev || st.ino !== expectedIno) return null;
-    const buf = Buffer.alloc(MAX_CODEX_LOCK_META_BYTES);
-    const n = readSync(fd, buf, 0, buf.length, 0);
-    return buf.subarray(0, n).toString("utf8");
-  } catch {
-    return null;
-  } finally {
-    if (fd >= 0) {
-      try { closeSync(fd); } catch {}
-    }
-  }
-}
-
 function tryRecoverStaleCodexLock(lockPath: string, dir: string): boolean {
-  let st: Stats | undefined;
-  try {
-    st = lstatSync(lockPath, { throwIfNoEntry: false });
-  } catch {
-    return false;
-  }
-  if (st === undefined) return true;
-  if (st.isSymbolicLink() || !st.isFile()) return false;
-  const uid = process.getuid?.();
-  if (uid !== undefined && st.uid !== uid) return false;
-
-  const raw = readSmallCodexLockFile(lockPath, st.dev, st.ino);
-  const ownerPid = raw !== null ? parseCodexLockPid(raw) : null;
-  const stale = ownerPid !== null
-    ? isPidDead(ownerPid)
-    : (Date.now() - st.mtimeMs >= CODEX_LOCK_STALE_MS);
-  if (!stale) return false;
-
-  let cur: Stats | undefined;
-  try {
-    cur = lstatSync(lockPath, { throwIfNoEntry: false });
-  } catch {
-    return false;
-  }
-  if (cur === undefined) return true;
-  if (cur.isSymbolicLink() || !cur.isFile() || cur.dev !== st.dev || cur.ino !== st.ino) return false;
-
-  const staleAside = join(dir, `.config.toml.lock.stale-${process.pid.toString(36)}-${randomBytes(6).toString("hex")}`);
-  try {
-    renameSync(lockPath, staleAside);
-  } catch (error) {
-    return absent(error);
-  }
-  try {
-    unlinkSync(staleAside);
-  } catch {}
-  return true;
+  return new StaleLockRecovery().tryRecover(lockPath, dir, {
+    staleMs: CODEX_LOCK_STALE_MS,
+    allowDirectory: false,
+    staleAsidePrefix: ".config.toml.lock.stale-",
+  });
 }
 
 export function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
@@ -349,18 +261,6 @@ export function ensureCodexDirSafe(dir: string): void {
   }
 }
 
-function fsyncDirectory(dir: string): void {
-  if (IS_WIN32) return;
-  let fd = -1;
-  try {
-    fd = openNoFollowSync(dir, constants.O_RDONLY);
-    fsyncSync(fd);
-  } catch {
-  } finally {
-    if (fd >= 0) closeSync(fd);
-  }
-}
-
 export function writeCodexConfigAtomic(
   codexConfig: string,
   nextText: string,
@@ -401,7 +301,7 @@ export function writeCodexConfigAtomic(
     }
     renameSync(tmpPath, codexConfig);
     tmpPath = "";
-    fsyncDirectory(dir);
+    fsyncDir(dir, { noFollow: true });
   } finally {
     if (fd >= 0) {
       try { closeSync(fd); } catch {}

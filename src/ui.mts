@@ -58,147 +58,50 @@ function openBrowser(url: string): void {
 }
 
 export async function startUiServer(opts: UiServerOptions = {}): Promise<RunningUiServer> {
-  const portRequested = opts.port ?? 0;
-  const env = opts.env ?? process.env;
-  const home = opts.home ?? resolveHome(env);
-  const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
-  const targetConfig = resolve(
-    callerDir(),
-    opts.configPath ?? resolveConfigPath(env, { home, xdgConfigHome }),
-  );
-  if (overlapsPi(targetConfig, callerDir(), home)) {
-    throw new SetupError(`config path (${targetConfig}) overlaps ~/.pi`, 2);
-  }
-  const saveEnv = home !== "" && !env.HOME ? { ...env, HOME: home } : env;
-  const skillDir = opts.skillDir;
-  const probe = opts.probeModels ?? probeModels;
-  const doctorScript = opts.doctorScript ?? fileURLToPath(new URL("./ds-doctor.mjs", import.meta.url));
-  const entryToken = randomBytes(32).toString("hex");
-  let entryTokenUsed = false;
-  const sessionToken = randomBytes(32).toString("hex");
-  const csrfToken = randomBytes(32).toString("hex");
+  return new UiServer().start(opts);
+}
 
-  let boundPort = 0;
-  const routeContext: UiRouteContext = {
-    targetConfig, home, xdgConfigHome, skillDir, env, saveEnv, probe, doctorScript,
-    counters: { activeProbes: 0, activeDoctors: 0 },
-  };
-  let shuttingDown = false;
+type UiPostRouteHandler = (...args: Parameters<typeof handleProbeRoute>) => void | Promise<void>;
 
-  const server = createServer(async (req, res) => {
-    try {
-      const expectedHost = `127.0.0.1:${boundPort}`;
-      if (req.headers.host !== expectedHost) {
-        sendText(res, 403, "Forbidden: invalid Host header");
-        return;
-      }
-      const rawUrl = req.url ?? "/";
-      if (
-        !rawUrl.startsWith("/")
-        || rawUrl.startsWith("//")
-        || rawUrl.startsWith("/\\")
-        || /[\x00-\x1f\x7f]/.test(rawUrl)
-      ) {
-        sendJson(res, 400, { error: "Bad Request: invalid request target" });
-        return;
-      }
-      let reqUrl: URL;
-      try {
-        reqUrl = new URL(rawUrl, `http://${expectedHost}`);
-      } catch {
-        sendJson(res, 400, { error: "Bad Request: malformed URL" });
-        return;
-      }
-      if (reqUrl.host !== expectedHost) {
-        sendJson(res, 400, { error: "Bad Request: invalid request target" });
-        return;
-      }
-      const cookies = parseCookies(req.headers.cookie);
-      const hasValidCookie = safeEqual(cookies[SESSION_COOKIE] ?? "", sessionToken);
+class UiServer {
+  private entryTokenUsed = false;
+  private boundPort = 0;
+  private shuttingDown = false;
 
-      if (req.method === "GET" && reqUrl.pathname === "/") {
-        const tokenParam = reqUrl.searchParams.get("token");
-        if (tokenParam !== null) {
-          if (entryTokenUsed || !safeEqual(tokenParam, entryToken)) {
-            sendText(res, 403, "Forbidden: invalid or already-used token");
-            return;
-          }
-          entryTokenUsed = true;
-          setSecurityHeaders(res);
-          res.statusCode = 302;
-          res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
-          res.setHeader("Location", "/");
-          res.end();
-          return;
-        }
-        if (!hasValidCookie) {
-          sendText(res, 403, "Forbidden: open the tokenized URL printed by ds-worker ui");
-          return;
-        }
-        sendText(res, 200, renderHtml(csrfToken), "text/html; charset=utf-8");
-        return;
-      }
+  async start(opts: UiServerOptions): Promise<RunningUiServer> {
+    const portRequested = opts.port ?? 0;
+    const env = opts.env ?? process.env;
+    const home = opts.home ?? resolveHome(env);
+    const xdgConfigHome = opts.xdgConfigHome ?? env.XDG_CONFIG_HOME ?? "";
+    const targetConfig = resolve(
+      callerDir(),
+      opts.configPath ?? resolveConfigPath(env, { home, xdgConfigHome }),
+    );
+    if (overlapsPi(targetConfig, callerDir(), home)) {
+      throw new SetupError(`config path (${targetConfig}) overlaps ~/.pi`, 2);
+    }
+    const saveEnv = home !== "" && !env.HOME ? { ...env, HOME: home } : env;
+    const skillDir = opts.skillDir;
+    const probe = opts.probeModels ?? probeModels;
+    const doctorScript = opts.doctorScript ?? fileURLToPath(new URL("./ds-doctor.mjs", import.meta.url));
+    const entryToken = randomBytes(32).toString("hex");
+    const sessionToken = randomBytes(32).toString("hex");
+    const csrfToken = randomBytes(32).toString("hex");
 
-      if (!reqUrl.pathname.startsWith("/api/")) {
-        sendText(res, 404, "Not found");
-        return;
-      }
+    const routeContext: UiRouteContext = {
+      targetConfig, home, xdgConfigHome, skillDir, env, saveEnv, probe, doctorScript,
+      counters: { activeProbes: 0, activeDoctors: 0 },
+    };
 
-      const headerToken = typeof req.headers["x-ds-token"] === "string" ? req.headers["x-ds-token"] : "";
-      if (!hasValidCookie || !safeEqual(headerToken, csrfToken)) {
-        sendJson(res, 403, { error: "Forbidden: missing or invalid session token" });
-        return;
-      }
-
-      if (req.method === "POST") {
-        const origin = req.headers.origin;
-        if (origin !== undefined && origin !== `http://${expectedHost}`) {
-          sendJson(res, 403, { error: "Forbidden: cross-origin request rejected" });
-          return;
-        }
-      }
-
-      if (req.method === "GET" && reqUrl.pathname === "/api/state") {
-        sendJson(res, 200, buildState(targetConfig, home, xdgConfigHome, skillDir, env));
-        return;
-      }
-
-      if (req.method !== "POST") {
-        sendJson(res, 405, { error: "Method not allowed" });
-        return;
-      }
-
-      const parsed = await readJsonBody(req);
-      if (!parsed.ok) {
-        sendJson(res, parsed.status, { error: parsed.error });
-        return;
-      }
-      const body = parsed.data;
-
-      if (reqUrl.pathname === "/api/probe") {
-        await handleProbeRoute(routeContext, res, body);
-        return;
-      }
-
-      if (reqUrl.pathname === "/api/save") {
-        handleSaveRoute(routeContext, res, body);
-        return;
-      }
-
-      if (reqUrl.pathname === "/api/connect") {
-        handleConnectRoute(routeContext, res, body);
-        return;
-      }
-
-      if (reqUrl.pathname === "/api/doctor") {
-        await handleDoctorRoute(routeContext, res, body);
-        return;
-      }
-
-      if (reqUrl.pathname === "/api/shutdown") {
+    const routes = new Map<string, UiPostRouteHandler>([
+      ["/api/probe", handleProbeRoute],
+      ["/api/save", handleSaveRoute],
+      ["/api/connect", handleConnectRoute],
+      ["/api/doctor", handleDoctorRoute],
+      ["/api/shutdown", (_context, res) => {
         const triggerShutdown = (): void => {
-          if (shuttingDown) return;
-          shuttingDown = true;
+          if (this.shuttingDown) return;
+          this.shuttingDown = true;
           setTimeout(() => {
             server.close();
             server.closeAllConnections?.();
@@ -208,46 +111,143 @@ export async function startUiServer(opts: UiServerOptions = {}): Promise<Running
         res.once("close", triggerShutdown);
         res.setHeader("Connection", "close");
         sendJson(res, 200, { ok: true });
-        return;
-      }
+      }],
+    ]);
 
-      sendJson(res, 404, { error: "Not found" });
-    } catch (error) {
-      if (error instanceof SetupError) {
-        const status = error.code === "EACCES" || error.code === "EPERM" || error.code === "EROFS" ? 403 : 400;
-        sendJson(res, status, { error: error.message });
-        return;
-      }
-      if (error instanceof HttpClientError) {
-        sendJson(res, 400, { error: error.message });
-        return;
-      }
-      sendJson(res, 500, { error: "Internal server error" });
-    }
-  });
+    const server = createServer(async (req, res) => {
+      try {
+        const expectedHost = `127.0.0.1:${this.boundPort}`;
+        if (req.headers.host !== expectedHost) {
+          sendText(res, 403, "Forbidden: invalid Host header");
+          return;
+        }
+        const rawUrl = req.url ?? "/";
+        if (
+          !rawUrl.startsWith("/")
+          || rawUrl.startsWith("//")
+          || rawUrl.startsWith("/\\")
+          || /[\x00-\x1f\x7f]/.test(rawUrl)
+        ) {
+          sendJson(res, 400, { error: "Bad Request: invalid request target" });
+          return;
+        }
+        let reqUrl: URL;
+        try {
+          reqUrl = new URL(rawUrl, `http://${expectedHost}`);
+        } catch {
+          sendJson(res, 400, { error: "Bad Request: malformed URL" });
+          return;
+        }
+        if (reqUrl.host !== expectedHost) {
+          sendJson(res, 400, { error: "Bad Request: invalid request target" });
+          return;
+        }
+        const cookies = parseCookies(req.headers.cookie);
+        const hasValidCookie = safeEqual(cookies[SESSION_COOKIE] ?? "", sessionToken);
 
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    server.once("error", rejectPromise);
-    server.listen(portRequested, "127.0.0.1", () => {
-      server.off("error", rejectPromise);
-      resolvePromise();
+        if (req.method === "GET" && reqUrl.pathname === "/") {
+          const tokenParam = reqUrl.searchParams.get("token");
+          if (tokenParam !== null) {
+            if (this.entryTokenUsed || !safeEqual(tokenParam, entryToken)) {
+              sendText(res, 403, "Forbidden: invalid or already-used token");
+              return;
+            }
+            this.entryTokenUsed = true;
+            setSecurityHeaders(res);
+            res.statusCode = 302;
+            res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
+            res.setHeader("Location", "/");
+            res.end();
+            return;
+          }
+          if (!hasValidCookie) {
+            sendText(res, 403, "Forbidden: open the tokenized URL printed by ds-worker ui");
+            return;
+          }
+          sendText(res, 200, renderHtml(csrfToken), "text/html; charset=utf-8");
+          return;
+        }
+
+        if (!reqUrl.pathname.startsWith("/api/")) {
+          sendText(res, 404, "Not found");
+          return;
+        }
+
+        const headerToken = typeof req.headers["x-ds-token"] === "string" ? req.headers["x-ds-token"] : "";
+        if (!hasValidCookie || !safeEqual(headerToken, csrfToken)) {
+          sendJson(res, 403, { error: "Forbidden: missing or invalid session token" });
+          return;
+        }
+
+        if (req.method === "POST") {
+          const origin = req.headers.origin;
+          if (origin !== undefined && origin !== `http://${expectedHost}`) {
+            sendJson(res, 403, { error: "Forbidden: cross-origin request rejected" });
+            return;
+          }
+        }
+
+        if (req.method === "GET" && reqUrl.pathname === "/api/state") {
+          sendJson(res, 200, buildState(targetConfig, home, xdgConfigHome, skillDir, env));
+          return;
+        }
+
+        if (req.method !== "POST") {
+          sendJson(res, 405, { error: "Method not allowed" });
+          return;
+        }
+
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) {
+          sendJson(res, parsed.status, { error: parsed.error });
+          return;
+        }
+        const body = parsed.data;
+
+        const route = routes.get(reqUrl.pathname);
+        if (route) {
+          await route(routeContext, res, body);
+          return;
+        }
+
+        sendJson(res, 404, { error: "Not found" });
+      } catch (error) {
+        if (error instanceof SetupError) {
+          const status = error.code === "EACCES" || error.code === "EPERM" || error.code === "EROFS" ? 403 : 400;
+          sendJson(res, status, { error: error.message });
+          return;
+        }
+        if (error instanceof HttpClientError) {
+          sendJson(res, 400, { error: error.message });
+          return;
+        }
+        sendJson(res, 500, { error: "Internal server error" });
+      }
     });
-  });
-  const addr = server.address();
-  if (!addr || typeof addr === "string") {
-    server.close();
-    throw new Error("failed to bind UI server on 127.0.0.1");
+
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      server.once("error", rejectPromise);
+      server.listen(portRequested, "127.0.0.1", () => {
+        server.off("error", rejectPromise);
+        resolvePromise();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      server.close();
+      throw new Error("failed to bind UI server on 127.0.0.1");
+    }
+    this.boundPort = addr.port;
+    const baseUrl = `http://127.0.0.1:${this.boundPort}`;
+    const entryUrl = `${baseUrl}/?token=${entryToken}`;
+
+    const close = (): Promise<void> => new Promise((resolvePromise) => {
+      server.close(() => resolvePromise());
+      server.closeAllConnections?.();
+    });
+
+    return { server, port: this.boundPort, baseUrl, entryUrl, sessionToken: entryToken, close };
   }
-  boundPort = addr.port;
-  const baseUrl = `http://127.0.0.1:${boundPort}`;
-  const entryUrl = `${baseUrl}/?token=${entryToken}`;
-
-  const close = (): Promise<void> => new Promise((resolvePromise) => {
-    server.close(() => resolvePromise());
-    server.closeAllConnections?.();
-  });
-
-  return { server, port: boundPort, baseUrl, entryUrl, sessionToken: entryToken, close };
 }
 
 export async function runUi(argv: string[], opts: UiServerOptions = {}): Promise<number> {

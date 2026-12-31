@@ -1,27 +1,11 @@
+import { safeRealpathOrNull as safeRealpath, inspectRealpath } from "./platform/path-match.mjs";
+import { restoreMovedEntryBestEffort } from "./platform/fs-retry.mjs";
 import { randomBytes } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
+import { lstatSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync, } from "node:fs";
 import { dirname, join } from "node:path";
 import { overlapsPi } from "./config.mjs";
 import { IS_WIN32, foldPath } from "./io.mjs";
-export function safeRealpath(p) {
-    try {
-        return realpathSync.native(p);
-    }
-    catch {
-        return null;
-    }
-}
-function inspectRealpath(p) {
-    try {
-        return { status: 'ok', path: realpathSync.native(p) };
-    }
-    catch (error) {
-        const code = error?.code;
-        if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP')
-            return { status: 'missing' };
-        return { status: 'error', error };
-    }
-}
+export { safeRealpath };
 export function inspectStatus(dest, skillReal) {
     let st;
     try {
@@ -72,254 +56,240 @@ function createSkillLink(target, dest) {
         symlinkSync(target, dest);
     }
 }
-function restoreMovedEntryBestEffort(savedPath, dest, wasSymlink) {
-    try {
-        if (wasSymlink) {
-            createSkillLink(readlinkSync(savedPath, { encoding: "buffer" }), dest);
-            unlinkSync(savedPath);
-        }
-        else {
-            linkSync(savedPath, dest);
-            unlinkSync(savedPath);
-        }
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
 export function linkTool(tool, dest, skillDir, skillReal, home, stdout, stderr) {
-    if (overlapsPi(dest, undefined, home)) {
-        stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
-        return false;
+    return new SkillLinkTransaction(dest).link(tool, skillDir, skillReal, home, stdout, stderr);
+}
+export function unlinkTool(tool, dest, skillReal, home, stdout, stderr) {
+    return new SkillLinkTransaction(dest).unlink(tool, skillReal, home, stdout, stderr);
+}
+class SkillLinkTransaction {
+    dest;
+    asidePath = "";
+    savedSlot = "";
+    constructor(dest) {
+        this.dest = dest;
     }
-    let asidePath = "";
-    let savedSlot = "";
-    try {
-        const parent = dirname(dest);
-        for (let pass = 0; pass < 4; pass += 1) {
-            let existing = lstatSync(dest, { throwIfNoEntry: false });
-            if (existing === undefined) {
-                mkdirSync(parent, { recursive: true });
-                try {
-                    createSkillLink(skillDir, dest);
-                    stdout.write(`linked ${tool.id.padEnd(9)} ${dest} -> ${skillDir}\n`);
-                    return true;
-                }
-                catch (error) {
-                    if (error?.code !== "EEXIST")
-                        throw error;
-                    existing = lstatSync(dest, { throwIfNoEntry: false });
-                    if (existing === undefined)
-                        continue;
-                }
-            }
-            if (existing.isSymbolicLink()) {
-                const destReal = safeRealpath(dest);
-                if (destReal !== null && foldPath(destReal) === foldPath(skillReal)) {
-                    stdout.write(`ok     ${tool.id.padEnd(9)} already linked -> ${dest}\n`);
-                    return true;
-                }
-            }
-            else if (existing.isDirectory()) {
-                stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
-                return true;
-            }
-            mkdirSync(parent, { recursive: true });
-            const wasInitiallySymlink = existing.isSymbolicLink();
-            const targetSlot = wasInitiallySymlink
-                ? reserveSiblingPlaceholder(join(parent, `.link.aside-${process.pid.toString(36)}`))
-                : reserveSiblingPlaceholder(`${dest}.bak`);
-            asidePath = targetSlot;
-            try {
-                renameSync(dest, targetSlot);
-            }
-            catch (error) {
-                try {
-                    unlinkSync(targetSlot);
-                }
-                catch { }
-                asidePath = "";
-                const code = error?.code;
-                if (code === "ENOENT")
-                    continue;
-                if (code === "ENOTDIR" || code === "EISDIR" || code === "ENOTEMPTY" || code === "EEXIST") {
-                    const after = lstatSync(dest, { throwIfNoEntry: false });
-                    if (after?.isDirectory() && !after.isSymbolicLink()) {
-                        stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
-                        return true;
-                    }
-                }
-                throw error;
-            }
-            asidePath = "";
-            savedSlot = targetSlot;
-            let movedIsSymlink = wasInitiallySymlink;
-            let backupPath = "";
-            try {
-                const moved = lstatSync(targetSlot, { throwIfNoEntry: false });
-                movedIsSymlink = moved?.isSymbolicLink() === true;
-                if (!wasInitiallySymlink) {
-                    backupPath = targetSlot;
-                    savedSlot = "";
-                    stdout.write(`backed up ${dest} -> ${backupPath}\n`);
-                }
-                else if (!movedIsSymlink && moved !== undefined) {
-                    savedSlot = "";
-                    let candidate = "";
+    restore(saved, symlink) {
+        return restoreMovedEntryBestEffort(saved, this.dest, symlink, true);
+    }
+    link(tool, skillDir, skillReal, home, stdout, stderr) {
+        const { dest } = this;
+        if (overlapsPi(dest, undefined, home)) {
+            stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
+            return false;
+        }
+        try {
+            const parent = dirname(dest);
+            for (let pass = 0; pass < 4; pass += 1) {
+                let existing = lstatSync(dest, { throwIfNoEntry: false });
+                if (existing === undefined) {
+                    mkdirSync(parent, { recursive: true });
                     try {
-                        candidate = reserveSiblingPlaceholder(`${dest}.bak`);
-                        renameSync(targetSlot, candidate);
-                        backupPath = candidate;
-                    }
-                    catch (bakErr) {
-                        if (candidate !== "") {
-                            try {
-                                unlinkSync(candidate);
-                            }
-                            catch { }
-                        }
-                        restoreMovedEntryBestEffort(targetSlot, dest, false);
-                        throw bakErr;
-                    }
-                    stdout.write(`backed up ${dest} -> ${backupPath}\n`);
-                }
-            }
-            catch (postMoveError) {
-                if (savedSlot !== "") {
-                    restoreMovedEntryBestEffort(savedSlot, dest, wasInitiallySymlink);
-                }
-                throw postMoveError;
-            }
-            try {
-                createSkillLink(skillDir, dest);
-            }
-            catch (error) {
-                const code = error?.code;
-                if (code === "EEXIST") {
-                    if (savedSlot !== "") {
-                        try {
-                            unlinkSync(savedSlot);
-                        }
-                        catch { }
-                        savedSlot = "";
-                    }
-                    const after = lstatSync(dest, { throwIfNoEntry: false });
-                    if (after?.isDirectory() && !after.isSymbolicLink()) {
-                        stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
+                        createSkillLink(skillDir, dest);
+                        stdout.write(`linked ${tool.id.padEnd(9)} ${dest} -> ${skillDir}\n`);
                         return true;
                     }
-                    if (after?.isSymbolicLink() && safeRealpath(dest) !== null && foldPath(safeRealpath(dest)) === foldPath(skillReal)) {
+                    catch (error) {
+                        if (error?.code !== "EEXIST")
+                            throw error;
+                        existing = lstatSync(dest, { throwIfNoEntry: false });
+                        if (existing === undefined)
+                            continue;
+                    }
+                }
+                if (existing.isSymbolicLink()) {
+                    const destReal = safeRealpath(dest);
+                    if (destReal !== null && foldPath(destReal) === foldPath(skillReal)) {
                         stdout.write(`ok     ${tool.id.padEnd(9)} already linked -> ${dest}\n`);
                         return true;
                     }
-                    stderr.write(`ds-worker connect: failed to link ${tool.id} (${dest}): concurrent modification detected; existing entry preserved\n`);
-                    return false;
                 }
-                if (backupPath !== "") {
-                    restoreMovedEntryBestEffort(backupPath, dest, movedIsSymlink);
+                else if (existing.isDirectory()) {
+                    stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
+                    return true;
                 }
-                else if (savedSlot !== "") {
-                    restoreMovedEntryBestEffort(savedSlot, dest, true);
-                    savedSlot = "";
-                }
-                throw error;
-            }
-            if (savedSlot !== "") {
+                mkdirSync(parent, { recursive: true });
+                const wasInitiallySymlink = existing.isSymbolicLink();
+                const targetSlot = wasInitiallySymlink
+                    ? reserveSiblingPlaceholder(join(parent, `.link.aside-${process.pid.toString(36)}`))
+                    : reserveSiblingPlaceholder(`${dest}.bak`);
+                this.asidePath = targetSlot;
                 try {
-                    unlinkSync(savedSlot);
+                    renameSync(dest, targetSlot);
                 }
-                catch { }
-                savedSlot = "";
-            }
-            stdout.write(`linked ${tool.id.padEnd(9)} ${dest} -> ${skillDir}\n`);
-            return true;
-        }
-        stderr.write(`ds-worker connect: failed to link ${tool.id} (${dest}): concurrent destination changes\n`);
-        return false;
-    }
-    catch (error) {
-        stderr.write(`ds-worker connect: failed to link ${tool.id} (${dest}): ${formatLinkFsError(error)}\n`);
-        return false;
-    }
-    finally {
-        if (asidePath !== "") {
-            try {
-                unlinkSync(asidePath);
-            }
-            catch { }
-        }
-    }
-}
-export function unlinkTool(tool, dest, skillReal, home, stdout, stderr) {
-    if (overlapsPi(dest, undefined, home)) {
-        stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
-        return false;
-    }
-    try {
-        const existing = lstatSync(dest, { throwIfNoEntry: false });
-        if (existing === undefined) {
-            stdout.write(`skip   ${tool.id.padEnd(9)} not linked\n`);
-            return true;
-        }
-        if (existing.isSymbolicLink()) {
-            const preReal = inspectRealpath(dest);
-            if (preReal.status === 'error') {
-                stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(preReal.error)}\n`);
-                return false;
-            }
-            if (preReal.status !== 'ok' || foldPath(preReal.path) !== foldPath(skillReal)) {
-                stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a other symlink, not a ds-worker symlink)\n`);
+                catch (error) {
+                    try {
+                        unlinkSync(targetSlot);
+                    }
+                    catch { }
+                    this.asidePath = "";
+                    const code = error?.code;
+                    if (code === "ENOENT")
+                        continue;
+                    if (code === "ENOTDIR" || code === "EISDIR" || code === "ENOTEMPTY" || code === "EEXIST") {
+                        const after = lstatSync(dest, { throwIfNoEntry: false });
+                        if (after?.isDirectory() && !after.isSymbolicLink()) {
+                            stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
+                            return true;
+                        }
+                    }
+                    throw error;
+                }
+                this.asidePath = "";
+                this.savedSlot = targetSlot;
+                let movedIsSymlink = wasInitiallySymlink;
+                let backupPath = "";
+                try {
+                    const moved = lstatSync(targetSlot, { throwIfNoEntry: false });
+                    movedIsSymlink = moved?.isSymbolicLink() === true;
+                    if (!wasInitiallySymlink) {
+                        backupPath = targetSlot;
+                        this.savedSlot = "";
+                        stdout.write(`backed up ${dest} -> ${backupPath}\n`);
+                    }
+                    else if (!movedIsSymlink && moved !== undefined) {
+                        this.savedSlot = "";
+                        let candidate = "";
+                        try {
+                            candidate = reserveSiblingPlaceholder(`${dest}.bak`);
+                            renameSync(targetSlot, candidate);
+                            backupPath = candidate;
+                        }
+                        catch (bakErr) {
+                            if (candidate !== "") {
+                                try {
+                                    unlinkSync(candidate);
+                                }
+                                catch { }
+                            }
+                            this.restore(targetSlot, false);
+                            throw bakErr;
+                        }
+                        stdout.write(`backed up ${dest} -> ${backupPath}\n`);
+                    }
+                }
+                catch (postMoveError) {
+                    if (this.savedSlot !== "") {
+                        restoreMovedEntryBestEffort(this.savedSlot, dest, wasInitiallySymlink);
+                    }
+                    throw postMoveError;
+                }
+                try {
+                    createSkillLink(skillDir, dest);
+                }
+                catch (error) {
+                    const code = error?.code;
+                    if (code === "EEXIST") {
+                        if (this.savedSlot !== "") {
+                            try {
+                                unlinkSync(this.savedSlot);
+                            }
+                            catch { }
+                            this.savedSlot = "";
+                        }
+                        const after = lstatSync(dest, { throwIfNoEntry: false });
+                        if (after?.isDirectory() && !after.isSymbolicLink()) {
+                            stdout.write(`KEPT   ${tool.id.padEnd(9)} ${dest} is a real directory; remove it manually to link\n`);
+                            return true;
+                        }
+                        if (after?.isSymbolicLink() && safeRealpath(dest) !== null && foldPath(safeRealpath(dest)) === foldPath(skillReal)) {
+                            stdout.write(`ok     ${tool.id.padEnd(9)} already linked -> ${dest}\n`);
+                            return true;
+                        }
+                        stderr.write(`ds-worker connect: failed to link ${tool.id} (${dest}): concurrent modification detected; existing entry preserved\n`);
+                        return false;
+                    }
+                    if (backupPath !== "") {
+                        this.restore(backupPath, movedIsSymlink);
+                    }
+                    else if (this.savedSlot !== "") {
+                        restoreMovedEntryBestEffort(this.savedSlot, dest, true);
+                        this.savedSlot = "";
+                    }
+                    throw error;
+                }
+                if (this.savedSlot !== "") {
+                    try {
+                        unlinkSync(this.savedSlot);
+                    }
+                    catch { }
+                    this.savedSlot = "";
+                }
+                stdout.write(`linked ${tool.id.padEnd(9)} ${dest} -> ${skillDir}\n`);
                 return true;
             }
-            const parent = dirname(dest);
-            const aside = reserveSiblingPlaceholder(join(parent, `.link.aside-${process.pid.toString(36)}`));
-            if (IS_WIN32) {
+            stderr.write(`ds-worker connect: failed to link ${tool.id} (${dest}): concurrent destination changes\n`);
+            return false;
+        }
+        catch (error) {
+            stderr.write(`ds-worker connect: failed to link ${tool.id} (${dest}): ${formatLinkFsError(error)}\n`);
+            return false;
+        }
+        finally {
+            if (this.asidePath !== "") {
                 try {
-                    unlinkSync(aside);
+                    unlinkSync(this.asidePath);
                 }
                 catch { }
             }
-            try {
-                renameSync(dest, aside);
+        }
+    }
+    unlink(tool, skillReal, home, stdout, stderr) {
+        const { dest } = this;
+        if (overlapsPi(dest, undefined, home)) {
+            stderr.write(`ds-worker connect: refused ${tool.id}: path (${dest}) overlaps ~/.pi\n`);
+            return false;
+        }
+        try {
+            const existing = lstatSync(dest, { throwIfNoEntry: false });
+            if (existing === undefined) {
+                stdout.write(`skip   ${tool.id.padEnd(9)} not linked\n`);
+                return true;
             }
-            catch (error) {
+            if (existing.isSymbolicLink()) {
+                const preReal = inspectRealpath(dest);
+                if (preReal.status === 'error') {
+                    stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(preReal.error)}\n`);
+                    return false;
+                }
+                if (preReal.status !== 'ok' || foldPath(preReal.path) !== foldPath(skillReal)) {
+                    stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a other symlink, not a ds-worker symlink)\n`);
+                    return true;
+                }
+                const parent = dirname(dest);
+                const aside = reserveSiblingPlaceholder(join(parent, `.link.aside-${process.pid.toString(36)}`));
+                if (IS_WIN32) {
+                    try {
+                        unlinkSync(aside);
+                    }
+                    catch { }
+                }
                 try {
-                    unlinkSync(aside);
+                    renameSync(dest, aside);
                 }
-                catch { }
-                throw error;
-            }
-            let movedIsSymlink = false;
-            let movedKind = "regular file";
-            let asideIsSkill = false;
-            try {
-                const moved = lstatSync(aside, { throwIfNoEntry: false });
-                movedIsSymlink = moved?.isSymbolicLink() === true;
-                movedKind = moved?.isDirectory() === true ? "real directory" : "regular file";
-                if (movedIsSymlink) {
-                    const asideReal = inspectRealpath(aside);
-                    if (asideReal.status === 'error')
-                        throw asideReal.error;
-                    asideIsSkill = asideReal.status === 'ok' && foldPath(asideReal.path) === foldPath(skillReal);
+                catch (error) {
+                    try {
+                        unlinkSync(aside);
+                    }
+                    catch { }
+                    throw error;
                 }
-            }
-            catch (err) {
-                const restored = restoreMovedEntryBestEffort(aside, dest, true) || restoreMovedEntryBestEffort(aside, dest, false);
-                if (!restored) {
-                    stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(err)}; original preserved at ${aside}\n`);
-                }
-                else {
-                    stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(err)}\n`);
-                }
-                return false;
-            }
-            if (asideIsSkill) {
+                let movedIsSymlink = false;
+                let movedKind = "regular file";
+                let asideIsSkill = false;
                 try {
-                    unlinkSync(aside);
+                    const moved = lstatSync(aside, { throwIfNoEntry: false });
+                    movedIsSymlink = moved?.isSymbolicLink() === true;
+                    movedKind = moved?.isDirectory() === true ? "real directory" : "regular file";
+                    if (movedIsSymlink) {
+                        const asideReal = inspectRealpath(aside);
+                        if (asideReal.status === 'error')
+                            throw asideReal.error;
+                        asideIsSkill = asideReal.status === 'ok' && foldPath(asideReal.path) === foldPath(skillReal);
+                    }
                 }
                 catch (err) {
-                    const restored = restoreMovedEntryBestEffort(aside, dest, true);
+                    const restored = this.restore(aside, true) || this.restore(aside, false);
                     if (!restored) {
                         stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(err)}; original preserved at ${aside}\n`);
                     }
@@ -328,47 +298,62 @@ export function unlinkTool(tool, dest, skillReal, home, stdout, stderr) {
                     }
                     return false;
                 }
-                stdout.write(`unlinked ${tool.id.padEnd(7)} ${dest}\n`);
-                return true;
-            }
-            const isSym = movedIsSymlink;
-            const restored = restoreMovedEntryBestEffort(aside, dest, isSym);
-            if (restored) {
-                if (isSym) {
-                    stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a other symlink, not a ds-worker symlink)\n`);
-                }
-                else {
-                    stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a ${movedKind}, not a ds-worker symlink)\n`);
-                }
-                return true;
-            }
-            let preserved = aside;
-            if (!isSym) {
-                let reserved = "";
-                try {
-                    reserved = reserveSiblingPlaceholder(`${dest}.bak`);
-                    renameSync(aside, reserved);
-                    preserved = reserved;
-                }
-                catch {
-                    if (reserved !== "") {
-                        try {
-                            unlinkSync(reserved);
-                        }
-                        catch { }
+                if (asideIsSkill) {
+                    try {
+                        unlinkSync(aside);
                     }
-                    preserved = aside;
+                    catch (err) {
+                        const restored = this.restore(aside, true);
+                        if (!restored) {
+                            stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(err)}; original preserved at ${aside}\n`);
+                        }
+                        else {
+                            stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(err)}\n`);
+                        }
+                        return false;
+                    }
+                    stdout.write(`unlinked ${tool.id.padEnd(7)} ${dest}\n`);
+                    return true;
                 }
+                const isSym = movedIsSymlink;
+                const restored = this.restore(aside, isSym);
+                if (restored) {
+                    if (isSym) {
+                        stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a other symlink, not a ds-worker symlink)\n`);
+                    }
+                    else {
+                        stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a ${movedKind}, not a ds-worker symlink)\n`);
+                    }
+                    return true;
+                }
+                let preserved = aside;
+                if (!isSym) {
+                    let reserved = "";
+                    try {
+                        reserved = reserveSiblingPlaceholder(`${dest}.bak`);
+                        renameSync(aside, reserved);
+                        preserved = reserved;
+                    }
+                    catch {
+                        if (reserved !== "") {
+                            try {
+                                unlinkSync(reserved);
+                            }
+                            catch { }
+                        }
+                        preserved = aside;
+                    }
+                }
+                stderr.write(`ds-worker connect: failed to restore ${tool.id} (${dest}); original preserved at ${preserved}\n`);
+                return false;
             }
-            stderr.write(`ds-worker connect: failed to restore ${tool.id} (${dest}); original preserved at ${preserved}\n`);
+            const kind = existing.isDirectory() ? "real directory" : "regular file";
+            stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a ${kind}, not a ds-worker symlink)\n`);
+            return true;
+        }
+        catch (error) {
+            stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(error)}\n`);
             return false;
         }
-        const kind = existing.isDirectory() ? "real directory" : "regular file";
-        stderr.write(`ds-worker connect: kept ${tool.id} (${dest} is a ${kind}, not a ds-worker symlink)\n`);
-        return true;
-    }
-    catch (error) {
-        stderr.write(`ds-worker connect: failed to unlink ${tool.id} (${dest}): ${formatLinkFsError(error)}\n`);
-        return false;
     }
 }

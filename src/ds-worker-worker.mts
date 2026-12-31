@@ -5,11 +5,11 @@ import { RefusalError, runAgentLoop } from "./agent-loop.mts";
 import { writeLifecycle } from "./apply.mts";
 import type { Capture, VerifyChanges } from "./capture.mts";
 import { protectedPaths } from "./config.mts";
-import { startProgressHeartbeat, updateDetachedCompleted } from "./detach.mts";
+import { startProgressHeartbeat } from "./detach.mts";
 import { HelperLaunchRefusal, HelperSweepError, removeRunInHelperSandboxSync, runBashInHands, runHelperInSandbox } from "./hands.mts";
 import type { HandsContext } from "./hands.mts";
-import { deserializeCapture, serializeCapture } from "./helper-runner.mts";
-import type { SerializedCapture } from "./helper-runner.mts";
+import { deserializeCapture, serializeCapture } from "./capture-serial.mts";
+import type { SerializedCapture } from "./capture-serial.mts";
 import { callerDir, settle } from "./io.mts";
 import { allocateRunPath, prepareRunInto, removeRun } from "./isolated-copy.mts";
 import type { PreparedRun } from "./isolated-copy.mts";
@@ -22,9 +22,7 @@ import { Refusal } from "./ds-worker-cli.mts";
 import type { Logs, Result, RunContext } from "./ds-worker-cli.mts";
 import {
   safeJson,
-  stageResultAtomically,
-  syncDegradedResult,
-  publishStagedResult,
+  DetachedRunFinalizer,
   acquireRunLock,
   writeV3Log,
 } from "./ds-worker-result.mts";
@@ -65,39 +63,91 @@ function prepareRunIntoExisting(
 export async function runWorkerV3(
   context: RunContext,
 ): Promise<{ result: Result; logs: Logs }> {
-  const { options, stateDir, snapshot, policy, validated, detachedRunDir, lifecycle, cancelSignal, processStartMs } = context;
-  const { resolved, redact, netPolicy, attachments } = validated;
-  const sandboxMode: "on" | "off" = policy.value === "on" ? "on" : "off";
-  const sandboxBackend = sandboxBackendForPlatform(process.platform);
-  if (sandboxMode === "on" && sandboxBackend === "none") {
-    throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", 2);
-  }
-  let prepared: PreparedRun | null = null;
-  let releaseWorkerLock: (() => void) | null = null;
-  const allocated = detachedRunDir ?? allocateRunPath(stateDir);
-  const logs: Logs = {
-    raw: join(allocated, "raw.json"),
-    err: join(allocated, "stderr.log"),
-    verify: join(allocated, "worker.verify"),
-  };
-  try {
-    releaseWorkerLock = await acquireRunLock(stateDir, allocated, "worker", options.deadlineMs, cancelSignal);
-  } catch (error) {
-    throw new Refusal(`could not lock worker run: ${redact(error instanceof Error ? error.message : String(error))}`, 2);
-  }
-  let finalized = false;
-  try {
-    try {
-      prepared = detachedRunDir !== null
-        ? prepareRunIntoExisting(allocated, stateDir, options.dir, protectedPaths(stateDir, callerDir()), options.deadlineMs)
-        : prepareRunInto(allocated, stateDir, options.dir, protectedPaths(stateDir, callerDir()), options.deadlineMs);
-    } catch (error) {
-      const msg = redact(error instanceof Error ? error.message : String(error));
-      if (error instanceof DeadlineExceeded) throw new Refusal(msg, 124);
-      throw new Refusal(msg, 2);
-    }
-    lifecycle.run = prepared.run;
+  return new WorkerRunCoordinator(context).run();
+}
 
+class WorkerRunCoordinator {
+  private readonly context: RunContext;
+  private readonly leaders = new Set<number>();
+  private readonly leaderStarts = new Map<number, string>();
+  private releaseWorkerLock: (() => void) | null = null;
+  private finalizer?: DetachedRunFinalizer;
+
+  constructor(context: RunContext) {
+    this.context = context;
+  }
+
+  private releaseLock(): void {
+    const release = this.releaseWorkerLock;
+    this.releaseWorkerLock = null;
+    try { release?.(); } catch {}
+  }
+
+  async run(): Promise<{ result: Result; logs: Logs }> {
+    const { options, stateDir, policy, validated: { redact }, detachedRunDir, lifecycle, cancelSignal } = this.context;
+    const sandboxMode: "on" | "off" = policy.value === "on" ? "on" : "off";
+    const sandboxBackend = sandboxBackendForPlatform(process.platform);
+    if (sandboxMode === "on" && sandboxBackend === "none") {
+      throw new Refusal("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", 2);
+    }
+    let prepared: PreparedRun | null = null;
+    const allocated = detachedRunDir ?? allocateRunPath(stateDir);
+    const logs: Logs = {
+      raw: join(allocated, "raw.json"),
+      err: join(allocated, "stderr.log"),
+      verify: join(allocated, "worker.verify"),
+    };
+    try {
+      this.releaseWorkerLock = await acquireRunLock(stateDir, allocated, "worker", options.deadlineMs, cancelSignal);
+    } catch (error) {
+      throw new Refusal(`could not lock worker run: ${redact(error instanceof Error ? error.message : String(error))}`, 2);
+    }
+    try {
+      try {
+        prepared = detachedRunDir !== null
+          ? prepareRunIntoExisting(allocated, stateDir, options.dir, protectedPaths(stateDir, callerDir()), options.deadlineMs)
+          : prepareRunInto(allocated, stateDir, options.dir, protectedPaths(stateDir, callerDir()), options.deadlineMs);
+      } catch (error) {
+        const msg = redact(error instanceof Error ? error.message : String(error));
+        if (error instanceof DeadlineExceeded) throw new Refusal(msg, 124);
+        throw new Refusal(msg, 2);
+      }
+      lifecycle.run = prepared.run;
+
+      const hands = this.verifySandbox(prepared, sandboxMode, sandboxBackend);
+      return await this.executeLoop(prepared, hands, logs, sandboxMode, sandboxBackend);
+    } catch (error) {
+      if (prepared !== null && !this.finalizer?.finalized) this.cleanupOnFailure(prepared.run, sandboxMode);
+      throw error;
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  private cleanupOnFailure(prepRun: string, sandboxMode: "on" | "off"): void {
+    const { stateDir, detachedRunDir, lifecycle, validated: { redact } } = this.context;
+    try {
+      if (detachedRunDir !== null) {
+        const left = lifecycle.started
+          ? removeRunInHelperSandboxSync(prepRun, stateDir, "copies", sandboxMode)
+          : ["base", "work", "private.git", "tmp", "home"].flatMap((name) => removeRun(join(prepRun, name)));
+        if (left.length) process.stderr.write(redact(`ds-worker: warning: cleanup left ${left.join(", ")}\n`));
+      } else {
+        const left = lifecycle.started
+          ? removeRunInHelperSandboxSync(prepRun, stateDir, "contents", sandboxMode)
+          : removeRun(prepRun);
+        if (left.length) process.stderr.write(redact(`ds-worker: warning: cleanup left ${left.join(", ")}\n`));
+      }
+    } catch (cleanupError) {
+      process.stderr.write(redact(`ds-worker: warning: cleanup failed at ${prepRun}: ${String(cleanupError)}\n`));
+    }
+  }
+
+  private verifySandbox(
+    prepared: PreparedRun, sandboxMode: "on" | "off", sandboxBackend: ReturnType<typeof sandboxBackendForPlatform>,
+  ): HandsContext {
+    const { options, stateDir, snapshot, validated, cancelSignal } = this.context;
+    const { netPolicy, redact } = validated;
     const fakeHome = join(prepared.run, "home");
     const tmpDir = join(prepared.run, "tmp");
     mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
@@ -132,7 +182,7 @@ export async function runWorkerV3(
 
     writeLifecycle(prepared.run, "active");
 
-    const hands: HandsContext = {
+    return {
       role: "worker",
       rootDir: prepared.work,
       cwd: prepared.cwd,
@@ -148,9 +198,15 @@ export async function runWorkerV3(
       cancel: cancelSignal,
       redact,
     };
+  }
+
+  private async executeLoop(
+    prepared: PreparedRun, hands: HandsContext, logs: Logs,
+    sandboxMode: "on" | "off", sandboxBackend: ReturnType<typeof sandboxBackendForPlatform>,
+  ) {
+    const { options, lifecycle, cancelSignal, processStartMs, validated: { resolved, attachments, redact } } = this.context;
+    const { leaders, leaderStarts } = this;
     const reserve = totalReserveMs(options.maxRuntime, options.verify !== "");
-    const leaders = new Set<number>();
-    const leaderStarts = new Map<number, string>();
     const agentHands: HandsContext = {
       ...hands,
       leaders,
@@ -179,7 +235,18 @@ export async function runWorkerV3(
       throw error;
     }
     try {
+      return await this.captureAndVerify(prepared, hands, logs, loopRes, sandboxMode, sandboxBackend);
+    } finally {
+      stopHeartbeat();
+    }
+  }
 
+  private async captureAndVerify(
+    prepared: PreparedRun, hands: HandsContext, logs: Logs, loopRes: Awaited<ReturnType<typeof runAgentLoop>>,
+    sandboxMode: "on" | "off", sandboxBackend: ReturnType<typeof sandboxBackendForPlatform>,
+  ) {
+    const { options, cancelSignal, detachedRunDir, validated: { resolved, redact } } = this.context;
+    const { leaders, leaderStarts } = this;
     if (loopRes.outcome === "SANDBOX_NOT_APPLIED") {
       throw new Refusal(loopRes.errors.join("\n") || "worker sandbox not applied", 3, loopRes.sweepOk, loopRes.survivors);
     }
@@ -417,59 +484,10 @@ export async function runWorkerV3(
       base_tree: captured?.baseTree ?? null,
       work_tree: captured?.workTree ?? null,
     };
-    const { staged: stagedResult, serialized: stagedJson } = stageResultAtomically(redact, prepared.run, record);
-    const effectiveResult = syncDegradedResult(result, stagedJson);
-    try {
-      writeLifecycle(prepared.run, "finalized");
-    } catch (error) {
-      rmSync(stagedResult, { force: true });
-      throw error;
-    }
-    finalized = true;
-    if (detachedRunDir !== null) {
-      updateDetachedCompleted(detachedRunDir, {
-        exit: effectiveResult.exit,
-        outcome: effectiveResult.outcome,
-        verdict: effectiveResult.verdict,
-        role: options.role,
-        dir: options.dir,
-        failOnVerdict: options.failOnVerdict,
-        jsonMode: options.json,
-      });
-    }
-    if (releaseWorkerLock !== null) {
-      const rel = releaseWorkerLock;
-      releaseWorkerLock = null;
-      try { rel(); } catch {}
-    }
-    publishStagedResult(prepared.run, stagedResult);
-    return { result: effectiveResult, logs };
-    } finally {
-      stopHeartbeat();
-    }
-  } catch (error) {
-    if (prepared !== null && !finalized) {
-      const prepRun = prepared.run;
-      try {
-        if (detachedRunDir !== null) {
-          const left = lifecycle.started
-            ? removeRunInHelperSandboxSync(prepRun, stateDir, "copies", sandboxMode)
-            : ["base", "work", "private.git", "tmp", "home"].flatMap((name) => removeRun(join(prepRun, name)));
-          if (left.length) process.stderr.write(redact(`ds-worker: warning: cleanup left ${left.join(", ")}\n`));
-        } else {
-          const left = lifecycle.started
-            ? removeRunInHelperSandboxSync(prepRun, stateDir, "contents", sandboxMode)
-            : removeRun(prepRun);
-          if (left.length) process.stderr.write(redact(`ds-worker: warning: cleanup left ${left.join(", ")}\n`));
-        }
-      } catch (cleanupError) {
-        process.stderr.write(redact(`ds-worker: warning: cleanup failed at ${prepRun}: ${String(cleanupError)}\n`));
-      }
-    }
-    throw error;
-  } finally {
-    if (releaseWorkerLock !== null) {
-      try { releaseWorkerLock(); } catch {}
-    }
+    this.finalizer = new DetachedRunFinalizer({
+      runDir: prepared.run, detachedRunDir, options, redact, strictLifecycle: true,
+      releaseLock: () => this.releaseLock(),
+    });
+    return { result: this.finalizer.finish(result, record), logs };
   }
 }

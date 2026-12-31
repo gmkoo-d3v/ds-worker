@@ -1,7 +1,7 @@
+import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment } from "./platform/path-match.mts";
 import { realpathSync } from "node:fs";
-import { join, parse, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { RefusalError, estimateTokens, loadAttachmentsNoFollow } from "./agent-loop.mts";
-import { fold } from "./capture.mts";
 import {
   buildRedactor,
   canonicalPath,
@@ -21,7 +21,7 @@ import {
 } from "./config.mts";
 import type { ConfigSnapshot, SandboxPolicy } from "./config.mts";
 import { validateV3Endpoint } from "./http-client.mts";
-import { IS_WIN32, callerDir, foldPath, resolveHome, stripTrailingSep } from "./io.mts";
+import { callerDir, resolveHome } from "./io.mts";
 import { stateChild } from "./isolated-copy.mts";
 import { buildUserMessage, getRolePrompt } from "./prompts.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS, isOsSandboxSupportedPlatform } from "./sandbox.mts";
@@ -29,21 +29,7 @@ import { isProjectSecretPath, projectSecretBlockedMessage } from "./tools.mts";
 import { Refusal } from "./ds-worker-cli.mts";
 import type { Options, ValidatedRun, Redact, OnRedact } from "./ds-worker-cli.mts";
 
-export function stripDataVolumePrefix(pathStr: string): string {
-  return pathStr.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, "") || "/";
-}
-
-export function isSameOrInsidePath(child: string, parent: string): boolean {
-  const c = foldPath(stripTrailingSep(child));
-  const p = foldPath(stripTrailingSep(parent));
-  if (c === "" || p === "") return false;
-  if (parse(p).root === p) return c.startsWith(p);
-  return c === p || c.startsWith(`${p}${sep}`);
-}
-
-export function hasGitSegment(pathStr: string): boolean {
-  return pathStr.split(IS_WIN32 ? /[\\/]/ : "/").some((part) => part !== "" && fold(part) === ".git");
-}
+export { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment };
 
 export function isInsidePi(pathStr: string, base: string): boolean {
   const candidates = [resolve(base, pathStr), canonicalPath(pathStr, base)];

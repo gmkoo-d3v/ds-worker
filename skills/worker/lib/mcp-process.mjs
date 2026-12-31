@@ -1,3 +1,4 @@
+import { maskFlag, isPlainObject } from "./platform/guards.mjs";
 import { spawn } from "node:child_process";
 import { isAbsolute, join, resolve } from "node:path";
 import { buildRedactor, collectSecretValues, configPath as defaultConfigPath, overlapsPi, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "./config.mjs";
@@ -12,13 +13,7 @@ export const DEFAULT_CHILD_KILL_GRACE_MS = 250;
 const MCP_USAGE = `usage: ds-worker mcp [options]
   --config <path>   target config file (default: ${defaultConfigPath})
   -h, --help        show this help`;
-function maskFlag(arg) {
-    const eq = arg.indexOf("=");
-    return eq >= 0 ? `${arg.slice(0, eq)}=...` : arg;
-}
-export function isPlainObject(value) {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+export { isPlainObject };
 export function isValidRpcId(value) {
     return typeof value === "string" || (typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value));
 }
@@ -179,8 +174,30 @@ export function resolveMcpStartupConfig(argv, opts, defaultDsWorkerScript) {
         childKillGraceMs, shutdownFlushTimeoutMs, installSignalHandlers,
     };
 }
-export function createMcpSpawnCli({ buildChildEnv, dsWorkerScript, maxChildStdoutBytes, maxChildStderrBytes, childKillGraceMs, activeChildren, cancelChildren, }) {
-    const spawnCli = (cliArgs, spawnOpts) => {
+export class McpProcessSupervisor {
+    config;
+    activeChildren;
+    cancelChildren;
+    constructor(config, activeChildren = new Set(), cancelChildren = new Set()) {
+        this.activeChildren = activeChildren;
+        this.cancelChildren = cancelChildren;
+        this.config = config;
+    }
+    terminateNonDeferred(deferred) {
+        return [...this.activeChildren].filter(child => !deferred.has(child)).map(child => child.terminate());
+    }
+    terminateAll() {
+        return [...this.activeChildren].map(child => child.terminate());
+    }
+    hasCancelChildren() {
+        return this.cancelChildren.size > 0;
+    }
+    terminateCancels() {
+        return [...this.cancelChildren].map(child => child.terminate());
+    }
+    spawn = (cliArgs, spawnOpts) => {
+        const { buildChildEnv, dsWorkerScript, maxChildStdoutBytes, maxChildStderrBytes, childKillGraceMs } = this.config;
+        const { activeChildren, cancelChildren } = this;
         return new Promise((resolveSpawn) => {
             let childEnv;
             if (spawnOpts.envOverride !== undefined) {
@@ -377,5 +394,7 @@ export function createMcpSpawnCli({ buildChildEnv, dsWorkerScript, maxChildStdou
             }
         });
     };
-    return spawnCli;
+}
+export function createMcpSpawnCli(config) {
+    return new McpProcessSupervisor(config, config.activeChildren, config.cancelChildren).spawn;
 }
