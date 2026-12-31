@@ -421,16 +421,20 @@ test("updateConfigFileAtomic returns post-rename writtenStat unaffected by post-
   let innerStat: fs.Stats | null = null;
   let preCompIno: bigint | null = null;
   let postCompIno: bigint | null = null;
+  let preCompNumIno: number | null = null;
+  let postCompNumIno: number | null = null;
   const hook = t.mock.method(fs, "rmdirSync", (path: fs.PathLike) => {
     rmdir(path);
     if (!injected && path === lockDir) {
       injected = true;
       preCompIno = fs.lstatSync(file, { bigint: true }).ino;
+      preCompNumIno = fs.lstatSync(file).ino;
       innerStat = updateConfigFileAtomic(
         file,
         new Map([["DS_MODEL", "competing-much-longer-value-after-unlock"]]),
       );
       postCompIno = fs.lstatSync(file, { bigint: true }).ino;
+      postCompNumIno = fs.lstatSync(file).ino;
     }
   });
   syncBuiltinESMExports();
@@ -443,6 +447,8 @@ test("updateConfigFileAtomic returns post-rename writtenStat unaffected by post-
     assert.notEqual(outerStat.size, comp.size);
     assert.ok(preCompIno !== null && postCompIno !== null);
     assert.notEqual(preCompIno, postCompIno);
+    assert.equal(outerStat.ino, preCompNumIno);
+    assert.equal(comp.ino, postCompNumIno);
     assert.equal(readFileSync(file, "utf8"), "DS_MODEL=competing-much-longer-value-after-unlock\nDS_EFFORT=high\n");
   } finally {
     hook.mock.restore();
