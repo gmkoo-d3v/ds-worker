@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, type BigIntStats, lstatSync, renameSync, rmdirSync, unlinkSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, type BigIntStats, lstatSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { sleepSyncMs, WIN_RENAME_EACCES_POLICY } from "./fs-retry.mts";
 import { toWin32LongPath as long } from "./path-match.mts";
@@ -10,8 +10,13 @@ import { ProcessProbe } from "./process-probe.mts";
 export interface ParsedLockMeta {
   readonly pid: number;
   readonly createdAtMs: number;
-  readonly dev?: number;
-  readonly ino?: number;
+  readonly dev?: bigint;
+  readonly ino?: bigint;
+}
+
+function parseIdentity(value: unknown): bigint | undefined {
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) return BigInt(value);
+  return typeof value === "number" && Number.isSafeInteger(value) ? BigInt(value) : undefined;
 }
 
 export function parseLockMeta(raw: string): ParsedLockMeta | null {
@@ -22,8 +27,8 @@ export function parseLockMeta(raw: string): ParsedLockMeta | null {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
       const pid = typeof parsed.pid === "number" ? parsed.pid : NaN;
       const createdAtMs = typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : 0;
-      const dev = typeof parsed.dev === "number" ? parsed.dev : undefined;
-      const ino = typeof parsed.ino === "number" ? parsed.ino : undefined;
+      const dev = parseIdentity(parsed.dev);
+      const ino = parseIdentity(parsed.ino);
       if (Number.isSafeInteger(pid) && pid > 0) {
         return { pid, createdAtMs, dev, ino };
       }
@@ -46,15 +51,23 @@ export interface StaleLockPolicy {
   readonly metaPath?: string;
   readonly innerOwnerName?: string;
   readonly staleAsidePrefix: string;
-  readonly onCleanup?: (movedPath: string, movedStat: Stats | undefined, metaMatched: boolean, origStat: Stats) => void;
+  readonly onCleanup?: (movedPath: string, movedStat: BigIntStats | undefined, metaMatched: boolean, origStat: BigIntStats) => void;
 }
 
-function readMeta(file: string, expected?: Stats): ParsedLockMeta | null {
-  const raw = readSmallNoFollow(file, 4096, expected);
+function readMeta(file: string, expected?: BigIntStats): ParsedLockMeta | null {
+  if (expected) {
+    try {
+      const current = readFile(file);
+      return current && same(current.stat, expected) ? parseLockMeta(current.raw) : null;
+    } catch {
+      return null;
+    }
+  }
+  const raw = readSmallNoFollow(file, 4096);
   return raw === null ? null : parseLockMeta(raw);
 }
 
-function matches(meta: ParsedLockMeta | null, stat: Stats): meta is ParsedLockMeta {
+function matches(meta: ParsedLockMeta | null, stat: BigIntStats): meta is ParsedLockMeta {
   return meta !== null && meta.dev === stat.dev && meta.ino === stat.ino;
 }
 
@@ -153,7 +166,7 @@ function reserve(prefix: string, kind: "stage" | "wrapper", warn?: (error: unkno
       continue;
     }
     try {
-      mkdirSync(long(path), { mode: 0o700 });
+      retry(() => mkdirSync(long(path), { mode: 0o700 }), kind === "wrapper" ? 5 : 1);
       return { path, close: gate?.close };
     } catch (error) {
       try { gate?.close(); } catch (e) { warn?.(e); }
@@ -258,32 +271,34 @@ export class StaleLockRecovery {
   }
 
   tryRecover(lockPath: string, dir: string, policy: StaleLockPolicy): boolean {
-    let st: Stats | undefined;
+    let st: BigIntStats | undefined;
     try {
-      st = lstatSync(lockPath, { throwIfNoEntry: false });
+      st = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
     } catch {
       return false;
     }
     if (!st) return true;
     if (st.isSymbolicLink() || (!st.isFile() && !(policy.allowDirectory && st.isDirectory()))) return false;
     const uid = process.getuid?.();
-    if (uid !== undefined && st.uid !== uid) return false;
+    if (uid !== undefined && st.uid !== BigInt(uid)) return false;
 
     const owner = policy.innerOwnerName ?? "owner";
     const meta = st.isDirectory() && policy.metaPath ? readMeta(policy.metaPath) : null;
     const metaMatched = matches(meta, st);
+    const dead = (pid: number) => this.probe.isDead(pid, { minPid: 1, maxPid: Number.MAX_SAFE_INTEGER, invalidReturns: "alive" });
+    if (meta && (meta.ino === undefined || meta.dev === undefined) && !dead(meta.pid)) return false;
     const info = metaMatched ? meta : st.isDirectory()
       ? readMeta(join(lockPath, owner))
       : readMeta(lockPath, policy.allowDirectory ? undefined : st);
     const stale = info
-      ? this.probe.isDead(info.pid, { minPid: 1, maxPid: Number.MAX_SAFE_INTEGER, invalidReturns: "alive" })
-      : this.now() - st.mtimeMs >= policy.staleMs;
+      ? dead(info.pid)
+      : this.now() - Number(st.mtimeMs) >= policy.staleMs;
     if (!stale) return false;
 
     try {
-      const cur = lstatSync(lockPath, { throwIfNoEntry: false });
+      const cur = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
       if (!cur) return true;
-      if (cur.isSymbolicLink() || cur.dev !== st.dev || cur.ino !== st.ino) return false;
+      if (cur.isSymbolicLink() || !same(cur, st)) return false;
       if (!policy.allowDirectory && !cur.isFile()) return false;
     } catch {
       return false;
@@ -296,11 +311,11 @@ export class StaleLockRecovery {
     }
     try {
       if (policy.onCleanup) {
-        policy.onCleanup(moved, lstatSync(moved, { throwIfNoEntry: false }), metaMatched, st);
+        policy.onCleanup(moved, lstatSync(moved, { bigint: true, throwIfNoEntry: false }), metaMatched, st);
         return true;
       }
       if (policy.allowDirectory) {
-        const movedStat = lstatSync(moved, { throwIfNoEntry: false });
+        const movedStat = lstatSync(moved, { bigint: true, throwIfNoEntry: false });
         if (movedStat?.isDirectory()) {
           try { unlinkSync(join(moved, owner)); } catch {}
           rmdirSync(moved);

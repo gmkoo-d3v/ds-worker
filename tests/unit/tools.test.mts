@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { isBuiltin } from "node:module";
+import { trustedRunnerFiles } from "../../src/hands/hands-env.mts";
 import {
   MAX_GREP_FILE_BYTES,
   MAX_GREP_LINE_CHARS,
@@ -199,11 +202,34 @@ test("resolveContainedPath and file tools work with symlinked root/cwd (e.g. mac
   }
 });
 
-test("compiled tools.mjs and io.mjs have zero runtime imports of config.mjs (Hands Seatbelt allowlist)", () => {
-  const toolsJs = readFileSync(new URL("../../src/tools/tools.mjs", import.meta.url), "utf8");
-  const ioJs = readFileSync(new URL("../../src/platform/io.mjs", import.meta.url), "utf8");
-  assert.equal(/from\s+["'](?:\.\.?\/)*(?:config\/)?config\.mjs["']/.test(toolsJs), false, "tools.mjs must not import config.mjs at runtime");
-  assert.equal(/from\s+["'](?:\.\.?\/)*(?:config\/)?config\.mjs["']/.test(ioJs), false, "io.mjs must not import config.mjs at runtime");
+function checkHandsImports(inject?: { file: string; source: string }): void {
+  const allowed = new Set(trustedRunnerFiles("hands-runner"));
+  const entry = [...allowed].find(file => basename(file) === "hands-runner.mjs");
+  assert.ok(entry);
+  const sources = [...allowed].map(file => readFileSync(file, "utf8") + (inject?.file === basename(file) ? inject.source : ""));
+  const parsed = execFileSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "-e", `
+    const { SourceTextModule } = require("node:vm");
+    const sources = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify(sources.map(source => new SourceTextModule(source).dependencySpecifiers)));
+  `], { input: JSON.stringify(sources), encoding: "utf8" });
+  const imports: string[][] = JSON.parse(parsed);
+  const graph = new Map([...allowed].map((file, index) => [file, imports[index]!]));
+  const reached = new Set([entry]);
+  for (const file of reached) {
+    for (const specifier of graph.get(file)!) {
+      if (isBuiltin(specifier)) continue;
+      const target = resolve(dirname(file), specifier);
+      assert.doesNotMatch(relative(dirname(entry), target), /^config[\\/]/i, file + " imports config via " + specifier);
+      assert.ok(allowed.has(target), file + " imports untrusted " + specifier);
+      reached.add(target);
+    }
+  }
+}
+
+test("hands-runner static imports stay within its trusted files", () => {
+  checkHandsImports();
+  assert.throws(() => checkHandsImports({ file: "tools-paths.mjs", source: '\nimport "../config/config.mjs";' }), /imports config/);
+  assert.throws(() => checkHandsImports({ file: "io.mjs", source: '\nexport * from "../config/config-paths.mjs";' }), /imports config/);
 });
 
 test("Astra #8: splitFileLines, read, and grep do not synthesize a phantom trailing blank line", () => {

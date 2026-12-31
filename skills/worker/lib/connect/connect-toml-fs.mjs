@@ -53,8 +53,8 @@ export function sameCodexSnapshot(a, b) {
         return true;
     if (!a.exists || !b.exists)
         return false;
-    return a.stat.dev === b.stat.dev
-        && a.stat.ino === b.stat.ino
+    return a.identity.dev === b.identity.dev
+        && a.identity.ino === b.identity.ino
         && a.stat.size === b.stat.size
         && a.stat.mtimeMs === b.stat.mtimeMs
         && a.stat.ctimeMs === b.stat.ctimeMs
@@ -73,6 +73,14 @@ export function withCodexConfigLock(codexConfig, fn) {
     const lockPath = `${absConfig}.lock`;
     let lockFd = -1;
     let lockStat = null;
+    const release = () => {
+        try {
+            const cur = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+            if (cur?.isFile() && lockStat && cur.dev === lockStat.dev && cur.ino === lockStat.ino)
+                unlinkSync(lockPath);
+        }
+        catch { }
+    };
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
             lockFd = openNoFollowSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
@@ -96,7 +104,7 @@ export function withCodexConfigLock(codexConfig, fn) {
         throw new CodexMcpError(`concurrent Codex config update or leftover lock at ${lockPath}; aborting write`);
     }
     try {
-        lockStat = fstatSync(lockFd);
+        lockStat = fstatSync(lockFd, { bigint: true });
         const meta = Buffer.from(JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }) + "\n", "utf8");
         writeAllSync(lockFd, meta);
         fchmodSync(lockFd, 0o600);
@@ -115,34 +123,14 @@ export function withCodexConfigLock(codexConfig, fn) {
             catch { }
             lockFd = -1;
         }
-        if (lockStat !== null) {
-            try {
-                const cur = lstatSync(lockPath, { throwIfNoEntry: false });
-                if (cur !== undefined && !cur.isSymbolicLink() && cur.isFile() && cur.dev === lockStat.dev && cur.ino === lockStat.ino) {
-                    unlinkSync(lockPath);
-                }
-            }
-            catch { }
-        }
-        else {
-            try {
-                unlinkSync(lockPath);
-            }
-            catch { }
-        }
+        release();
         throw error;
     }
     try {
         return fn();
     }
     finally {
-        try {
-            const cur = lstatSync(lockPath, { throwIfNoEntry: false });
-            if (cur !== undefined && !cur.isSymbolicLink() && cur.isFile() && cur.dev === lockStat.dev && cur.ino === lockStat.ino) {
-                unlinkSync(lockPath);
-            }
-        }
-        catch { }
+        release();
     }
 }
 export function checkCodexPathSafety(codexHome, codexConfig, home, env) {
@@ -199,7 +187,7 @@ export function readCodexConfigNoFollow(codexConfig) {
         }
         const bytes = Buffer.concat(parts);
         const sha256 = createHash("sha256").update(bytes).digest("hex");
-        return { exists: true, bytes, text: bytes.toString("utf8"), stat, sha256 };
+        return { exists: true, bytes, text: bytes.toString("utf8"), stat, identity: fstatSync(fd, { bigint: true }), sha256 };
     }
     finally {
         closeSync(fd);

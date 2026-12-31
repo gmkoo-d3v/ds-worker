@@ -17,7 +17,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { dirname, join, parse, resolve, sep } from "node:path";
 import { overlapsPi, validateConfigDirAncestors } from "../config/config.mts";
 import { IS_WIN32, absent, openNoFollowSync } from "../platform/io.mts";
@@ -67,13 +67,13 @@ export function backupFile(
 
 export type ReadCodexConfigResult =
   | { exists: false; bytes: Buffer; text: string; stat: null; sha256: "" }
-  | { exists: true; bytes: Buffer; text: string; stat: Stats; sha256: string };
+  | { exists: true; bytes: Buffer; text: string; stat: Stats; identity: BigIntStats; sha256: string };
 
 export function sameCodexSnapshot(a: ReadCodexConfigResult, b: ReadCodexConfigResult): boolean {
   if (!a.exists && !b.exists) return true;
   if (!a.exists || !b.exists) return false;
-  return a.stat.dev === b.stat.dev
-    && a.stat.ino === b.stat.ino
+  return a.identity.dev === b.identity.dev
+    && a.identity.ino === b.identity.ino
     && a.stat.size === b.stat.size
     && a.stat.mtimeMs === b.stat.mtimeMs
     && a.stat.ctimeMs === b.stat.ctimeMs
@@ -93,7 +93,13 @@ export function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
   const dir = dirname(absConfig);
   const lockPath = `${absConfig}.lock`;
   let lockFd = -1;
-  let lockStat: Stats | null = null;
+  let lockStat: BigIntStats | null = null;
+  const release = () => {
+    try {
+      const cur = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+      if (cur?.isFile() && lockStat && cur.dev === lockStat.dev && cur.ino === lockStat.ino) unlinkSync(lockPath);
+    } catch {}
+  };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -118,7 +124,7 @@ export function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
   }
 
   try {
-    lockStat = fstatSync(lockFd);
+    lockStat = fstatSync(lockFd, { bigint: true });
     const meta = Buffer.from(
       JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }) + "\n",
       "utf8",
@@ -133,28 +139,14 @@ export function withCodexConfigLock<T>(codexConfig: string, fn: () => T): T {
       try { closeSync(lockFd); } catch {}
       lockFd = -1;
     }
-    if (lockStat !== null) {
-      try {
-        const cur = lstatSync(lockPath, { throwIfNoEntry: false });
-        if (cur !== undefined && !cur.isSymbolicLink() && cur.isFile() && cur.dev === lockStat.dev && cur.ino === lockStat.ino) {
-          unlinkSync(lockPath);
-        }
-      } catch {}
-    } else {
-      try { unlinkSync(lockPath); } catch {}
-    }
+    release();
     throw error;
   }
 
   try {
     return fn();
   } finally {
-    try {
-      const cur = lstatSync(lockPath, { throwIfNoEntry: false });
-      if (cur !== undefined && !cur.isSymbolicLink() && cur.isFile() && cur.dev === lockStat.dev && cur.ino === lockStat.ino) {
-        unlinkSync(lockPath);
-      }
-    } catch {}
+    release();
   }
 }
 
@@ -213,7 +205,7 @@ export function readCodexConfigNoFollow(codexConfig: string): ReadCodexConfigRes
     }
     const bytes = Buffer.concat(parts);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    return { exists: true, bytes, text: bytes.toString("utf8"), stat, sha256 };
+    return { exists: true, bytes, text: bytes.toString("utf8"), stat, identity: fstatSync(fd, { bigint: true }), sha256 };
   } finally {
     closeSync(fd);
   }

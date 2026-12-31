@@ -10,6 +10,11 @@ import { removeRun, stateChild } from "../workspace/isolated-copy.mjs";
 import { Refused, text, readFdBounded } from "./apply-common.mjs";
 const LOCK_PID_MAX_BYTES = 4096;
 export class LockHeldError extends Refused {
+    retryable;
+    constructor(message, retryable = false) {
+        super(message);
+        this.retryable = retryable;
+    }
 }
 function claim(locks, at, token, warnings) {
     let fresh = "";
@@ -159,8 +164,12 @@ function claimWindows(locks, path, token, warnings, held) {
         if (owner?.file?.raw !== token + "\n")
             throw new Error("invalid staged lock at " + stage.path);
         const key = win.tryWinGate(win.winGatePath(path));
-        if (!key.acquired)
-            throw held(path, false, parseLockKind(holder(path)?.split(" ")[2]));
+        if (!key.acquired) {
+            const current = holder(path);
+            if (current === null)
+                throw new LockHeldError(`lock gate busy at ${path}`, true);
+            throw held(path, false, parseLockKind(current.split(" ")[2]));
+        }
         closeKey = key.close;
         const dead = (at) => {
             const entry = win.lookup(at);
@@ -193,12 +202,7 @@ function claimWindows(locks, path, token, warnings, held) {
                 win.detach(path, owner);
             }
             finally {
-                try {
-                    key.close();
-                }
-                catch (error) {
-                    warn(error);
-                }
+                key.close();
             }
         };
         win.retry(() => renameSync(toWin32LongPath(stage.path), toWin32LongPath(path)));
@@ -254,7 +258,7 @@ class ApplyTargetLock {
             const label = seenKind === "worker" ? `a worker run is active for ${what}`
                 : seenKind === "reader" ? `a reader run is active for ${what}`
                     : `another ${seenKind} is running for ${what}`;
-            return new LockHeldError(`${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`);
+            return new LockHeldError(`${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`, seenKind === "gc");
         };
         if (IS_WIN32)
             return claimWindows(locks, path, token, warnings, held);

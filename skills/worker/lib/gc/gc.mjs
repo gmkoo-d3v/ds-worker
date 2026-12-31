@@ -50,7 +50,7 @@ class GcCollector {
             const full = join(realRuns, name);
             let stat;
             try {
-                stat = lstatSync(full);
+                stat = lstatSync(full, { bigint: true });
             }
             catch {
                 continue;
@@ -70,6 +70,14 @@ class GcCollector {
             this.collectRun(name, full);
         }
     }
+    releaseLock(name, path, release) {
+        try {
+            release();
+        }
+        catch (error) {
+            this.context.result.errors.push({ name, path, kind: "lock", action: "error", reason: `lock release failed: ${error}` });
+        }
+    }
     collectReaderLog(name, full, stat) {
         const { stateDir, realRuns, opts, now, result } = this.context;
         const match = READER_LOG_RE.exec(name);
@@ -77,7 +85,7 @@ class GcCollector {
             result.kept.push({ name, kind: "reader-log", action: "keep", reason: "not a ds-worker reader log", path: full });
             return;
         }
-        const ageMs = now - stat.mtimeMs;
+        const ageMs = now - Number(stat.mtimeMs);
         if (ageMs < opts.olderThanMs) {
             result.kept.push({ name, kind: "reader-log", action: "keep", reason: "newer than TTL", path: full });
             return;
@@ -96,8 +104,8 @@ class GcCollector {
         let releaseReader = null;
         try {
             releaseReader = lock(stateDir, stemKey, match[1], [], "gc");
-            const cur = lstatSync(full);
-            if (!cur.isFile() || cur.ino !== stat.ino || Date.now() - cur.mtimeMs < opts.olderThanMs) {
+            const cur = lstatSync(full, { bigint: true });
+            if (!cur.isFile() || cur.dev !== stat.dev || cur.ino !== stat.ino || Date.now() - Number(cur.mtimeMs) < opts.olderThanMs) {
                 result.kept.push({ name, kind: "reader-log", action: "keep", reason: "changed or newer than TTL", path: full });
                 return;
             }
@@ -114,11 +122,8 @@ class GcCollector {
             }
         }
         finally {
-            if (releaseReader !== null)
-                try {
-                    releaseReader();
-                }
-                catch { }
+            if (releaseReader)
+                this.releaseLock(name, full, releaseReader);
         }
     }
     collectRun(name, full) {
@@ -196,10 +201,7 @@ class GcCollector {
         }
         finally {
             for (const release of releases.reverse()) {
-                try {
-                    release();
-                }
-                catch { }
+                this.releaseLock(name, full, release);
             }
         }
     }

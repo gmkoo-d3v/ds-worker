@@ -93,9 +93,9 @@ export function writeLockMeta(lockMeta, lockStat) {
     let fd = -1;
     try {
         fd = openNoFollowSync(lockMeta, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600);
-        const payload = Buffer.from(JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), dev: lockStat.dev, ino: lockStat.ino }), "utf8");
+        const payload = Buffer.from(JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), dev: lockStat.dev.toString(), ino: lockStat.ino.toString() }), "utf8");
         writeAllSync(fd, payload);
-        return fstatSync(fd).ino;
+        return fstatSync(fd, { bigint: true }).ino;
     }
     catch {
         return null;

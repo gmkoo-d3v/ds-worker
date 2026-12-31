@@ -211,16 +211,22 @@ function installWinCmdShim(sourceCmd, destCmd) {
             }
             if (readFileSync(dest, "utf8") === content)
                 return;
-            const backup = `${dest}.bak.${randomBytes(4).toString("hex")}`;
-            retry.rename(dest, backup, WIN_RENAME_EACCES_POLICY);
-            console.log(`backed up ${dest} -> ${backup}`);
         }
         const tmp = `${dest}.tmp.${randomBytes(6).toString("hex")}`;
+        let backup;
         try {
             writeFileSync(tmp, content, { encoding, flag: "wx" });
+            if (st) {
+                const saved = `${dest}.bak.${randomBytes(4).toString("hex")}`;
+                retry.rename(dest, saved, WIN_RENAME_EACCES_POLICY);
+                backup = saved;
+                console.log(`backed up ${dest} -> ${backup}`);
+            }
             retry.rename(tmp, dest, WIN_RENAME_EACCES_POLICY);
         }
         catch (error) {
+            if (backup)
+                restoreMovedEntryBestEffort(backup, dest, false);
             try {
                 unlinkSync(tmp);
             }

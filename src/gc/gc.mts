@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, readdirSync, realpathSync, renameSync, unlinkSync, type Stats } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, renameSync, unlinkSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { lock, LockHeldError } from "../apply/apply.mts";
 import { realPath } from "../platform/io.mts";
@@ -63,7 +63,7 @@ class GcCollector {
       const full = join(realRuns, name);
       let stat;
       try {
-        stat = lstatSync(full);
+        stat = lstatSync(full, { bigint: true });
       } catch {
         continue;
       }
@@ -83,14 +83,22 @@ class GcCollector {
     }
   }
 
-  private collectReaderLog(name: string, full: string, stat: Stats): void {
+  private releaseLock(name: string, path: string, release: () => void): void {
+    try {
+      release();
+    } catch (error) {
+      this.context.result.errors.push({ name, path, kind: "lock", action: "error", reason: `lock release failed: ${error}` });
+    }
+  }
+
+  private collectReaderLog(name: string, full: string, stat: BigIntStats): void {
     const { stateDir, realRuns, opts, now, result } = this.context;
     const match = READER_LOG_RE.exec(name);
     if (match === null || !match[1]) {
       result.kept.push({ name, kind: "reader-log", action: "keep", reason: "not a ds-worker reader log", path: full });
       return;
     }
-    const ageMs = now - stat.mtimeMs;
+    const ageMs = now - Number(stat.mtimeMs);
     if (ageMs < opts.olderThanMs) {
       result.kept.push({ name, kind: "reader-log", action: "keep", reason: "newer than TTL", path: full });
       return;
@@ -108,8 +116,8 @@ class GcCollector {
     let releaseReader: (() => void) | null = null;
     try {
       releaseReader = lock(stateDir, stemKey, match[1], [], "gc");
-      const cur = lstatSync(full);
-      if (!cur.isFile() || cur.ino !== stat.ino || Date.now() - cur.mtimeMs < opts.olderThanMs) {
+      const cur = lstatSync(full, { bigint: true });
+      if (!cur.isFile() || cur.dev !== stat.dev || cur.ino !== stat.ino || Date.now() - Number(cur.mtimeMs) < opts.olderThanMs) {
         result.kept.push({ name, kind: "reader-log", action: "keep", reason: "changed or newer than TTL", path: full });
         return;
       }
@@ -123,7 +131,7 @@ class GcCollector {
         result.errors.push({ name, kind: "reader-log", action: "error", reason: msg, path: full });
       }
     } finally {
-      if (releaseReader !== null) try { releaseReader(); } catch {}
+      if (releaseReader) this.releaseLock(name, full, releaseReader);
     }
   }
 
@@ -200,7 +208,7 @@ class GcCollector {
       }
     } finally {
       for (const release of releases.reverse()) {
-        try { release(); } catch {}
+        this.releaseLock(name, full, release);
       }
     }
   }

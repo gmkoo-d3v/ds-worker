@@ -23,16 +23,16 @@ export function readExistingForUpdate(file) {
         throw new SetupError(`cannot open config file ${file}: ${error instanceof Error ? error.message : String(error)}`, 2);
     }
     try {
-        const stat = fstatSync(fd);
+        const stat = fstatSync(fd, { bigint: true });
         if (!stat.isFile()) {
             throw new SetupError(`config path is not a regular file: ${file}`, 2);
         }
         if (!IS_WIN32) {
             const uid = process.getuid?.();
-            if (uid !== undefined && stat.uid !== uid) {
+            if (uid !== undefined && stat.uid !== BigInt(uid)) {
                 throw new SetupError(`config file is not owned by current user: ${file}`, 2);
             }
-            if ((stat.mode & 0o022) !== 0) {
+            if ((stat.mode & 18n) !== 0n) {
                 throw new SetupError(`existing config file must not be group- or world-writable: ${file}`, 2);
             }
         }
@@ -57,24 +57,15 @@ export function readExistingForUpdate(file) {
         closeSync(fd);
     }
 }
-function sameSnapshot(a, b) {
-    if (a.stat === null && b.stat === null)
-        return true;
-    if (a.stat === null || b.stat === null)
-        return false;
-    return a.stat.dev === b.stat.dev
-        && a.stat.ino === b.stat.ino
-        && a.stat.size === b.stat.size
-        && a.stat.mtimeMs === b.stat.mtimeMs
-        && a.stat.ctimeMs === b.stat.ctimeMs
-        && a.sha256 === b.sha256;
-}
 function sameStat(a, b) {
-    if (a === null && b === null)
-        return true;
-    if (a === null || b === null)
-        return false;
-    return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+    if (!a || !b)
+        return a === b;
+    if (!("mtimeNs" in b)) {
+        return Number.isSafeInteger(b.ino) && Number.isSafeInteger(b.dev)
+            && a.dev === BigInt(b.dev) && a.ino === BigInt(b.ino) && a.size === BigInt(b.size)
+            && a.mtimeMs === BigInt(Math.trunc(b.mtimeMs)) && a.ctimeMs === BigInt(Math.trunc(b.ctimeMs));
+    }
+    return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 function mergeConfigLines(existingText, updates, targetConfig, deletes, env) {
     const formatted = new Map();
@@ -249,7 +240,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
         }
         let metaIno = null;
         try {
-            const lockSt = lstatSync(lock, { throwIfNoEntry: false });
+            const lockSt = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
             if (lockSt !== undefined && lockSt.isDirectory() && !lockSt.isSymbolicLink()) {
                 metaIno = writeLockMeta(lockMeta, lockSt);
             }
@@ -258,7 +249,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
         let writtenStat;
         try {
             const latest = readExistingForUpdate(absFile);
-            if (!sameSnapshot(latest, existing)) {
+            if (!sameStat(latest.stat, existing.stat) || latest.sha256 !== existing.sha256) {
                 throw new SetupError(`config file ${absFile} was modified concurrently; aborting write`, 2);
             }
             if (IS_WIN32) {
@@ -271,7 +262,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
                     throw toConfigWriteError(error, absFile);
                 }
                 tmpPath = "";
-                writtenStat = lstatSync(absFile);
+                writtenStat = lstatSync(absFile, { bigint: true });
             }
             else {
                 try {
@@ -281,7 +272,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
                     throw toConfigWriteError(error, absFile);
                 }
                 tmpPath = "";
-                writtenStat = fstatSync(fd);
+                writtenStat = fstatSync(fd, { bigint: true });
                 closeSync(fd);
                 fd = -1;
                 fsyncDirectory(dir);
@@ -290,7 +281,7 @@ export function updateConfigFileAtomic(file, updates, opts = {}) {
         finally {
             if (metaIno !== null) {
                 try {
-                    const curMeta = lstatSync(lockMeta, { throwIfNoEntry: false });
+                    const curMeta = lstatSync(lockMeta, { bigint: true, throwIfNoEntry: false });
                     if (curMeta !== undefined && curMeta.isFile() && curMeta.ino === metaIno) {
                         unlinkSync(lockMeta);
                     }

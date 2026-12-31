@@ -12,7 +12,7 @@ import {
   rmdirSync,
   unlinkSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ConfigError, overlapsPi, serializeConfigValue } from "../config/config.mts";
 import { IS_WIN32, absent, callerDir, openNoFollowSync } from "../platform/io.mts";
@@ -49,7 +49,7 @@ export {
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
 
-export type ExistingSnapshot = { text: string; stat: Stats | null; sha256: string };
+export type ExistingSnapshot = { text: string; stat: BigIntStats | null; sha256: string };
 
 export function readExistingForUpdate(file: string): ExistingSnapshot {
   let fd: number;
@@ -64,16 +64,16 @@ export function readExistingForUpdate(file: string): ExistingSnapshot {
     throw new SetupError(`cannot open config file ${file}: ${error instanceof Error ? error.message : String(error)}`, 2);
   }
   try {
-    const stat = fstatSync(fd);
+    const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile()) {
       throw new SetupError(`config path is not a regular file: ${file}`, 2);
     }
     if (!IS_WIN32) {
       const uid = process.getuid?.();
-      if (uid !== undefined && stat.uid !== uid) {
+      if (uid !== undefined && stat.uid !== BigInt(uid)) {
         throw new SetupError(`config file is not owned by current user: ${file}`, 2);
       }
-      if ((stat.mode & 0o022) !== 0) {
+      if ((stat.mode & 0o022n) !== 0n) {
         throw new SetupError(`existing config file must not be group- or world-writable: ${file}`, 2);
       }
     }
@@ -97,21 +97,14 @@ export function readExistingForUpdate(file: string): ExistingSnapshot {
   }
 }
 
-function sameSnapshot(a: ExistingSnapshot, b: ExistingSnapshot): boolean {
-  if (a.stat === null && b.stat === null) return true;
-  if (a.stat === null || b.stat === null) return false;
-  return a.stat.dev === b.stat.dev
-    && a.stat.ino === b.stat.ino
-    && a.stat.size === b.stat.size
-    && a.stat.mtimeMs === b.stat.mtimeMs
-    && a.stat.ctimeMs === b.stat.ctimeMs
-    && a.sha256 === b.sha256;
-}
-
-function sameStat(a: Stats | null, b: Stats | null): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+function sameStat(a: BigIntStats | null, b: BigIntStats | Stats | null): boolean {
+  if (!a || !b) return a === b;
+  if (!("mtimeNs" in b)) {
+    return Number.isSafeInteger(b.ino) && Number.isSafeInteger(b.dev)
+      && a.dev === BigInt(b.dev) && a.ino === BigInt(b.ino) && a.size === BigInt(b.size)
+      && a.mtimeMs === BigInt(Math.trunc(b.mtimeMs)) && a.ctimeMs === BigInt(Math.trunc(b.ctimeMs));
+  }
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function mergeConfigLines(
@@ -231,14 +224,14 @@ export function updateConfigFileAtomic(
   file: string,
   updates: ReadonlyMap<string, string>,
   opts: {
-    expectedStat?: Stats | null;
+    expectedStat?: BigIntStats | Stats | null;
     expectedSha256?: string;
     createDir?: boolean;
     deletes?: ReadonlySet<string>;
     env?: NodeJS.ProcessEnv;
     onClear?: (note: string) => void;
   } = {},
-): Stats {
+): BigIntStats {
   const env = opts.env ?? process.env;
   const absFile = resolve(callerDir(), file);
   if (overlapsPi(absFile, callerDir(), undefined, env)) {
@@ -316,18 +309,18 @@ export function updateConfigFileAtomic(
       throw new SetupError(`concurrent config update or leftover lock at ${lock}; aborting write`, 2);
     }
 
-    let metaIno: number | null = null;
+    let metaIno: bigint | null = null;
     try {
-      const lockSt = lstatSync(lock, { throwIfNoEntry: false });
+      const lockSt = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
       if (lockSt !== undefined && lockSt.isDirectory() && !lockSt.isSymbolicLink()) {
         metaIno = writeLockMeta(lockMeta, lockSt);
       }
     } catch {}
 
-    let writtenStat: Stats;
+    let writtenStat: BigIntStats;
     try {
       const latest = readExistingForUpdate(absFile);
-      if (!sameSnapshot(latest, existing)) {
+      if (!sameStat(latest.stat, existing.stat) || latest.sha256 !== existing.sha256) {
         throw new SetupError(`config file ${absFile} was modified concurrently; aborting write`, 2);
       }
       if (IS_WIN32) {
@@ -339,7 +332,7 @@ export function updateConfigFileAtomic(
           throw toConfigWriteError(error, absFile);
         }
         tmpPath = "";
-        writtenStat = lstatSync(absFile);
+        writtenStat = lstatSync(absFile, { bigint: true });
       } else {
         try {
           renameSync(tmpPath, absFile);
@@ -347,7 +340,7 @@ export function updateConfigFileAtomic(
           throw toConfigWriteError(error, absFile);
         }
         tmpPath = "";
-        writtenStat = fstatSync(fd);
+        writtenStat = fstatSync(fd, { bigint: true });
         closeSync(fd);
         fd = -1;
         fsyncDirectory(dir);
@@ -355,7 +348,7 @@ export function updateConfigFileAtomic(
     } finally {
       if (metaIno !== null) {
         try {
-          const curMeta = lstatSync(lockMeta, { throwIfNoEntry: false });
+          const curMeta = lstatSync(lockMeta, { bigint: true, throwIfNoEntry: false });
           if (curMeta !== undefined && curMeta.isFile() && curMeta.ino === metaIno) {
             unlinkSync(lockMeta);
           }

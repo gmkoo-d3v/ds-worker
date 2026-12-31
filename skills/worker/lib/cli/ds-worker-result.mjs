@@ -94,7 +94,7 @@ export async function acquireRunLock(stateDir, key, kind, deadlineMs, cancelSign
         }
         catch (error) {
             if (error instanceof LockHeldError
-                && error.message.includes("another gc is running")
+                && error.retryable
                 && attempt + 1 < maxAttempts
                 && !cancelSignal.aborted
                 && (!Number.isFinite(deadlineMs) || performance.now() < deadlineMs)) {

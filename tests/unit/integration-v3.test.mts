@@ -407,48 +407,42 @@ test("updateConfigFileAtomic returns post-rename writtenStat unaffected by post-
   const lockDir = `${file}.lock`;
   writeFileSync(file, "DS_MODEL=old\n", { mode: 0o600 });
 
-  // Chaining returned Stats as expectedStat must pass sameStat() (incl. post-rename ctimeMs).
   const s1 = updateConfigFileAtomic(file, new Map([["DS_MODEL", "step1"]]));
-  const ino1 = fs.lstatSync(file, { bigint: true }).ino;
+  assert.equal(s1.ino, fs.lstatSync(file, { bigint: true }).ino);
   const s2 = updateConfigFileAtomic(file, new Map([["DS_EFFORT", "high"]]), { expectedStat: s1 });
-  const ino2 = fs.lstatSync(file, { bigint: true }).ino;
-  assert.notEqual(ino1, ino2);
+  assert.equal(s2.ino, fs.lstatSync(file, { bigint: true }).ino);
+  assert.notEqual(s1.ino, s2.ino);
   assert.equal(readFileSync(file, "utf8"), "DS_MODEL=step1\nDS_EFFORT=high\n");
 
-  // Competing write immediately after lock release must not alter the outer call's returned stat.
   const rmdir = fs.rmdirSync;
   let injected = false;
-  let innerStat: fs.Stats | null = null;
+  let innerStat: fs.BigIntStats | null = null;
   let preCompIno: bigint | null = null;
   let postCompIno: bigint | null = null;
-  let preCompNumIno: number | null = null;
-  let postCompNumIno: number | null = null;
   const hook = t.mock.method(fs, "rmdirSync", (path: fs.PathLike) => {
     rmdir(path);
     if (!injected && path === lockDir) {
       injected = true;
       preCompIno = fs.lstatSync(file, { bigint: true }).ino;
-      preCompNumIno = fs.lstatSync(file).ino;
       innerStat = updateConfigFileAtomic(
         file,
         new Map([["DS_MODEL", "competing-much-longer-value-after-unlock"]]),
       );
       postCompIno = fs.lstatSync(file, { bigint: true }).ino;
-      postCompNumIno = fs.lstatSync(file).ino;
     }
   });
   syncBuiltinESMExports();
   try {
     const outerStat = updateConfigFileAtomic(file, new Map([["DS_MODEL", "outer"]]));
-    const comp = innerStat as fs.Stats | null;
+    const comp = innerStat as fs.BigIntStats | null;
     assert.equal(injected, true);
     assert.ok(comp !== null);
-    assert.equal(outerStat.size, Buffer.byteLength("DS_MODEL=outer\nDS_EFFORT=high\n"));
+    assert.equal(outerStat.size, BigInt(Buffer.byteLength("DS_MODEL=outer\nDS_EFFORT=high\n")));
     assert.notEqual(outerStat.size, comp.size);
     assert.ok(preCompIno !== null && postCompIno !== null);
     assert.notEqual(preCompIno, postCompIno);
-    assert.equal(outerStat.ino, preCompNumIno);
-    assert.equal(comp.ino, postCompNumIno);
+    assert.equal(outerStat.ino, preCompIno);
+    assert.equal(comp.ino, postCompIno);
     assert.equal(readFileSync(file, "utf8"), "DS_MODEL=competing-much-longer-value-after-unlock\nDS_EFFORT=high\n");
   } finally {
     hook.mock.restore();

@@ -24,7 +24,14 @@ export type LockInfo = { held: boolean; alive: boolean; pid: number | null; kind
 
 const LOCK_PID_MAX_BYTES = 4096;
 
-export class LockHeldError extends Refused {}
+export class LockHeldError extends Refused {
+  readonly retryable: boolean;
+
+  constructor(message: string, retryable = false) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
 
 function claim(locks: string, at: string, token: string, warnings: string[]): boolean {
   let fresh = "";
@@ -157,7 +164,11 @@ function claimWindows(
     const owner = win.snapshot(stage.path);
     if (owner?.file?.raw !== token + "\n") throw new Error("invalid staged lock at " + stage.path);
     const key = win.tryWinGate(win.winGatePath(path));
-    if (!key.acquired) throw held(path, false, parseLockKind(holder(path)?.split(" ")[2]));
+    if (!key.acquired) {
+      const current = holder(path);
+      if (current === null) throw new LockHeldError(`lock gate busy at ${path}`, true);
+      throw held(path, false, parseLockKind(current.split(" ")[2]));
+    }
     closeKey = key.close;
     const dead = (at: string) => {
       const entry = win.lookup(at);
@@ -184,7 +195,7 @@ function claimWindows(
       try {
         win.detach(path, owner);
       } finally {
-        try { key.close(); } catch (error) { warn(error); }
+        key.close();
       }
     };
     win.retry(() => renameSync(toWin32LongPath(stage.path), toWin32LongPath(path)));
@@ -228,7 +239,8 @@ class ApplyTargetLock {
         : seenKind === "reader" ? `a reader run is active for ${what}`
           : `another ${seenKind} is running for ${what}`;
       return new LockHeldError(
-        `${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`
+        `${label} (its lock is ${at})${isBreaker ? "; if no process is running, remove the .break lock by hand" : ""}`,
+        seenKind === "gc"
       );
     };
     if (IS_WIN32) return claimWindows(locks, path, token, warnings, held);

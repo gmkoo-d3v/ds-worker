@@ -9,7 +9,7 @@ import {
   lstatSync,
   mkdirSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { parse, resolve, sep } from "node:path";
 import { IS_WIN32, absent, openNoFollowSync } from "../platform/io.mts";
 import { SetupError, checkParentDirSafe } from "./setup-storage-validate.mts";
@@ -105,16 +105,16 @@ export function toConfigWriteError(error: unknown, absFile: string): unknown {
   return error;
 }
 
-export function writeLockMeta(lockMeta: string, lockStat: Stats): number | null {
+export function writeLockMeta(lockMeta: string, lockStat: BigIntStats): bigint | null {
   let fd = -1;
   try {
     fd = openNoFollowSync(lockMeta, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC, 0o600);
     const payload = Buffer.from(
-      JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), dev: lockStat.dev, ino: lockStat.ino }),
+      JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), dev: lockStat.dev.toString(), ino: lockStat.ino.toString() }),
       "utf8",
     );
     writeAllSync(fd, payload);
-    return fstatSync(fd).ino;
+    return fstatSync(fd, { bigint: true }).ino;
   } catch {
     return null;
   } finally {

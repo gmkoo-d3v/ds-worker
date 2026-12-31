@@ -6,6 +6,11 @@ import { toWin32LongPath as long } from "./path-match.mjs";
 import { IS_WIN32, openNoFollowSync, absent } from "./io.mjs";
 import { readFdBounded, readSmallNoFollow } from "./ipc.mjs";
 import { ProcessProbe } from "./process-probe.mjs";
+function parseIdentity(value) {
+    if (typeof value === "string" && /^[0-9]+$/.test(value))
+        return BigInt(value);
+    return typeof value === "number" && Number.isSafeInteger(value) ? BigInt(value) : undefined;
+}
 export function parseLockMeta(raw) {
     const trimmed = raw.trim();
     if (trimmed === "")
@@ -15,8 +20,8 @@ export function parseLockMeta(raw) {
             const parsed = JSON.parse(trimmed);
             const pid = typeof parsed.pid === "number" ? parsed.pid : NaN;
             const createdAtMs = typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : 0;
-            const dev = typeof parsed.dev === "number" ? parsed.dev : undefined;
-            const ino = typeof parsed.ino === "number" ? parsed.ino : undefined;
+            const dev = parseIdentity(parsed.dev);
+            const ino = parseIdentity(parsed.ino);
             if (Number.isSafeInteger(pid) && pid > 0) {
                 return { pid, createdAtMs, dev, ino };
             }
@@ -35,7 +40,16 @@ export function parseLockMeta(raw) {
     return null;
 }
 function readMeta(file, expected) {
-    const raw = readSmallNoFollow(file, 4096, expected);
+    if (expected) {
+        try {
+            const current = readFile(file);
+            return current && same(current.stat, expected) ? parseLockMeta(current.raw) : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    const raw = readSmallNoFollow(file, 4096);
     return raw === null ? null : parseLockMeta(raw);
 }
 function matches(meta, stat) {
@@ -138,7 +152,7 @@ function reserve(prefix, kind, warn) {
             continue;
         }
         try {
-            mkdirSync(long(path), { mode: 0o700 });
+            retry(() => mkdirSync(long(path), { mode: 0o700 }), kind === "wrapper" ? 5 : 1);
             return { path, close: gate?.close };
         }
         catch (error) {
@@ -257,7 +271,7 @@ export class StaleLockRecovery {
     tryRecover(lockPath, dir, policy) {
         let st;
         try {
-            st = lstatSync(lockPath, { throwIfNoEntry: false });
+            st = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
         }
         catch {
             return false;
@@ -267,24 +281,27 @@ export class StaleLockRecovery {
         if (st.isSymbolicLink() || (!st.isFile() && !(policy.allowDirectory && st.isDirectory())))
             return false;
         const uid = process.getuid?.();
-        if (uid !== undefined && st.uid !== uid)
+        if (uid !== undefined && st.uid !== BigInt(uid))
             return false;
         const owner = policy.innerOwnerName ?? "owner";
         const meta = st.isDirectory() && policy.metaPath ? readMeta(policy.metaPath) : null;
         const metaMatched = matches(meta, st);
+        const dead = (pid) => this.probe.isDead(pid, { minPid: 1, maxPid: Number.MAX_SAFE_INTEGER, invalidReturns: "alive" });
+        if (meta && (meta.ino === undefined || meta.dev === undefined) && !dead(meta.pid))
+            return false;
         const info = metaMatched ? meta : st.isDirectory()
             ? readMeta(join(lockPath, owner))
             : readMeta(lockPath, policy.allowDirectory ? undefined : st);
         const stale = info
-            ? this.probe.isDead(info.pid, { minPid: 1, maxPid: Number.MAX_SAFE_INTEGER, invalidReturns: "alive" })
-            : this.now() - st.mtimeMs >= policy.staleMs;
+            ? dead(info.pid)
+            : this.now() - Number(st.mtimeMs) >= policy.staleMs;
         if (!stale)
             return false;
         try {
-            const cur = lstatSync(lockPath, { throwIfNoEntry: false });
+            const cur = lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
             if (!cur)
                 return true;
-            if (cur.isSymbolicLink() || cur.dev !== st.dev || cur.ino !== st.ino)
+            if (cur.isSymbolicLink() || !same(cur, st))
                 return false;
             if (!policy.allowDirectory && !cur.isFile())
                 return false;
@@ -301,11 +318,11 @@ export class StaleLockRecovery {
         }
         try {
             if (policy.onCleanup) {
-                policy.onCleanup(moved, lstatSync(moved, { throwIfNoEntry: false }), metaMatched, st);
+                policy.onCleanup(moved, lstatSync(moved, { bigint: true, throwIfNoEntry: false }), metaMatched, st);
                 return true;
             }
             if (policy.allowDirectory) {
-                const movedStat = lstatSync(moved, { throwIfNoEntry: false });
+                const movedStat = lstatSync(moved, { bigint: true, throwIfNoEntry: false });
                 if (movedStat?.isDirectory()) {
                     try {
                         unlinkSync(join(moved, owner));

@@ -300,9 +300,16 @@ function initializeWin32Clone(clone, source, effSource, symRef, deadlineMs) {
         const branchName = symRef.replace(/^refs\/heads\//, "");
         const remoteRef = `refs/remotes/origin/${branchName}`;
         if (gitAt(clone, ["rev-parse", "--verify", "-q", remoteRef], deadlineMs).status === 0) {
-            const u1 = gitAt(clone, ["update-ref", symRef, remoteRef], deadlineMs);
-            if (u1.status !== 0)
-                throw new Error(`git update-ref failed: ${(u1.stderr ?? "").trim()}`);
+            for (const args of [
+                ["update-ref", symRef, remoteRef],
+                ["symbolic-ref", "refs/remotes/origin/HEAD", remoteRef],
+                ["config", `branch.${branchName}.remote`, "origin"],
+                ["config", `branch.${branchName}.merge`, symRef],
+            ]) {
+                const r = gitAt(clone, args, deadlineMs);
+                if (r.status !== 0)
+                    throw new Error(`git ${args[0]} failed: ${(r.stderr ?? "").trim()}`);
+            }
         }
         const u2 = gitAt(clone, ["symbolic-ref", "HEAD", symRef], deadlineMs);
         if (u2.status !== 0)
@@ -409,19 +416,9 @@ export function workGit(source, run, work, deadlineMs) {
         const gitDir = join(work, ".git");
         const tree = `--work-tree=${work}`;
         const runWorkGit = (args) => {
-            if (IS_WIN32) {
-                const r = gitAt(work, args, deadlineMs);
-                return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${r.error ? r.error.message : ""}` };
-            }
             return git(gitDir, [tree, ...args], { timeoutMs: remainingMs(deadlineMs) });
         };
         const mustWorkGit = (args) => {
-            if (IS_WIN32) {
-                const r = gitAt(work, args, deadlineMs);
-                if (r.status !== 0)
-                    throw new Error(`git ${args[0]} failed: ${`${r.stderr ?? ""}${r.error ? r.error.message : ""}`.trim()}`);
-                return;
-            }
             mustGit(gitDir, [tree, ...args], deadlineMs);
         };
         mustWorkGit(["config", "remote.origin.pushurl", NO_PUSH]);
@@ -442,14 +439,7 @@ export function workGit(source, run, work, deadlineMs) {
         }
         if (headSha !== "") {
             if (runWorkGit(["cat-file", "-e", `${headSha}^{commit}`]).status !== 0) {
-                if (IS_WIN32) {
-                    const f = gitAt(work, ["fetch", "--quiet", "--update-shallow", pathToFileURL(effSource).href, headSha], deadlineMs);
-                    if (f.status !== 0)
-                        throw new Error(`git fetch failed: ${(f.stderr ?? "").trim()}`);
-                }
-                else {
-                    mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
-                }
+                mustGit(gitDir, ["fetch", "--quiet", source, headSha], deadlineMs);
             }
             mustWorkGit(["update-ref", "--no-deref", "HEAD", headSha]);
         }

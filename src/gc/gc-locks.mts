@@ -233,10 +233,25 @@ export function collectLocks(stateDir: string, opts: GcOptions, now: number, res
     return;
   }
   for (const name of names) {
-    const shape = artifact(name);
-    if (!shape) continue;
     const path = join(root, name);
     const keep = (reason: string) => result.kept.push({ name, kind: "lock", action: "keep", reason, path });
+    if (/^\.wlk-(?:[ak]-[a-f0-9]{64}|p-[a-f0-9]{24})$/.test(name)) {
+      try {
+        const target = toWin32LongPath(path);
+        const stat = lstatSync(target, { bigint: true });
+        if (!stat.isFile() || stat.nlink !== 1n || stat.size !== 0n ||
+            now - Number(stat.mtimeMs) < Math.max(opts.olderThanMs, LOCK_MIN_GRACE_MS)) continue;
+        if (opts.dryRun) closeSync(openNoFollowSync(target, constants.O_RDONLY));
+        else unlinkSync(target);
+        result.deleted.push({ name, kind: "lock", action: "delete", reason: "abandoned lock gate", path });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EBUSY") keep("lock busy");
+        else if (!absent(error)) report(name, path, error);
+      }
+      continue;
+    }
+    const shape = artifact(name);
+    if (!shape) continue;
     const gatePath = win.winGatePath(path);
     let close: (() => void) | undefined;
     try {
