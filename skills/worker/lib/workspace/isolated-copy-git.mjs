@@ -258,16 +258,20 @@ function gitAt(cwd, args, deadlineMs) {
     });
 }
 const reservedHead = (ref) => /^refs\/heads\/head(?:\/|$)/i.test(ref);
-function branchFetches(hasConflict) {
+function branchFetches(refs) {
     const ordinary = ["+refs/heads/*:refs/remotes/origin/*"];
     const reserved = [];
-    if (hasConflict) {
+    if (refs.some(reservedHead)) {
         let roots = [""];
         for (const letter of "HEAD")
             roots = roots.flatMap(prefix => [prefix + letter, prefix + letter.toLowerCase()]);
         for (const root of roots) {
             ordinary.push(`^refs/heads/${root}`, `^refs/heads/${root}/*`);
-            reserved.push(`+refs/heads/${root}*:refs/dswork/origin/${root}*`);
+            const ref = `refs/heads/${root}`;
+            if (refs.includes(ref))
+                reserved.push(`+${ref}:refs/dswork/origin/${root}`);
+            if (refs.some(name => name.startsWith(ref + "/")))
+                reserved.push(`+${ref}/*:refs/dswork/origin/${root}/*`);
         }
     }
     return { ordinary, reserved };
@@ -289,7 +293,7 @@ function initializeWin32Clone(clone, run, source, effSource, symRef, headSha, de
     if (tip !== headSha || (!tip && !symRef)) {
         throw new RepoRefusalError("source HEAD is unavailable or changed while preparing the copy");
     }
-    const { ordinary, reserved } = branchFetches([...refs.keys()].some(reservedHead));
+    const { ordinary, reserved } = branchFetches([...refs.keys()]);
     const conflict = attached && reservedHead(symRef);
     const remote = (name, specs) => {
         run(["config", `remote.${name}.url`, source]);
@@ -298,19 +302,17 @@ function initializeWin32Clone(clone, run, source, effSource, symRef, headSha, de
         appendFileSync(join(clone, ".git", "config"), `[remote "${name}"]\n${fetches}`);
     };
     const fetch = ["fetch", "--quiet", "--update-shallow", fileUrl];
-    remote("origin", conflict ? reserved : ordinary);
+    remote("origin", ordinary);
     run([...fetch, ...ordinary, "+refs/tags/*:refs/tags/*", ...(tip && !attached ? ["HEAD"] : [])]);
     if (reserved.length) {
-        remote("dswork-branches", ordinary);
         remote("dswork-head", reserved);
-        run(["config", "remotes.origin", "dswork-branches dswork-head"]);
         run([...fetch, ...reserved]);
     }
     if (attached) {
         const trackingRef = (conflict ? "refs/dswork/origin/" : "refs/remotes/origin/") + branch;
         run(["update-ref", symRef, trackingRef]);
         run(["symbolic-ref", "refs/remotes/origin/HEAD", trackingRef]);
-        run(["config", `branch.${branch}.remote`, "origin"]);
+        run(["config", `branch.${branch}.remote`, conflict ? "dswork-head" : "origin"]);
         run(["config", `branch.${branch}.merge`, symRef]);
     }
     if (tip && !attached)

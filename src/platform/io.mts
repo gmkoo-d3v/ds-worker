@@ -384,7 +384,7 @@ export function jqString(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-const windowsPathEntries = (rawPath: string) => (rawPath.match(/(?:[^;"]|"[^"]*"?)+/g) ?? [])
+const windowsPathEntries = (rawPath: string) => (rawPath.match(/(?<=^|;)(?:"[^"]*"?[^;]*|[^;]*)/g) ?? [])
   .map(entry => entry.replace(/^"([^"]*)"$/, "$1"))
   .filter(dir => dir !== "" && !dir.includes('"'));
 

@@ -229,13 +229,15 @@ test("drive-relative executable names select the same file as native spawn", win
 
 test("PATH quotes, separators and whitespace match native Windows lookup", windows, async t => {
   const cwd = temp(t);
-  for (const dir of [" bin", "bin", "bin;semi", "fallback"]) {
+  for (const dir of [" bin", "bin", "bin;semi", "good", "fallback"]) {
     fs.mkdirSync(join(cwd, dir));
     fs.copyFileSync(process.execPath, join(cwd, dir, "q.exe"));
   }
   const args = ["-e", "console.log(process.execPath)"];
   for (const PATH of [
     ' "bin";fallback', 'b"i"n;fallback', '"bin" ;fallback', '""bin;fallback', 'bin"";fallback',
+    'nonexistent"x;fallback', ' "x;fallback', 'C:\\bad"dir;"good";fallback',
+    'bad"x;;fallback', 'bad"x;"bin;semi";fallback', 'bad"x;bad"y;fallback',
     '"b""in";fallback', '"bin;semi";fallback', '"";fallback', ';"bin";fallback', '"bin";"fallback"',
     '" bin"', '" bin" ;bin', ' " bin"', ' " bin";bin', " bin", " bin;bin", "bin ", "bin ;fallback",
     '""', ";", " ", "\tbin", "bin\t", join(cwd, "bin") + " ", '"bin;fallback', '"bin;semi" ;fallback',
@@ -264,6 +266,7 @@ test("isolated fetch respects uploadpack.hideRefs", windows, t => {
   assert.equal(git(work, "for-each-ref", "refs/remotes/"), git(native, "for-each-ref", "refs/remotes/"));
   assert.equal(git(work, "for-each-ref", "refs/remotes/origin/private/", "refs/dswork"), "");
   assert.equal(git(work, "config", "--get-all", "remote.origin.fetch"), "+refs/heads/*:refs/remotes/origin/*");
+  assert.equal(git(work, "remote"), "origin");
 });
 
 for (const hidden of ["refs/heads/main", "refs/heads/"]) {
@@ -359,14 +362,52 @@ test("a submodule gitfile and a long source retain the original commit", windows
   }
 });
 
+test("ordinary tracking and pull remain unambiguous alongside HEAD/wip", windows, t => {
+  const src = repo(t);
+  for (const name of ["HEAD/wip", "feat"]) git(src, "branch", name);
+  const { work } = prepareRun(temp(t), src);
+  const other = prepareRun(temp(t), src).work;
+  git(other, "switch", "feat");
+  assert.equal(git(other, "rev-parse", "--symbolic-full-name", "@{u}"), "refs/remotes/origin/feat");
+  const tip = commit(src);
+  git(work, "pull", "--ff-only", "origin");
+  assert.equal(git(work, "rev-parse", "HEAD"), tip);
+  assert.ok(fs.readFileSync(join(work, ".git", "FETCH_HEAD"), "utf8").includes("\t\t"));
+  git(work, "checkout", "--track", "origin/feat");
+  git(work, "branch", "--set-upstream-to=origin/feat", "main");
+  for (const name of ["main", "feat"]) assert.equal(git(work, "config", `branch.${name}.remote`), "origin");
+});
+
+test("head-foo belongs only to origin and prunes without retaining its commit", windows, t => {
+  const src = repo(t);
+  git(src, "switch", "-c", "head-foo");
+  const tip = commit(src);
+  git(src, "switch", "-c", "HEAD/wip", "main");
+  const { work } = prepareRun(temp(t), src);
+  const other = prepareRun(temp(t), src).work;
+  git(other, "switch", "head-foo");
+  assert.equal(git(other, "rev-parse", "@{u}"), tip);
+  assert.equal(git(work, "for-each-ref", "refs/dswork/origin/head-foo"), "");
+  git(src, "branch", "-D", "head-foo");
+  git(work, "fetch", "--prune", "origin");
+  assert.equal(git(work, "for-each-ref", "refs/remotes/origin/head-foo", "refs/dswork/origin/head-foo"), "");
+  assert.ok(!git(work, "rev-list", "--all").split("\n").includes(tip));
+});
+
 for (const branch of ["HEAD/wip", "head", "Head", "HEAD"]) {
   test(`prune tracks additions and advances after deleting ${branch}`, windows, t => {
     const src = repo(t);
     const ref = "refs/heads/" + branch;
     git(src, "update-ref", ref, "refs/heads/main");
     const { work } = prepareRun(temp(t), src);
-    const specs = git(work, "config", "--get-regexp", "^remote\\..*\\.fetch$").split("\n");
-    for (const spec of specs) assert.match(spec, / (?:\+refs\/heads\/.*\*:.*\*|\^refs\/heads\/.*)$/);
+    assert.equal(git(work, "remote"), "dswork-head\norigin");
+    const pattern = branch.replace(/\/.*$/, "/*");
+    assert.equal(git(work, "config", "--get-all", "remote.dswork-head.fetch"),
+      `+refs/heads/${pattern}:refs/dswork/origin/${pattern}`);
+    const specs = git(work, "config", "--get-all", "remote.origin.fetch").split("\n");
+    assert.equal(specs.shift(), "+refs/heads/*:refs/remotes/origin/*");
+    assert.equal(new Set(specs).size, 32);
+    for (const spec of specs) assert.match(spec, /^\^refs\/heads\/head(?:\/\*)?$/i);
     for (const remote of git(work, "remote").split("\n")) {
       assert.equal(git(work, "remote", "get-url", "--push", remote), "file:////./NUL/ds-worker-copy");
     }
@@ -379,10 +420,12 @@ for (const branch of ["HEAD/wip", "head", "Head", "HEAD"]) {
       assert.equal(git(native, "rev-parse", "--verify", ref), tip);
       assert.equal(git(work, "rev-parse", "--verify", ref), tip);
     }
+    git(work, "remote", "prune", "dswork-head");
     assert.equal(git(work, "for-each-ref", "refs/dswork/origin/" + branch), "");
     const replacement = branch.includes("/") ? "hEaD" : "HeAD/next";
     git(src, "branch", replacement);
     git(work, "fetch", "--prune", "origin");
+    git(work, "fetch", "dswork-head", `+refs/heads/${replacement}:refs/dswork/origin/${replacement}`);
     assert.equal(git(work, "rev-parse", "refs/dswork/origin/" + replacement), tip);
     assert.equal(git(work, "symbolic-ref", "refs/remotes/origin/HEAD"), "refs/remotes/origin/main");
   });
@@ -407,6 +450,12 @@ for (const branch of ["HEAD/hidden", "head/hidden", "Head/hidden", "HEAD/work", 
       assert.doesNotMatch(git(work, "status", "-sb"), /\[gone\]/);
       const next = commit(src);
       if (active) git(src, "update-ref", "refs/heads/main", tip);
+      if (active) {
+        assert.equal(git(work, "config", `branch.${branch}.remote`), "dswork-head");
+        assert.equal(git(work, "rev-parse", "--symbolic-full-name", "@{u}"), "refs/dswork/origin/" + branch);
+        git(work, "fetch");
+        assert.equal(git(work, "rev-parse", "@{u}"), next);
+      }
       git(work, "fetch", "--quiet", "origin");
       git(work, "cat-file", "-e", tip);
       assert.equal(git(work, "rev-parse", "origin/main"), active ? tip : next);

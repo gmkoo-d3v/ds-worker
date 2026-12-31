@@ -451,7 +451,7 @@ export function jqString(value) {
         return value;
     return JSON.stringify(value) ?? "null";
 }
-const windowsPathEntries = (rawPath) => (rawPath.match(/(?:[^;"]|"[^"]*"?)+/g) ?? [])
+const windowsPathEntries = (rawPath) => (rawPath.match(/(?<=^|;)(?:"[^"]*"?[^;]*|[^;]*)/g) ?? [])
     .map(entry => entry.replace(/^"([^"]*)"$/, "$1"))
     .filter(dir => dir !== "" && !dir.includes('"'));
 export function findWindowsExecutable(tool, rawPath, cwd, extensions = [".com", ".exe"]) {
