@@ -1,9 +1,10 @@
+import { overlapPath } from "../platform/path-match.mts";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, readSync, realpathSync } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { IS_WIN32, absent, canonicalPath, envValue, foldPath, openNoFollowSync, resolveHome, withoutWin32Stream } from "../platform/io.mts";
+import { IS_WIN32, absent, canonicalPath, envValue, envValues, openNoFollowSync, resolveHome } from "../platform/io.mts";
 import { MAX_CONFIG_BYTES, parseConfigValue, type ConfigSnapshot, isDirectApiKeyName } from "./config-schema.mts";
 
 export function resolveConfigPath(
@@ -31,14 +32,6 @@ export function trustedConfigPath(): string {
   return home === "" ? "" : join(home, ".config", "ds-worker", "config");
 }
 
-function overlapPath(path: string): string {
-  if (!IS_WIN32) return foldPath(path);
-  const plain = withoutWin32Stream(path)
-    .replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, "\\\\")
-    .replace(/^[\\/]{2}[?.][\\/]/, "");
-  return foldPath(plain.split(/[\\/]/).map(part => part === "." || part === ".." ? part : part.replace(/[. ]+$/, "")).join(sep));
-}
-
 export function pathsOverlap(a: string, b: string): boolean {
   const na = overlapPath(a);
   const nb = overlapPath(b);
@@ -60,7 +53,7 @@ export function pathsOverlap(a: string, b: string): boolean {
 export function overlapsPi(p: string, baseDir?: string, trustedHome?: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const candidates = [resolve(baseDir ?? process.cwd(), p), canonicalPath(p, baseDir)];
   const homes = new Set([realHome(), process.env.HOME, IS_WIN32 ? process.env.USERPROFILE : undefined,
-    trustedHome, envValue(env, "HOME"), IS_WIN32 ? envValue(env, "USERPROFILE") : undefined]);
+    trustedHome, ...envValues(env, "HOME"), ...(IS_WIN32 ? envValues(env, "USERPROFILE") : [])]);
   for (const h of homes) {
     if (!h) continue;
     const piRaw = resolve(h, ".pi");
@@ -224,6 +217,12 @@ export function validateConfigDirAncestors(
   return null;
 }
 
+export function expandTildePath(raw: string, env: NodeJS.ProcessEnv): string {
+  if (raw === "~") return resolveHome(env);
+  if (raw.startsWith("~/") || (IS_WIN32 && raw.startsWith("~\\"))) return join(resolveHome(env), raw.slice(2));
+  return raw;
+}
+
 export function resolveStateDirFromSnapshot(
   snapshot: ConfigSnapshot,
   env: NodeJS.ProcessEnv = process.env,
@@ -232,11 +231,8 @@ export function resolveStateDirFromSnapshot(
   const rawEnv = envValue(env, "DS_STATE_DIR") ?? "";
   const rawFile = snapshot.entries.get("DS_STATE_DIR") ?? "";
   const defaultBase = envValue(env, "XDG_STATE_HOME") || join(home, ".local", "state");
-  const raw = rawEnv !== "" ? rawEnv : (rawFile !== "" ? rawFile : join(defaultBase, "ds-worker"));
-  if (raw === "~") return home;
-  if (raw.startsWith("~/")) return join(home, raw.slice(2));
-  if (IS_WIN32 && raw.startsWith("~\\")) return join(home, raw.slice(2));
-  return raw;
+  if (rawEnv || rawFile) return expandTildePath(rawEnv || rawFile, env);
+  return join(expandTildePath(defaultBase, env), "ds-worker");
 }
 
 const WIN_ACL_CHECK_SCRIPT = [
@@ -299,6 +295,12 @@ function checkDirectKeySecurity(file: string, stat: Stats): string | null {
   return validateConfigDirAncestors(dirname(isAbsolute(file) ? file : `${process.cwd()}/${file}`)) === null ? null : errMsg;
 }
 
+const snapshotStats = new WeakMap<Stats, BigIntStats>();
+
+export function exactSnapshotStat(snapshot: ConfigSnapshot): BigIntStats | undefined {
+  return snapshot.stat ? snapshotStats.get(snapshot.stat) : undefined;
+}
+
 export function readConfigSnapshotFrom(file: string): ConfigSnapshot {
   const entries = new Map<string, string>();
   const presentKeys = new Set<string>();
@@ -320,6 +322,7 @@ export function readConfigSnapshotFrom(file: string): ConfigSnapshot {
   let text: string;
   try {
     stat = fstatSync(fd);
+    snapshotStats.set(stat, fstatSync(fd, { bigint: true }));
     if (!stat.isFile()) {
       return { path: file, exists: true, entries, presentKeys, warnings, stat, hasDirectApiKey: false, error: `config file must be a regular file: ${file}` };
     }

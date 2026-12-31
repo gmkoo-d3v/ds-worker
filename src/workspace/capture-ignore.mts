@@ -87,7 +87,7 @@ function endsWithSeq(parts: string[], seq: string[]): boolean {
 }
 
 export function isFlagged(path: string): boolean {
-  const parts = path.split("/").map((seg) => fold(seg.replace(/[. ]+$/, "")));
+  const parts = path.split(IS_WIN32 ? /[\\/]/ : "/").map((seg) => fold(seg.replace(/[. ]+$/, "")));
   const last = parts[parts.length - 1] ?? "";
   if (FLAGGED_NAMES.has(last) || FLAGGED_NAME_PATTERNS.some((pattern) => pattern.test(last))) return true;
   if (parts.some((part) => part.startsWith(".git") || FLAGGED_DIRS.has(part))) return true;

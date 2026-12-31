@@ -15,7 +15,7 @@ import type { V3Role } from "../config/config.mts";
 import { getConnectStatuses } from "../connect/connect.mts";
 import { FIREWORKS_MODEL_CONTEXTS } from "../http/fireworks-catalog.mts";
 import type { probeModels } from "../http/http-client.mts";
-import { callerDir, foldPath } from "../platform/io.mts";
+import { callerDir, envValue, foldPath } from "../platform/io.mts";
 import { SETUP_PRESETS } from "../setup/setup.mts";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -143,7 +143,7 @@ export function buildState(
   const detectedEnvVars: Record<string, boolean> = {};
   for (const preset of SETUP_PRESETS) {
     for (const v of preset.envVars ?? []) {
-      detectedEnvVars[v] = (env[v] ?? "") !== "";
+      detectedEnvVars[v] = (envValue(env, v) ?? "") !== "";
     }
   }
   const get = (k: string): string => snap.entries.get(k) ?? "";

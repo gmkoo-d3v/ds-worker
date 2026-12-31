@@ -1,8 +1,13 @@
+import { unsafeGitPathSegment } from "../platform/path-match.mjs";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, realpathSync, rmdirSync, statSync, symlinkSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { IS_WIN32, foldPath, openNoFollowSync } from "../platform/io.mjs";
 import { READ_CHUNK_BYTES } from "./apply-common.mjs";
+export function checkApplySegments(parts) {
+    if (parts.some(unsafeGitPathSegment))
+        throw new Error("unsafe apply path segment");
+}
 export class ApplyGuard {
     rootReal;
     rootPin;
@@ -43,6 +48,7 @@ export class ApplyGuard {
         }
     }
     verifyChain(parts, expectedDirPin) {
+        checkApplySegments(parts);
         this.verifyRootPin();
         let dir = this.rootReal;
         for (let i = 0; i < parts.length; i += 1) {
@@ -83,6 +89,7 @@ export class ApplyGuard {
     }
     pinExistingAncestors(relPath) {
         const parts = relPath.split("/").slice(0, -1);
+        checkApplySegments(parts);
         let dir = this.rootReal;
         for (let i = 0; i < parts.length; i += 1) {
             dir = join(dir, parts[i]);
@@ -247,6 +254,7 @@ export class ApplyGuard {
     }
     withPinnedDir(relPath, create, written, fn) {
         const segs = relPath.split("/");
+        checkApplySegments(segs);
         const leaf = segs[segs.length - 1] ?? "";
         const parts = segs.slice(0, -1);
         const origCwd = process.cwd();

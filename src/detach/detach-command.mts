@@ -1,3 +1,4 @@
+import { envValues } from "../platform/io.mts";
 import { maskFlag } from "../platform/guards.mts";
 import { buildRedactor, collectSecretValues } from "../config/config.mts";
 import type { ConfigSnapshot } from "../config/config.mts";
@@ -47,8 +48,7 @@ export function buildSubcommandRedactor(
 ): (s: string) => string {
   const extra: string[] = [];
   if (meta?.api_key_env && SAFE_ENV_NAME_RE.test(meta.api_key_env)) {
-    const val = Object.hasOwn(env, meta.api_key_env) ? env[meta.api_key_env] : undefined;
-    if (typeof val === "string" && val !== "") extra.push(val);
+    extra.push(...envValues(env, meta.api_key_env));
   }
   return buildRedactor(collectSecretValues(snapshot, env, extra));
 }

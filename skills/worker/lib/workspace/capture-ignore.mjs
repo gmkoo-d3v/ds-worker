@@ -82,7 +82,7 @@ function endsWithSeq(parts, seq) {
     return parts.length >= seq.length && seq.every((s, i) => parts[parts.length - seq.length + i] === s);
 }
 export function isFlagged(path) {
-    const parts = path.split("/").map((seg) => fold(seg.replace(/[. ]+$/, "")));
+    const parts = path.split(IS_WIN32 ? /[\\/]/ : "/").map((seg) => fold(seg.replace(/[. ]+$/, "")));
     const last = parts[parts.length - 1] ?? "";
     if (FLAGGED_NAMES.has(last) || FLAGGED_NAME_PATTERNS.some((pattern) => pattern.test(last)))
         return true;

@@ -18,7 +18,7 @@ import {
 import { join } from "node:path";
 import { IS_WIN32, foldPath, openNoFollowSync } from "../platform/io.mts";
 import type { Change } from "./apply-preflight.mts";
-import { type DirPin, type ApplyGuard, sameNode, verifyLeafBefore } from "./apply-guard.mts";
+import { type DirPin, type ApplyGuard, checkApplySegments, sameNode, verifyLeafBefore } from "./apply-guard.mts";
 import { restoreRescueLeaf, archiveOrUnlinkRescue, moveLeafToRescue } from "./apply-rescue.mts";
 
 function cleanupTempSafe(tempTarget: string, tempPin: DirPin | null, guard: ApplyGuard, parts: readonly string[], dirPin: DirPin): void {
@@ -117,6 +117,7 @@ export function put(
     const useAbs = isRoot || noChdir;
     const tempTarget = useAbs ? join(dir, tempLeaf) : tempLeaf;
     const rescueTarget = useAbs ? join(dir, rescueLeaf) : rescueLeaf;
+    checkApplySegments([leaf]);
     const finalTarget = useAbs ? join(dir, leaf) : leaf;
     let tempPin: DirPin | null = null;
     try {
@@ -255,6 +256,7 @@ export function remove(
     const rescueLeaf = `.ds-worker-rescue-${randomBytes(8).toString("hex")}`;
     const useAbs = isRoot || noChdir;
     const rescueTarget = useAbs ? join(dir, rescueLeaf) : rescueLeaf;
+    checkApplySegments([leaf]);
     const finalTarget = useAbs ? join(dir, leaf) : leaf;
     guard.verifyChain(parts, dirPin);
     const { existingStat } = verifyLeafBefore(finalTarget, change.path, before, hash, "delete");

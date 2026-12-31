@@ -1,3 +1,4 @@
+import { envValues } from "../platform/io.mjs";
 import { maskFlag } from "../platform/guards.mjs";
 import { buildRedactor, collectSecretValues } from "../config/config.mjs";
 import { SAFE_ENV_NAME_RE } from "./detach-meta.mjs";
@@ -34,9 +35,7 @@ export function parseRunArgs(command, args, ctx) {
 export function buildSubcommandRedactor(snapshot, env, meta) {
     const extra = [];
     if (meta?.api_key_env && SAFE_ENV_NAME_RE.test(meta.api_key_env)) {
-        const val = Object.hasOwn(env, meta.api_key_env) ? env[meta.api_key_env] : undefined;
-        if (typeof val === "string" && val !== "")
-            extra.push(val);
+        extra.push(...envValues(env, meta.api_key_env));
     }
     return buildRedactor(collectSecretValues(snapshot, env, extra));
 }

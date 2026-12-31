@@ -5,7 +5,7 @@ import { dirname } from "node:path";
 import { V3_ROLES, canonicalPath, maskApiKeyEnvName, readConfigSnapshot, trustedConfigPath, validateConfigDirAncestors, } from "../config/config.mjs";
 import { getConnectStatuses } from "../connect/connect.mjs";
 import { FIREWORKS_MODEL_CONTEXTS } from "../http/fireworks-catalog.mjs";
-import { callerDir, foldPath } from "../platform/io.mjs";
+import { callerDir, envValue, foldPath } from "../platform/io.mjs";
 import { SETUP_PRESETS } from "../setup/setup.mjs";
 const MAX_BODY_BYTES = 64 * 1024;
 export const MAX_CONCURRENT_PROBES = 2;
@@ -99,7 +99,7 @@ export function buildState(targetConfig, home, xdgConfigHome, skillDir, env) {
     const detectedEnvVars = {};
     for (const preset of SETUP_PRESETS) {
         for (const v of preset.envVars ?? []) {
-            detectedEnvVars[v] = (env[v] ?? "") !== "";
+            detectedEnvVars[v] = (envValue(env, v) ?? "") !== "";
         }
     }
     const get = (k) => snap.entries.get(k) ?? "";

@@ -1,3 +1,4 @@
+import { envValue } from "../platform/io.mjs";
 export const MAX_CONFIG_BYTES = 1024 * 1024;
 export const V3_ROLES = ["explorer", "reviewer", "worker", "critic", "direct"];
 export const EFFORT_LEVELS = ["none", "low", "medium", "high", "max"];
@@ -170,9 +171,7 @@ export function parseAllowDotenv(raw, sourceLabel = "DS_ALLOW_DOTENV") {
     throw new ConfigError(`${sourceLabel} must be 1|true|yes|on|0|false|no|off`);
 }
 export function resolveAllowDotenv(snapshot, cliAllowDotenv, env = process.env) {
-    const envRaw = Object.hasOwn(env, "DS_ALLOW_DOTENV") && env.DS_ALLOW_DOTENV !== undefined
-        ? env.DS_ALLOW_DOTENV
-        : "";
+    const envRaw = envValue(env, "DS_ALLOW_DOTENV") ?? "";
     const cfgRaw = snapshot.entries.get("DS_ALLOW_DOTENV") ?? "";
     const effectiveRaw = envRaw !== "" ? envRaw : cfgRaw;
     const parsed = parseAllowDotenv(effectiveRaw, "DS_ALLOW_DOTENV");

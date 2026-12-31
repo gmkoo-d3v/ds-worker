@@ -1,3 +1,4 @@
+import { IS_WIN32, envValue, envValues } from "../platform/io.mjs";
 import { API_KEY_ENV_NAME_RE, CTRL_RE, ConfigError, isDirectApiKeyName, } from "./config-schema.mjs";
 const SECRET_ENV_PREFIX_RE = /^(?:fw_|sk_|gh[pousr]_|github_pat_|hf_|gsk_|AIza|(?:pk|rk)_(?:live|test)_|npm_)./;
 const SECRET_NON_IDENT_PREFIX_RE = /^(?:sk-|xox[baprs]-|glpat-|pypi-|ya29\.|bearer\s)/i;
@@ -13,7 +14,7 @@ export function isSecretLikeEnvName(name, env) {
         return true;
     if (AWS_KEY_ID_RE.test(name))
         return true;
-    if (env !== undefined && Object.hasOwn(env, name) && typeof env[name] === "string" && env[name] !== "") {
+    if (env !== undefined && envValue(env, name)) {
         return false;
     }
     const us = name.indexOf("_");
@@ -154,26 +155,20 @@ export function collectSecretValues(snapshot, env = process.env, extraSecrets = 
         if (!API_KEY_ENV_NAME_RE.test(varName) || isSecretLikeEnvName(varName, env)) {
             add(varName);
         }
-        if (API_KEY_ENV_NAME_RE.test(varName) && Object.hasOwn(env, varName) && typeof env[varName] === "string") {
-            add(env[varName]);
-        }
+        if (API_KEY_ENV_NAME_RE.test(varName))
+            envValues(env, varName).forEach(add);
     };
-    for (const [k, v] of snapshot.entries) {
-        if (isDirectApiKeyName(k))
-            add(v);
-        if (k === "DS_API_KEY_ENV" || /^DS_[A-Z]+_API_KEY_ENV$/.test(k)) {
-            addEnvVar(v);
-        }
-    }
-    for (const k of Object.keys(env)) {
-        const v = env[k];
-        if (v === undefined || v === "")
-            continue;
-        if (isDirectApiKeyName(k))
-            add(v);
-        if (k === "DS_API_KEY_ENV" || /^DS_[A-Z]+_API_KEY_ENV$/.test(k)) {
-            addEnvVar(v);
-        }
+    const collect = (key, value) => {
+        if (isDirectApiKeyName(key))
+            add(value);
+        if (/^DS_(?:[A-Z]+_)?API_KEY_ENV$/.test(key))
+            addEnvVar(value);
+    };
+    for (const [key, value] of snapshot.entries)
+        collect(key, value);
+    for (const [key, value] of Object.entries(env)) {
+        if (value)
+            collect(IS_WIN32 ? key.toUpperCase() : key, value);
     }
     for (const s of extraSecrets)
         add(s);

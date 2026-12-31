@@ -1,3 +1,4 @@
+import { expandTildePath } from "../config/config-paths.mts";
 import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSegment, type GitSegmentOptions } from "../platform/path-match.mts";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
@@ -9,23 +10,18 @@ import {
   realHome,
   resolveStateDirFromSnapshot,
 } from "../config/config.mts";
-import { IS_WIN32, envValue, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mts";
+import { IS_WIN32, envValues, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mts";
 import { writerRefusal } from "../workspace/isolated-copy.mts";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mts";
 
 export const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-export function expandTildePath(raw: string, env: NodeJS.ProcessEnv): string {
-  const home = resolveHome(env) || realHome();
-  if (raw === "~") return home;
-  if (raw.startsWith("~/") || (IS_WIN32 && raw.startsWith("~\\"))) return join(home, raw.slice(2));
-  return raw;
-}
+export { expandTildePath };
 
 function validationHomes(env: NodeJS.ProcessEnv): Set<string> {
   return new Set([
-    realHome(), resolveHome(env), resolveHome(process.env), envValue(env, "HOME"), process.env.HOME,
-    IS_WIN32 ? envValue(env, "USERPROFILE") : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
+    realHome(), resolveHome(env), resolveHome(process.env), ...envValues(env, "HOME"), process.env.HOME,
+    ...(IS_WIN32 ? envValues(env, "USERPROFILE") : []), IS_WIN32 ? process.env.USERPROFILE : undefined,
   ].filter((home): home is string => Boolean(home)));
 }
 
@@ -43,8 +39,8 @@ export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serv
       add(join(h, sub));
     }
   }
-  const xdg = envValue(env, "XDG_CONFIG_HOME");
-  if (typeof xdg === "string" && xdg !== "") {
+  for (const xdg of envValues(env, "XDG_CONFIG_HOME")) {
+    if (!xdg) continue;
     add(join(xdg, "ds-worker"));
     add(join(xdg, "opencode"));
   }
@@ -55,8 +51,7 @@ export function collectDeniedRoots(cfgPath: string, env: NodeJS.ProcessEnv, serv
   const cfgCanDir = dirname(canonicalPath(cfgPath, serverCwd));
   if (fold(basename(cfgCanDir)) === "ds-worker") add(cfgCanDir);
 
-  const state = envValue(env, "DS_STATE_DIR");
-  if (state) add(expandTildePath(state, env));
+  for (const state of envValues(env, "DS_STATE_DIR")) add(expandTildePath(state, env));
   const snapshot = readConfigSnapshot(cfgPath);
   const cfgStateRaw = snapshot.entries.get("DS_STATE_DIR") ?? "";
   if (cfgStateRaw !== "") {

@@ -1,23 +1,17 @@
+import { expandTildePath } from "../config/config-paths.mjs";
 import { stripDataVolumePrefix, isSameOrInsidePath, hasGitSegment as matchGitSegment } from "../platform/path-match.mjs";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { canonicalPath, overlapsPi, pathsOverlap, readConfigSnapshot, realHome, resolveStateDirFromSnapshot, } from "../config/config.mjs";
-import { IS_WIN32, envValue, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mjs";
+import { IS_WIN32, envValues, hasWin32Stream, fold, foldPath, insideFolder, resolveHome, stripTrailingSep } from "../platform/io.mjs";
 import { writerRefusal } from "../workspace/isolated-copy.mjs";
 import { SYSTEM_DENY_ROOTS, USER_SECRET_SUBPATHS } from "../sandbox/sandbox.mjs";
 export const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
-export function expandTildePath(raw, env) {
-    const home = resolveHome(env) || realHome();
-    if (raw === "~")
-        return home;
-    if (raw.startsWith("~/") || (IS_WIN32 && raw.startsWith("~\\")))
-        return join(home, raw.slice(2));
-    return raw;
-}
+export { expandTildePath };
 function validationHomes(env) {
     return new Set([
-        realHome(), resolveHome(env), resolveHome(process.env), envValue(env, "HOME"), process.env.HOME,
-        IS_WIN32 ? envValue(env, "USERPROFILE") : undefined, IS_WIN32 ? process.env.USERPROFILE : undefined,
+        realHome(), resolveHome(env), resolveHome(process.env), ...envValues(env, "HOME"), process.env.HOME,
+        ...(IS_WIN32 ? envValues(env, "USERPROFILE") : []), IS_WIN32 ? process.env.USERPROFILE : undefined,
     ].filter((home) => Boolean(home)));
 }
 export function collectDeniedRoots(cfgPath, env, serverCwd) {
@@ -34,8 +28,9 @@ export function collectDeniedRoots(cfgPath, env, serverCwd) {
             add(join(h, sub));
         }
     }
-    const xdg = envValue(env, "XDG_CONFIG_HOME");
-    if (typeof xdg === "string" && xdg !== "") {
+    for (const xdg of envValues(env, "XDG_CONFIG_HOME")) {
+        if (!xdg)
+            continue;
         add(join(xdg, "ds-worker"));
         add(join(xdg, "opencode"));
     }
@@ -46,8 +41,7 @@ export function collectDeniedRoots(cfgPath, env, serverCwd) {
     const cfgCanDir = dirname(canonicalPath(cfgPath, serverCwd));
     if (fold(basename(cfgCanDir)) === "ds-worker")
         add(cfgCanDir);
-    const state = envValue(env, "DS_STATE_DIR");
-    if (state)
+    for (const state of envValues(env, "DS_STATE_DIR"))
         add(expandTildePath(state, env));
     const snapshot = readConfigSnapshot(cfgPath);
     const cfgStateRaw = snapshot.entries.get("DS_STATE_DIR") ?? "";

@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { parse, sep } from "node:path";
-import { IS_WIN32, canonicalPath, fold, foldPath, stripTrailingSep } from "./io.mts";
+import { IS_WIN32, canonicalPath, fold, foldPath, isInvalidWin32Segment, stripTrailingSep, withoutWin32Stream } from "./io.mts";
 
 export function toWin32LongPath(p: string): string {
   if (!IS_WIN32 || p.length < 240 || p.startsWith("\\\\?\\")) return p;
@@ -21,16 +21,29 @@ export function stripDataVolumePrefix(
   return (matches && pathStr.length === prefix.length) || !pathStr ? "/" : pathStr;
 }
 
+export function overlapPath(path: string): string {
+  if (!IS_WIN32) return foldPath(path);
+  const plain = withoutWin32Stream(path)
+    .replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, "\\\\")
+    .replace(/^[\\/]{2}[?.][\\/]/, "");
+  return foldPath(plain.split(/[\\/]/).map(part => part === "." || part === ".." ? part : part.replace(/[. ]+$/, "")).join(sep));
+}
+
 export function isSameOrInsidePath(
   child: string,
   parent: string,
   opts: { stripTrailing?: boolean; checkWinRoot?: boolean; rejectEmpty?: boolean } = {},
 ): boolean {
-  const c = foldPath(opts.stripTrailing === false ? child : stripTrailingSep(child));
-  const p = foldPath(opts.stripTrailing === false ? parent : stripTrailingSep(parent));
+  const c = overlapPath(opts.stripTrailing === false ? child : stripTrailingSep(child));
+  const p = overlapPath(opts.stripTrailing === false ? parent : stripTrailingSep(parent));
   if (opts.rejectEmpty !== false && (c === "" || p === "")) return false;
-  if (opts.checkWinRoot === false ? p === sep : parse(p).root === p) return c.startsWith(p);
+  if (opts.checkWinRoot === false ? p === sep : parse(p).root === p && p.endsWith(sep)) return c.startsWith(p);
   return c === p || c.startsWith(`${p}${sep}`);
+}
+
+export function unsafeGitPathSegment(part: string): boolean {
+  return !part || part === "." || part === ".." || part.includes("/") || part.includes("\0")
+    || (IS_WIN32 && (part.includes("\\") || isInvalidWin32Segment(part)));
 }
 
 export interface GitSegmentOptions {

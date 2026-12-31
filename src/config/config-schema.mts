@@ -1,3 +1,4 @@
+import { envValue } from "../platform/io.mts";
 import type { Stats } from "node:fs";
 
 export const MAX_CONFIG_BYTES = 1024 * 1024;
@@ -199,9 +200,7 @@ export function resolveAllowDotenv(
   cliAllowDotenv: boolean,
   env: NodeJS.ProcessEnv = process.env,
 ): AllowDotenvPolicy {
-  const envRaw = Object.hasOwn(env, "DS_ALLOW_DOTENV") && env.DS_ALLOW_DOTENV !== undefined
-    ? env.DS_ALLOW_DOTENV
-    : "";
+  const envRaw = envValue(env, "DS_ALLOW_DOTENV") ?? "";
   const cfgRaw = snapshot.entries.get("DS_ALLOW_DOTENV") ?? "";
   const effectiveRaw = envRaw !== "" ? envRaw : cfgRaw;
   const parsed = parseAllowDotenv(effectiveRaw, "DS_ALLOW_DOTENV");

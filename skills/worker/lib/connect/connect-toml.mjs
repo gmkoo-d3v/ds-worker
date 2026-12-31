@@ -77,14 +77,14 @@ function collectMcpEnvVars(cfgPath, env) {
         }
     }
     for (const key of apiKeyEnvKeys) {
-        const raw = env[key];
+        const raw = envValue(env, key);
         if (typeof raw === "string")
             add(raw.trim());
     }
     add("DS_API_KEY");
     for (const role of V3_ROLES) {
         const key = `DS_${role.toUpperCase()}_API_KEY`;
-        if (Object.hasOwn(env, key) && typeof env[key] === "string" && env[key] !== "") {
+        if (envValue(env, key)) {
             add(key);
         }
     }

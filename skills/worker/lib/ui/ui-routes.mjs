@@ -1,3 +1,4 @@
+import { envValue } from "../platform/io.mjs";
 import { buildRedactor, collectSecretValues, isSecretLikeEnvName, normalizeEndpointForBinding, parseAllowDotenv, readConfigSnapshot, } from "../config/config.mjs";
 import { CONNECT_TOOLS, applyConnectAction } from "../connect/connect.mjs";
 import { updateConfigFileAtomic } from "../setup/setup.mjs";
@@ -25,7 +26,7 @@ export async function handleProbeRoute(ctx, res, body) {
                 sendJson(res, 400, { error: "invalid or secret-like apiKeyEnv variable name" });
                 return;
             }
-            apiKey = Object.hasOwn(env, apiKeyEnv) && typeof env[apiKeyEnv] === "string" ? env[apiKeyEnv] : "";
+            apiKey = envValue(env, apiKeyEnv) ?? "";
         }
         else if (useStoredKey) {
             const snap = readConfigSnapshot(targetConfig);
@@ -60,7 +61,7 @@ export async function handleProbeRoute(ctx, res, body) {
                 if (sameOrigin) {
                     const baseEnv = snap.entries.get("DS_API_KEY_ENV") ?? "";
                     if (baseEnv !== "" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(baseEnv) && !isSecretLikeEnvName(baseEnv, env)) {
-                        apiKey = Object.hasOwn(env, baseEnv) && typeof env[baseEnv] === "string" ? env[baseEnv] : "";
+                        apiKey = envValue(env, baseEnv) ?? "";
                     }
                     else {
                         apiKey = snap.entries.get("DS_API_KEY") ?? "";

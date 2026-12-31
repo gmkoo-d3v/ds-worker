@@ -1,18 +1,18 @@
 import { maskFlag, isPlainObject } from "../platform/guards.mts";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { isAbsolute, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
   buildRedactor,
   collectSecretValues,
   configPath as defaultConfigPath,
   overlapsPi,
   readConfigSnapshot,
-  realHome,
+  resolveConfigPath,
   resolveStateDirFromSnapshot,
 } from "../config/config.mts";
 import { MAX_LINE_BYTES, decodeBoundedBuffer } from "./mcp-protocol.mts";
-import { IS_WIN32, callerDir, resolveHome } from "../platform/io.mts";
+import { IS_WIN32, callerDir, envValue, envValues } from "../platform/io.mts";
 import { launchWin32Job, type Win32Job } from "../platform/win32-job.mts";
 import { CTRL_CHAR_RE, expandTildePath } from "./mcp-validation.mts";
 
@@ -96,24 +96,6 @@ export function requestIdKey(id: JsonRpcRequestId): string {
   return `${typeof id}:${String(id)}`;
 }
 
-function resolveEffectiveConfigPath(
-  explicitConfig: string | undefined,
-  env: NodeJS.ProcessEnv,
-  cwd: string,
-): string {
-  if (explicitConfig !== undefined && explicitConfig !== "") {
-    return resolve(cwd, explicitConfig);
-  }
-  if (typeof env.DS_CONFIG === "string" && env.DS_CONFIG !== "") {
-    return resolve(cwd, env.DS_CONFIG);
-  }
-  const home = resolveHome(env) || realHome();
-  const xdg = typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME !== ""
-    ? env.XDG_CONFIG_HOME
-    : (home !== "" ? join(home, ".config") : "");
-  return resolve(cwd, xdg !== "" ? join(xdg, "ds-worker", "config") : defaultConfigPath);
-}
-
 export function buildMcpRedactor(cfgPath: string, env: NodeJS.ProcessEnv): (text: string) => string {
   const snapshot = readConfigSnapshot(cfgPath);
   const extraEnvSecrets: string[] = [];
@@ -164,13 +146,16 @@ export function resolveMcpStartupConfig(argv: string[], opts: McpServerOptions, 
   const stdout = opts.stdout ?? process.stdout;
   const stderr = opts.stderr ?? process.stderr;
   const serverCwd = resolve(opts.cwd ?? callerDir());
-  const baseEnv: NodeJS.ProcessEnv = { ...(opts.env ?? process.env) };
+  const validationEnv = { ...(opts.env ?? process.env) };
+  const baseEnv = { ...validationEnv };
   if (IS_WIN32) {
+    const names = new Set(["HOME", "USERPROFILE", "DS_CONFIG", "DS_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CDPATH"]);
     for (const key of Object.keys(baseEnv)) {
-      const upper = key.toUpperCase();
-      if (key === upper || !["HOME", "USERPROFILE", "DS_CONFIG", "DS_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"].includes(upper)) continue;
-      baseEnv[upper] ??= baseEnv[key];
-      delete baseEnv[key];
+      if (names.has(key.toUpperCase())) delete baseEnv[key];
+    }
+    for (const key of names) {
+      const value = envValue(validationEnv, key);
+      if (value !== undefined) baseEnv[key] = value;
     }
   }
   delete baseEnv.CDPATH;
@@ -189,7 +174,7 @@ export function resolveMcpStartupConfig(argv: string[], opts: McpServerOptions, 
         stderr.write("ds-worker mcp: missing or invalid value for --config\n");
         return 2;
       }
-      if (overlapsPi(val, serverCwd, undefined, baseEnv)) {
+      if (overlapsPi(val, serverCwd, undefined, validationEnv)) {
         stderr.write(`ds-worker mcp: --config (${val}) overlaps ~/.pi\n`);
         return 2;
       }
@@ -200,63 +185,33 @@ export function resolveMcpStartupConfig(argv: string[], opts: McpServerOptions, 
     return 2;
   }
 
-  if (typeof baseEnv.DS_CONFIG === "string" && baseEnv.DS_CONFIG !== "" && overlapsPi(baseEnv.DS_CONFIG, serverCwd, undefined, baseEnv)) {
-    stderr.write(`ds-worker mcp: DS_CONFIG (${baseEnv.DS_CONFIG}) overlaps ~/.pi\n`);
-    return 2;
+  for (const key of ["DS_CONFIG", "DS_STATE_DIR"]) {
+    for (const value of envValues(validationEnv, key)) {
+      if (value && overlapsPi(value, serverCwd, undefined, validationEnv)) {
+        stderr.write(`ds-worker mcp: ${key} (${value}) overlaps ~/.pi\n`);
+        return 2;
+      }
+    }
   }
-  if (typeof baseEnv.DS_STATE_DIR === "string" && baseEnv.DS_STATE_DIR !== "" && overlapsPi(baseEnv.DS_STATE_DIR, serverCwd, undefined, baseEnv)) {
-    stderr.write(`ds-worker mcp: DS_STATE_DIR (${baseEnv.DS_STATE_DIR}) overlaps ~/.pi\n`);
-    return 2;
-  }
-
-  if (
-    typeof baseEnv.XDG_CONFIG_HOME === "string"
-    && baseEnv.XDG_CONFIG_HOME !== ""
-    && !isAbsolute(baseEnv.XDG_CONFIG_HOME)
-  ) {
-    baseEnv.XDG_CONFIG_HOME = resolve(serverCwd, baseEnv.XDG_CONFIG_HOME);
-  }
-  if (
-    typeof baseEnv.XDG_STATE_HOME === "string"
-    && baseEnv.XDG_STATE_HOME !== ""
-    && !isAbsolute(baseEnv.XDG_STATE_HOME)
-    && baseEnv.XDG_STATE_HOME !== "~"
-    && !baseEnv.XDG_STATE_HOME.startsWith("~/")
-  ) {
-    baseEnv.XDG_STATE_HOME = resolve(serverCwd, baseEnv.XDG_STATE_HOME);
-  }
-
-  const cfgPath = resolveEffectiveConfigPath(explicitConfig, baseEnv, serverCwd);
-  if (overlapsPi(cfgPath, serverCwd, undefined, baseEnv)) {
+  if (baseEnv.XDG_CONFIG_HOME) baseEnv.XDG_CONFIG_HOME = resolve(serverCwd, baseEnv.XDG_CONFIG_HOME);
+  if (baseEnv.XDG_STATE_HOME) baseEnv.XDG_STATE_HOME = resolve(serverCwd, expandTildePath(baseEnv.XDG_STATE_HOME, baseEnv));
+  const cfgPath = resolve(serverCwd, explicitConfig || resolveConfigPath(baseEnv));
+  if (overlapsPi(cfgPath, serverCwd, undefined, validationEnv)) {
     stderr.write(`ds-worker mcp: config path (${cfgPath}) overlaps ~/.pi\n`);
     return 2;
   }
   baseEnv.DS_CONFIG = cfgPath;
 
-  const envHasExplicitStateDir = typeof baseEnv.DS_STATE_DIR === "string" && baseEnv.DS_STATE_DIR !== "";
-  if (envHasExplicitStateDir) {
-    const expandedEnvState = expandTildePath(baseEnv.DS_STATE_DIR!, baseEnv);
-    const resolvedEnvState = resolve(serverCwd, expandedEnvState);
-    if (
-      overlapsPi(expandedEnvState, serverCwd, undefined, baseEnv)
-      || overlapsPi(resolvedEnvState, serverCwd, undefined, baseEnv)
-    ) {
-      stderr.write(`ds-worker mcp: DS_STATE_DIR (${baseEnv.DS_STATE_DIR}) overlaps ~/.pi\n`);
-      return 2;
-    }
-    baseEnv.DS_STATE_DIR = resolvedEnvState;
-  } else {
-    const startupSnapshot = readConfigSnapshot(cfgPath);
-    const rawResolvedState = resolveStateDirFromSnapshot(startupSnapshot, baseEnv);
-    const resolvedState = rawResolvedState !== "" ? resolve(serverCwd, rawResolvedState) : "";
-    if (
-      rawResolvedState !== ""
-      && (overlapsPi(rawResolvedState, serverCwd, undefined, baseEnv) || overlapsPi(resolvedState, serverCwd, undefined, baseEnv))
-    ) {
-      stderr.write(`ds-worker mcp: DS_STATE_DIR (${rawResolvedState}) overlaps ~/.pi\n`);
-      return 2;
-    }
+  const envHasExplicitStateDir = Boolean(baseEnv.DS_STATE_DIR);
+  const rawState = baseEnv.DS_STATE_DIR
+    ? expandTildePath(baseEnv.DS_STATE_DIR, baseEnv)
+    : resolveStateDirFromSnapshot(readConfigSnapshot(cfgPath), baseEnv);
+  const resolvedState = resolve(serverCwd, rawState);
+  if (overlapsPi(rawState, serverCwd, undefined, validationEnv) || overlapsPi(resolvedState, serverCwd, undefined, validationEnv)) {
+    stderr.write(`ds-worker mcp: DS_STATE_DIR (${rawState}) overlaps ~/.pi\n`);
+    return 2;
   }
+  if (envHasExplicitStateDir) baseEnv.DS_STATE_DIR = resolvedState;
 
   const dsWorkerScript = opts.dsWorkerScript ?? defaultDsWorkerScript;
   const maxLineBytes = opts.maxLineBytes ?? MAX_LINE_BYTES;
@@ -268,7 +223,7 @@ export function resolveMcpStartupConfig(argv: string[], opts: McpServerOptions, 
   const installSignalHandlers = opts.installSignalHandlers ?? (opts.stdin === undefined && opts.stdout === undefined);
 
   return {
-    stdin, stdout, serverCwd, baseEnv, cfgPath, envHasExplicitStateDir, dsWorkerScript,
+    stdin, stdout, serverCwd, baseEnv, validationEnv, cfgPath, envHasExplicitStateDir, dsWorkerScript,
     maxLineBytes, maxChildStdoutBytes, maxChildStderrBytes, progressIntervalMs,
     childKillGraceMs, shutdownFlushTimeoutMs, installSignalHandlers,
   };

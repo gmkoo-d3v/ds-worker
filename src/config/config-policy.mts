@@ -1,9 +1,9 @@
 import { lstatSync } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { IS_WIN32, canonicalPath, foldPath } from "../platform/io.mts";
 import type { VerifyNetworkMode, ConfigSnapshot } from "./config-schema.mts";
-import { realHome, trustedConfigPath, pathsOverlap, overlapsPi, readConfigSnapshotFrom } from "./config-paths.mts";
+import { exactSnapshotStat, realHome, trustedConfigPath, pathsOverlap, overlapsPi, readConfigSnapshotFrom } from "./config-paths.mts";
 
 export type SandboxPolicy = {
   value: string;
@@ -35,11 +35,11 @@ function checkTrustedAncestors(file: string, home: string, uid: number | undefin
   }
 }
 
-function trustedSnapshot(path: string, ls: Stats | undefined, active?: ConfigSnapshot): ConfigSnapshot {
-  const stat = active?.stat;
-  if (ls && stat && ls.dev === stat.dev && ls.ino === stat.ino && ls.uid === stat.uid
-    && ls.mode === stat.mode && ls.size === stat.size && ls.mtimeMs === stat.mtimeMs
-    && ls.ctimeMs === stat.ctimeMs) return active;
+function trustedSnapshot(path: string, ls: BigIntStats | undefined, active?: ConfigSnapshot): ConfigSnapshot {
+  const stat = active && exactSnapshotStat(active);
+  if (active && ls && stat && ls.dev === stat.dev && ls.ino === stat.ino && ls.uid === stat.uid
+    && ls.mode === stat.mode && ls.size === stat.size && ls.mtimeNs === stat.mtimeNs
+    && ls.ctimeNs === stat.ctimeNs) return active;
   return readConfigSnapshotFrom(path);
 }
 
@@ -78,9 +78,9 @@ export function sandboxPolicyFor(activeConfigPath: string, stateDir?: string, ac
     }
   }
   if (trustedPath !== "") {
-    let ls: Stats | undefined;
+    let ls: BigIntStats | undefined;
     try {
-      ls = lstatSync(trustedPath, { throwIfNoEntry: false });
+      ls = lstatSync(trustedPath, { bigint: true, throwIfNoEntry: false });
     } catch {
       ls = undefined;
     }
@@ -177,9 +177,9 @@ export function evaluateVerifyNetworkPolicy(opts: VerifyNetworkPolicyOptions): V
     }
   }
   if (trustedPath !== "") {
-    let ls: Stats | undefined;
+    let ls: BigIntStats | undefined;
     try {
-      ls = lstatSync(trustedPath, { throwIfNoEntry: false });
+      ls = lstatSync(trustedPath, { bigint: true, throwIfNoEntry: false });
     } catch {
       ls = undefined;
     }

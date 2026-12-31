@@ -1,3 +1,4 @@
+import { unsafeGitPathSegment } from "../platform/path-match.mts";
 import {
   type BigIntStats,
   closeSync,
@@ -19,6 +20,10 @@ import { join, sep } from "node:path";
 import { IS_WIN32, foldPath, openNoFollowSync } from "../platform/io.mts";
 import { READ_CHUNK_BYTES } from "./apply-common.mts";
 import type { Side } from "./apply-preflight.mts";
+
+export function checkApplySegments(parts: readonly string[]): void {
+  if (parts.some(unsafeGitPathSegment)) throw new Error("unsafe apply path segment");
+}
 
 export type DirPin = { dev: bigint; ino: bigint };
 
@@ -68,6 +73,7 @@ export class ApplyGuard {
   }
 
   verifyChain(parts: readonly string[], expectedDirPin?: DirPin): string {
+    checkApplySegments(parts);
     this.verifyRootPin();
     let dir = this.rootReal;
     for (let i = 0; i < parts.length; i += 1) {
@@ -109,6 +115,7 @@ export class ApplyGuard {
 
   pinExistingAncestors(relPath: string): void {
     const parts = relPath.split("/").slice(0, -1);
+    checkApplySegments(parts);
     let dir = this.rootReal;
     for (let i = 0; i < parts.length; i += 1) {
       dir = join(dir, parts[i]!);
@@ -277,6 +284,7 @@ export class ApplyGuard {
     fn: (ctx: { dir: string; parts: string[]; dirPin: DirPin; leaf: string; isRoot: boolean; noChdir: boolean }) => T,
   ): T | null {
     const segs = relPath.split("/");
+    checkApplySegments(segs);
     const leaf = segs[segs.length - 1] ?? "";
     const parts = segs.slice(0, -1);
     const origCwd = process.cwd();

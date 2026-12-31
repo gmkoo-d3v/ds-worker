@@ -1,3 +1,4 @@
+import { hasGitSegment, unsafeGitPathSegment } from "../platform/path-match.mjs";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, readlinkSync, readSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -31,10 +32,10 @@ function changes(gitDir, base, work) {
     return out;
 }
 function unsafe(path) {
-    return path.includes("\0") || path.split("/").some((part) => part === "" || part === "." || part === "..");
+    return path.split("/").some(unsafeGitPathSegment);
 }
 function insideGit(path) {
-    return path.split("/").some((part) => fold(part) === ".git");
+    return hasGitSegment(path, { normalizeWin32: IS_WIN32 });
 }
 function readNoFollow(abs) {
     const fd = openNoFollowSync(abs, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -176,7 +177,7 @@ function readVerifiedCapture(run, allowVerifyDirty) {
     if (valid.record.patch !== patchFile) {
         throw new Refused(`${run}/result.json patch path does not match ${patchFile}; it is not applied`);
     }
-    const patchStat = lstatSync(patchFile, { throwIfNoEntry: false });
+    const patchStat = lstatSync(patchFile, { bigint: true, throwIfNoEntry: false });
     if (patchStat === undefined || !patchStat.isFile()) {
         throw new Refused(`${patchFile} is missing or not a regular file`);
     }
@@ -191,7 +192,7 @@ function readVerifiedCapture(run, allowVerifyDirty) {
         if (verifyPatch !== verifyPatchFile) {
             throw new Refused(`${run}/result.json verify_changes.diff_path does not match ${verifyPatchFile}; it is not applied`);
         }
-        const vpStat = lstatSync(verifyPatchFile, { throwIfNoEntry: false });
+        const vpStat = lstatSync(verifyPatchFile, { bigint: true, throwIfNoEntry: false });
         if (vpStat === undefined || !vpStat.isFile()) {
             throw new Refused(`${verifyPatchFile} is missing or not a regular file`);
         }

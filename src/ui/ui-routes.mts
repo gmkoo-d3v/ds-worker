@@ -1,3 +1,4 @@
+import { envValue } from "../platform/io.mts";
 import type { ServerResponse } from "node:http";
 import {
   buildRedactor,
@@ -60,7 +61,7 @@ export async function handleProbeRoute(
         sendJson(res, 400, { error: "invalid or secret-like apiKeyEnv variable name" });
         return;
       }
-      apiKey = Object.hasOwn(env, apiKeyEnv) && typeof env[apiKeyEnv] === "string" ? env[apiKeyEnv]! : "";
+      apiKey = envValue(env, apiKeyEnv) ?? "";
     } else if (useStoredKey) {
       const snap = readConfigSnapshot(targetConfig);
       if (snap.error === null) {
@@ -91,7 +92,7 @@ export async function handleProbeRoute(
         if (sameOrigin) {
           const baseEnv = snap.entries.get("DS_API_KEY_ENV") ?? "";
           if (baseEnv !== "" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(baseEnv) && !isSecretLikeEnvName(baseEnv, env)) {
-            apiKey = Object.hasOwn(env, baseEnv) && typeof env[baseEnv] === "string" ? env[baseEnv]! : "";
+            apiKey = envValue(env, baseEnv) ?? "";
           } else {
             apiKey = snap.entries.get("DS_API_KEY") ?? "";
           }

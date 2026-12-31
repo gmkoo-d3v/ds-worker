@@ -37,7 +37,7 @@ class McpServer {
         const startup = resolveMcpStartupConfig(argv, opts, DEFAULT_DS_WORKER_SCRIPT);
         if (typeof startup === "number")
             return startup;
-        const { stdin, stdout, serverCwd, baseEnv, cfgPath, envHasExplicitStateDir, dsWorkerScript, maxLineBytes, maxChildStdoutBytes, maxChildStderrBytes, progressIntervalMs, childKillGraceMs, shutdownFlushTimeoutMs, installSignalHandlers, } = startup;
+        const { stdin, stdout, serverCwd, baseEnv, validationEnv, cfgPath, envHasExplicitStateDir, dsWorkerScript, maxLineBytes, maxChildStdoutBytes, maxChildStderrBytes, progressIntervalMs, childKillGraceMs, shutdownFlushTimeoutMs, installSignalHandlers, } = startup;
         const buildChildEnv = () => {
             if (envHasExplicitStateDir) {
                 return { ok: true, env: baseEnv };
@@ -48,7 +48,7 @@ class McpServer {
                 return { ok: true, env: baseEnv };
             }
             const anchoredState = resolve(serverCwd, rawState);
-            if (overlapsPi(rawState, serverCwd, undefined, baseEnv) || overlapsPi(anchoredState, serverCwd, undefined, baseEnv)) {
+            if (overlapsPi(rawState, serverCwd, undefined, validationEnv) || overlapsPi(anchoredState, serverCwd, undefined, validationEnv)) {
                 return { ok: false, error: `DS_STATE_DIR (${rawState}) overlaps ~/.pi` };
             }
             return { ok: true, env: { ...baseEnv, DS_STATE_DIR: anchoredState } };
@@ -166,7 +166,7 @@ class McpServer {
         };
         const rpc = { isShuttingDown: () => this.shuttingDown, activeJobs, sendResult, sendError };
         const toolHandlers = createMcpToolHandlers({
-            ...rpc, serverCwd, cfgPath, baseEnv, buildChildEnv, spawnCli, blockingRunEnvs,
+            ...rpc, serverCwd, cfgPath, baseEnv: validationEnv, buildChildEnv, spawnCli, blockingRunEnvs,
             rememberSessionRunEnv, resolveTrackedRunEnv, runCancelDetached, sendProgress, progressIntervalMs, maxChildStdoutBytes,
         });
         const handleMessage = createMcpMessageHandler({

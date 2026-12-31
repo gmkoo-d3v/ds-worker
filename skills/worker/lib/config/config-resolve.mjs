@@ -1,12 +1,13 @@
+import { envValue } from "../platform/io.mjs";
 import { VALID_EFFORT_VALUES, V3_LEGACY_KEY_MAP, API_KEY_ENV_NAME_RE, POSITIVE_INT_RE, ConfigError, checkNoCtrl, } from "./config-schema.mjs";
 import { isSecretLikeEnvName, maskApiKeyEnvName, normalizeEndpointForBinding } from "./config-secrets.mjs";
 export function detectLegacyV2Config(snapshot, env = process.env) {
-    const hasV3Endpoint = (snapshot.entries.get("DS_ENDPOINT") ?? "") !== "" || (env.DS_ENDPOINT ?? "") !== "";
+    const hasV3Endpoint = (snapshot.entries.get("DS_ENDPOINT") ?? "") !== "" || (envValue(env, "DS_ENDPOINT") ?? "") !== "";
     if (hasV3Endpoint)
         return { isLegacy: false, legacyKeys: [], guidance: "" };
     const legacyKeys = [];
     for (const key of Object.keys(V3_LEGACY_KEY_MAP)) {
-        if ((snapshot.entries.get(key) ?? "") !== "" || (env[key] ?? "") !== "") {
+        if ((snapshot.entries.get(key) ?? "") !== "" || (envValue(env, key) ?? "") !== "") {
             legacyKeys.push(key);
         }
     }
@@ -95,8 +96,8 @@ export function resolveRoleConfig(role, snapshot, cli = {}, env = process.env) {
         value: snapshot.entries.get(key) ?? "",
     });
     const fromEnv = (key) => {
-        const present = Object.hasOwn(env, key) && env[key] !== undefined;
-        return { present, value: present ? env[key] : "" };
+        const value = envValue(env, key);
+        return { present: value !== undefined, value: value ?? "" };
     };
     const cliEffort = cli.effort || cli.variant || undefined;
     if (cli.model !== undefined)
@@ -203,7 +204,7 @@ export function resolveRoleConfig(role, snapshot, cli = {}, env = process.env) {
         }
     }
     if (apiKeyEnv !== "") {
-        const resolved = Object.hasOwn(env, apiKeyEnv) && typeof env[apiKeyEnv] === "string" ? env[apiKeyEnv] : undefined;
+        const resolved = envValue(env, apiKeyEnv);
         if (resolved === undefined || resolved === "") {
             throw new ConfigError(`API_KEY_ENV variable '${maskApiKeyEnvName(apiKeyEnv, env)}' is unset or empty`);
         }

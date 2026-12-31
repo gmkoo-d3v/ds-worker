@@ -16,11 +16,13 @@ export function withoutWin32Stream(path) {
 export function hasWin32Stream(path) {
     return withoutWin32Stream(path) !== path;
 }
+export function envValues(env, key) {
+    const upper = key.toUpperCase();
+    const names = IS_WIN32 ? Object.keys(env).filter(k => k.toUpperCase() === upper) : [key];
+    return names.map(k => Object.hasOwn(env, k) ? env[k] : undefined).filter((v) => typeof v === "string");
+}
 export function envValue(env, key) {
-    if (!IS_WIN32 || env[key] !== undefined)
-        return env[key];
-    const name = Object.keys(env).find(k => k.toUpperCase() === key);
-    return name === undefined ? undefined : env[name];
+    return envValues(env, key).at(-1);
 }
 export function resolveHome(env = process.env) {
     const home = envValue(env, "HOME") || (IS_WIN32 && envValue(env, "USERPROFILE"));
@@ -565,13 +567,12 @@ export function callerDir() {
     const pwd = process.env.PWD;
     if (pwd !== undefined && pwd.startsWith("/")) {
         try {
-            const named = statSync(pwd);
-            const current = statSync(process.cwd());
+            const named = statSync(pwd, { bigint: true });
+            const current = statSync(process.cwd(), { bigint: true });
             if (named.dev === current.dev && named.ino === current.ino)
                 return pwd;
         }
-        catch {
-        }
+        catch { }
     }
     return process.cwd();
 }
