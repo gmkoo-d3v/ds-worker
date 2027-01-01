@@ -2,9 +2,7 @@
 
 **English** · [한국어](README.md)
 
-`ds-worker` v3 is a **standalone, zero-runtime-dependency Node.js CLI** that lets
-coding agents (Claude Code, Codex, Antigravity `agy` / Gemini CLI, etc.) delegate
-small, bounded tasks to a local model server or any OpenAI-compatible API.
+`ds-worker` v3 is a **Node.js CLI** that lets coding agents (Claude Code, Codex, Antigravity `agy` / Gemini CLI, etc.) delegate small tasks to a local model server or an OpenAI-compatible API.
 
 It has zero dependency on OpenCode, `curl`, or any `pi` fork/SDK, and stays
 completely isolated from official `pi` (`~/.pi/`).
@@ -13,22 +11,23 @@ completely isolated from official `pi` (`~/.pi/`).
 flowchart LR
   A["Coding Agent (Supervisor)<br>decides and verifies"] -- one small task --> B["ds-worker Head<br>(Node.js fetch/SSE)"]
   B -- HTTP/SSE --> M["Local model / OpenAI-compatible API<br>(optional API key)"]
-  B -- "stdin/fd JSON IPC" --> H["ds-worker Hands<br>(zero-network Seatbelt / bwrap)"]
-  H --> W["Isolated copy (work/)"]
+  B -- "stdin/fd JSON IPC" --> H["ds-worker Hands<br>Seatbelt / bwrap when enabled"]
+  H -- "worker only" --> W["Working copy (work/)"]
   B -- "report, JSON v2, patch, verify result" --> A
   A -- "ds-worker apply after review" --> D["Your folder"]
 ```
 
 ## Key features
 
-- **Zero runtime dependencies (no build step for end users)**: pre-compiled `skills/worker/lib/*.mjs` files are committed in the repository, so end users only need `Node.js >= 22` and `git` — zero `npm install` or build step required (`npm install && npm run build` is only for contributors modifying TypeScript sources).
-- **Zero-network allowlist OS sandbox (macOS Seatbelt / Linux & WSL2 bwrap)**: on macOS, `reader.sb`, `worker.sb`, and `helper.sb` deny filesystem, IPC, and network access by default; on Linux/WSL2, setting `DS_WORKER_SANDBOX=on` enables the `bwrap` (bubblewrap) backend with the same default-deny filesystem, IPC, and network isolation. `DS_WORKER_SANDBOX=on` is allowed in both the trusted home config (`~/.config/ds-worker/config`) and redirected `--config` / `DS_CONFIG` / `XDG_CONFIG_HOME` config files (redirected `on` tightens even if trusted home sets `off`); explicit `on` is unsupported on native Windows. `DS_WORKER_SANDBOX=off` and `DS_VERIFY_NETWORK=loopback` are trusted home config only and are rejected in redirected configs. Environment variables `DS_WORKER_SANDBOX` and `DS_VERIFY_NETWORK` are ignored. Native Windows 11 defaults to `DS_WORKER_SANDBOX=off` and runs via Git Bash without OS sandboxing.
+- **Zero runtime npm dependencies**. The repository ships compiled `skills/worker/lib/**/*.mjs` files. End users can skip `npm install` and the TypeScript build.
+- **OS sandboxing**. macOS enables Seatbelt by default. Linux/WSL2 defaults to `off`. Set `DS_WORKER_SANDBOX=on` in a config file to enable `bwrap` there. Native Windows has no OS sandbox and rejects `on`. **With `off`, the sandbox enforces no filesystem or network restrictions, including during `--verify`.**
 - **Uniform URL + optional API key**: leave the API key blank for local servers, or use `DS_*_API_KEY_ENV` (recommended) or a `0600` direct key for hosted APIs.
 - **Per-role overrides for all 5 roles**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` inherit from the default profile and can individually override model, endpoint, effort, and budgets. `DS_WIRE=responses` is supported **only** for 0-tool roles (`critic`, `direct`); tool-using roles (`explorer`, `reviewer`, `worker`) use `chat` and reject `responses`.
 - **Automatic `reasoning_effort` fallback**: the `local` preset defaults to `DS_EFFORT=max`, and if a local server (vLLM, SGLang, llama.cpp, etc.) rejects `reasoning_effort` with HTTP `400`/`422`, `ds-worker` automatically drops the parameter and retries (`ds-doctor --probe-effort` checks this up front).
 - **Atomic result staging & workspace integrity**: runs stage results atomically (`.result.staged.json` → `result.json`) before releasing locks; `ds-worker apply` defends against concurrent edits and symlink-swap/TOCTOU races using base-hash verification, pinned descriptors, and preserved rescue archives.
 - **Secret redaction & safe credential handling**: API keys and common credential patterns (`Bearer`, `sk-`, `fw_`, `ghp_`, etc.) are redacted across logs, errors, JSON outputs, `/models` probes, and `ds-worker ui` responses while preserving JSON structure, and secret-like `DS_*_API_KEY_ENV` names are refused.
-- **APFS CoW isolated copy (`work/`), 2-stage A/B capture & strict `apply`/`gc`**: `worker` copies the entire current working tree under `--dir` — including uncommitted dirty changes and untracked dependencies such as `node_modules` / `.venv` — into `work/` using Copy-on-Write clones (`COPYFILE_FICLONE`, near-zero disk overhead on macOS APFS), while excluding `.git`, nested repos, `DS_STATE_DIR`, special files, and hardlinks (`nlink > 1`). the helper sandbox (macOS `helper.sb` / Linux `helper (bwrap)`) freezes patch A (`change.patch`) and separates `--verify` side effects (`verify.patch`, `VERIFY_DIRTY`). `ds-worker apply` requires `CLEAN_RESULT` + `verdict === "DONE"` by default and verifies every target file's base hash, refusing (exit `2`) if the original workspace changed concurrently.
+- **Working copy and verification**. Only `worker` copies the tree under `--dir` into `work/`, including uncommitted changes and untracked dependencies (CoW on APFS). It excludes the original `.git` metadata, nested repositories, `DS_STATE_DIR`, special files and hard links. The copy can have its own Git repository. Sandboxing also covers the helper when enabled. The helper separates edits (`change.patch`) from `--verify` changes (`verify.patch`, `VERIFY_DIRTY`). By default, `apply` requires `CLEAN_RESULT`, a `DONE` verdict and matching base hashes for target files.
+- **Windows locking and Git**. A capability probe checks for NTFS-style locking via an exclusive handle on a temporary file. Copies handling branch name collisions use disjoint fetch mappings for ordinary branches (`origin`) and reserved `head` or `head/*` branches (`dswork-head`). Both remotes disable push.
 
 ## Roles
 
@@ -44,12 +43,17 @@ flowchart LR
 
 ## Requirements
 
-- macOS, Linux, or native Windows 11 (OS sandbox requires macOS Seatbelt or Linux `bwrap`; Windows defaults to `DS_WORKER_SANDBOX=off` and uses Git for Windows / Git Bash)
-- [Node.js](https://nodejs.org) **22 or newer** (pre-compiled `skills/worker/lib/*.mjs` included; no `npm install` needed for end users)
-- `git` (on Windows, Git for Windows — use `skills/worker/bin/ds-worker.cmd` and `skills/worker/bin/ds-doctor.cmd`)
+- macOS, Linux/WSL2 or native Windows 11
+- [Node.js](https://nodejs.org) **22 or newer** and `git`
+- Windows requires Git Bash from Git for Windows. Set `DS_GIT_BASH` to specify the executable. Git Bash commands use a Win32 Job Object runner compiled on demand with .NET Framework’s `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`. The lookup falls back to `Framework` in place of `Framework64`. Compilation fails if neither compiler exists.
 - An OpenAI-compatible model endpoint (vLLM, llama.cpp, SGLang, Ollama, LM Studio, Fireworks, OpenAI, etc.)
 
 ## Install & quick start
+
+Add `~/.local/bin` to `PATH` if missing. The installer only prints a reminder.
+
+- **POSIX** uses symlinks for commands and skills. The examples below use a POSIX shell.
+- **Windows** users should run `./install.sh` in Git Bash. It creates skill junctions and a `.cmd` / `.shim.mjs` pair per command in `~/.local/bin`. Then use `ds-worker.cmd` and `ds-doctor.cmd` in PowerShell or cmd. Executable lookup rejects partially quoted `PATH` entries. Double quotes must enclose the entire entry.
 
 ```bash
 git clone https://github.com/gmkoo-d3v/ds-worker.git && cd ds-worker
@@ -90,7 +94,7 @@ ds-worker setup --non-interactive --preset commandcode --role critic --model <mo
 ds-worker connect list
 ds-worker connect core                 # Link Big-3 default tools (claude, codex, agy, gemini)
 ds-worker connect codex --mcp          # (Opt-in) Link Codex skill + register MCP bridge in ~/.codex/config.toml
-ds-worker connect codex --mcp --unlink # Remove only [mcp_servers.ds-worker] (keeps Codex skill symlink)
+ds-worker connect codex --mcp --unlink # Remove only [mcp_servers.ds-worker] (keeps Codex skill link)
 ds-worker connect opencode omp hermes  # Connect optional extra tools on demand
 ds-worker connect opencode --unlink
 
@@ -100,11 +104,11 @@ ds-worker ui [--port <n>] [--no-open] [--config <path>]
 
 > Sends per-run UUID `CommandCode-Session-Id` only to `api.commandcode.ai` and `x-fireworks-session-id` only to `api.fireworks.ai` / `us.api.fireworks.ai`. Never sent to local or other hosts.
 
-`ds-doctor` modes:
+Run diagnostics with the standalone `ds-doctor` command. There is no `ds-worker doctor` subcommand.
 - `ds-doctor --config`: config summary only (no network; exits `0` even if models are unset)
-- `ds-doctor --offline`: 5-role routing table, security policy, `reader.sb`/`worker.sb`/`helper.sb` / Linux bwrap probes (no network)
+- `ds-doctor --offline` shows routing for all five roles and security policy without network access. It probes Seatbelt or `bwrap` only when enabled and otherwise reports `off`.
 - `ds-doctor` (default): offline checks + deduplicated `GET /models` probe
-- `ds-doctor --live` / `--probe-effort`: minimal 0-tool inference probe (distinguishes `reasoning_effort` 400/422 rejections)
+- Both `ds-doctor --live` and `ds-doctor --probe-effort` request real inference without tools. Only `--probe-effort` enables a diagnostic retry without `reasoning_effort` when the server rejects it.
 
 ## Configuration (`~/.config/ds-worker/config`)
 
@@ -136,7 +140,7 @@ DS_MAX_RUNTIME=3600            # seconds (total wall-clock cap)
 DS_STATE_DIR=~/.local/state/ds-worker
 # DS_ALLOW_DOTENV=               # unset: block remote, allow loopback; 1/true: allow everywhere; 0/false: block everywhere
 
-# DS_WORKER_SANDBOX=on is allowed in trusted home and redirected config files
+# DS_WORKER_SANDBOX=on is allowed in trusted home and redirected config files (--config, DS_CONFIG, XDG_CONFIG_HOME)
 # (redirected on tightens even if trusted home sets off); explicit on is unsupported on native Windows.
 # DS_WORKER_SANDBOX=off and DS_VERIFY_NETWORK=loopback are trusted home config only (rejected in redirected configs).
 # Environment DS_WORKER_SANDBOX / DS_VERIFY_NETWORK are ignored.
@@ -144,7 +148,9 @@ DS_STATE_DIR=~/.local/state/ds-worker
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
-> **Linux / WSL2 / Windows note**: OS sandboxing requires macOS Seatbelt or Linux `bwrap`. On native Windows 11, `DS_WORKER_SANDBOX` defaults to `off` and `worker` bash commands run via Git Bash without OS sandboxing. Prefer `DS_API_KEY_ENV` on Windows; direct-key config files are verified against owner-only NTFS ACLs (automatically hardened by `ds-worker setup`). Use `skills/worker/bin/ds-worker.cmd` and `skills/worker/bin/ds-doctor.cmd` on Windows.
+- State directory precedence is `DS_STATE_DIR` in the environment → `DS_STATE_DIR` in config → `$XDG_STATE_HOME/ds-worker` → `~/.local/state/ds-worker`. Windows recognizes mixed-case environment variable names.
+- For `DS_ALLOW_DOTENV`, the environment takes precedence over config. The default allows loopback only. Use `1/true/yes/on` to allow all or `0/false/no/off` to block all. MCP `ds_run.allow_dotenv=true` passes `--allow-dotenv` to override a valid policy. A value of `false` or an omitted field inherits the policy.
+- Prefer `DS_API_KEY_ENV` on Windows. Config files containing direct keys are checked for owner-only NTFS ACLs, which `ds-worker setup` hardens automatically.
 
 ## Usage
 
@@ -159,27 +165,27 @@ ds-worker apply <run> [--allow-flagged] [--allow-verify-dirty]
 ds-worker gc [--older-than 7d] [--dry-run|--yes] [--include-unapplied] [--json]
 ```
 
+- CLI `--effort` and MCP `effort` also accept `minimal` and `xhigh`.
+- CLI `direct` rejects `--dir` and `--idle-timeout`. MCP `direct` validates `dir` and uses it as the working directory without passing `--dir`.
+- Give `apply <run>` one run ID or run directory.
+- By default, `gc` previews eligible runs older than `7d` (dry run). For `--older-than`, append `s`, `m`, `h` or `d` to a positive integer. Use `--yes` to delete.
+
 ### Operating discipline & quota break-even (local / smaller models)
 
 - **When NOT to delegate `worker`**: if the supervisor already has the file open and the fix is small (`~1–30` lines) or involves subtle concurrency/security design, edit directly rather than spending extra orchestration turns and tokens.
-- **When delegation pays off**: multi-file searches (`explorer`), long test/build logs (`reviewer`), first-pass doc audits (`critic`), and medium/large mechanical edits (`50–300+` lines, boilerplate, module splits, bulk tests) or edits needing OS sandbox (Seatbelt/bwrap) isolation (`worker`). Review `change.patch` (`git diff`) plus result metadata (`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`) rather than re-reading full files.
+- **When delegation pays off**: multi-file searches (`explorer`), long test/build logs (`reviewer`), first-pass doc audits (`critic`), and medium/large mechanical edits (`50–300+` lines, boilerplate, module splits, bulk tests) or edits requiring isolation when Seatbelt or bwrap is enabled (`worker`). Review `change.patch` (`git diff`) plus result metadata (`changed_files`, `flagged`, `ignored`, `excluded`, `verify_changes`) rather than re-reading full files.
 - **Tight scope & narrow `--verify`**: keep each `worker` call to 1 file (`<= 800–1,000` lines recommended) and 1–4 targeted edits, forbid running full repo test suites or creating temp build dirs (e.g. `.build-*`) inside `work/`, and pass a fast single-file verify command (e.g. `npx tsc -p . --noEmit --incremental false`).
 - **Serialize shared local GPU calls**: run strictly **1** `ds-worker` process at a time against a shared local model server to avoid queue contention and timeouts.
 
-### Long local runs & parent CLI bash timeouts (per Big-3 tool)
+### Long runs and the Codex MCP bridge
 
-Local reasoning models can take 20–60 minutes (`DS_IDLE_TIMEOUT=1200`, `DS_MAX_RUNTIME=3600`), which exceeds typical parent coding-agent bash timeouts (2–10 minutes). **Never poll `status`/`wait` in a loop or via cron** (polling wastes supervisor tokens on every wakeup). Periodic stderr progress heartbeats default to `--progress-interval 60`.
+Completion notifications, token costs and shell timeouts vary by client and version. Start jobs that may outlast the shell with `--detach`. Run `wait` in the background if the client supports completion notifications. Otherwise, check `status` later. Progress goes to stderr every 60 seconds by default (`--progress-interval 60`).
 
-- **Antigravity (`agy`) & Claude Code** (native 0-token completion push notifications — background `run_command` / `Bash` `run_in_background: true`):
-  - **Pattern A**: launch `ds-worker ...` directly as a native background shell task to sleep at 0 tokens and wake once on exit.
-  - **Pattern B (`--detach`, recommended)**: start with `--detach` so the local run survives parent disconnects/compactions, then run `ds-worker wait <run> --timeout 0` as a native background task for 0-token completion wakeup.
-- **Codex CLI** (no automatic `on_exit: wake`; default `background_terminal_max_timeout = 300000`ms = 5 min):
-  - **Default CLI layer (`--detach`)**: run `<=5m` tasks synchronously with `--max-runtime 240`; for 20–60m local runs, launch with `--detach`, **never poll `write_stdin`/`wait` in a loop** (wastes tokens), and collect results later with `ds-worker status <run>`.
-  - **Opt-in Codex MCP bridge (`ds-worker connect codex --mcp`)**: surgically writes `[mcp_servers.ds-worker]` into `${CODEX_HOME:-~/.codex}/config.toml` with `tool_timeout_sec = 3600`, `startup_timeout_sec = 15`, and `env_vars` name forwarding (never writing secret values). The zero-dep `ds-worker mcp` stdio server exposes only 4 tools (`ds_run`, `ds_status`, `ds_wait`, `ds_cancel`), all backed by on-disk `--detach` state — eliminating Codex's 30s polling loops and 5m shell cap while staying recoverable across bridge crashes or reloads (remove with `ds-worker connect codex --mcp --unlink`; CLI + `--detach` remains the universal default layer since Antigravity and Claude Code already have native 0-token background push).
+`ds-worker connect codex --mcp` registers `[mcp_servers.ds-worker]` in `${CODEX_HOME:-~/.codex}/config.toml`. Windows prefers the installed `ds-worker.cmd`. POSIX uses `ds-worker`. The entry sets `args = ["mcp"]`, `tool_timeout_sec = 3600` and `startup_timeout_sec = 15` and records only variable names in `env_vars`. The stdio tools `ds_run`, `ds_status`, `ds_wait` and `ds_cancel` use on-disk run state so you can retrieve results after a bridge restart.
 
 ```bash
 ds-worker worker --detach --json --dir . --verify "npm test" "..."
-ds-worker wait <run> --timeout 0 --json        # Antigravity / Claude Code native background task (0-token sleep, single wakeup)
+ds-worker wait <run> --timeout 0 --json        # Wait indefinitely
 ds-worker status <run> [--json]                # One-off status/result check (e.g. Codex; never poll in a loop)
 ds-worker wait <run> [--timeout 120] [--json]  # Bounded wait exits 7 if still running when --timeout expires
 ds-worker cancel <run> [--json]
@@ -209,28 +215,27 @@ ds-worker connect codex --mcp [--unlink]       # (Opt-in) Register/remove Codex 
 
 ## Repository layout (contributors)
 
-`src/*.mts` is organized as **36 focused modules** in a flat layout with zero runtime npm dependencies, compiled by `npm run build` into `skills/worker/lib/*.mjs`:
-
-- **Engine & CLI**: `ds-worker`, `agent-loop`, `hands`, `hands-runner`, `tools`, `outcome`, `prompts`
-- **HTTP / SSE / Catalog**: `http-client`, `http-sse`, `http-models`, `fireworks-catalog`
-- **Isolation / Capture / Apply / GC**: `isolated-copy`, `capture`, `helper-runner`, `sandbox`, `apply`, `gc`, `process-sweep`, `process-watchdog`
-- **Detach & MCP**: `detach`, `detach-process`, `detach-result`, `mcp`, `mcp-validation`, `mcp-protocol`
-- **Setup / Connect / UI / Doctor**: `config`, `setup`, `setup-presets`, `setup-storage`, `connect`, `connect-toml`, `ui`, `ui-html`, `install`, `ds-doctor`, `io`
+`npm run build` maps **144 modules** from `src/**/*.mts` one-to-one to `skills/worker/lib/**/*.mjs`, preserving directory structure. There are 139 modules across 17 domain folders and five entry points at the root of `src/` (`ds-worker`, `ds-doctor`, `hands-runner`, `helper-runner`, `install`).
 
 ## Tests (contributors)
 
-End users do not need `npm install` or a build step (pre-compiled `skills/worker/lib/*.mjs` are committed). Contributors modifying TypeScript under `src/*.mts` should install dev dependencies and build first:
+`test_unit.sh` recursively discovers 38 compiled test files (31 at the top level and 7 under `property/`). `run-all.sh` runs all 24 `tests/test_*.sh` scripts, including the unit, Seatbelt and `bwrap` suites.
 
 ```bash
-npm install && npm run build   # contributors modifying src/*.mts only
+npm install && npm run build   # Prepare tests after editing TypeScript
 bash tests/test_types.sh
 bash tests/test_shellcheck.sh
 bash tests/test_v3_cli.sh
-bash tests/test_unit.sh        # unit tests (tests/unit/*.test.mts)
+bash tests/test_unit.sh
 bash tests/test_sandbox_default_deny.sh   # macOS-only; run solo for Seatbelt IPC latency checks
 bash tests/test_sandbox_bwrap_linux.sh    # Linux/WSL2 bwrap sandbox probes
-bash tests/run-all.sh          # unit + 20 integration suites + Seatbelt
+bash tests/run-all.sh
 DS_STRICT_TESTS=1 bash tests/run-all.sh
 ```
 
-In strict mode (`DS_STRICT_TESTS=1`), any test reporting `SKIP` makes the suite exit with code `1` (for example, `test_tla.sh` fails under strict mode when Java / `tools/tla2tools.jar` is absent). Lines starting with `NOTE SKIP` remain informational.
+Enable strict mode with `DS_STRICT_TESTS=1`. `run-all.sh` does not parse a `--strict` flag. A line starting with `SKIP` causes exit code `1`, while `NOTE SKIP` is informational. On a typical single OS, at least one of Seatbelt and `bwrap` reports `SKIP`, so strict mode fails.
+
+**Verification at `0c66498`** (passed / failed / skipped)
+
+- Windows 11 (Node 26.15.1) ran all 38 compiled test files with `node --test --test-concurrency=1` and recorded **553 / 0 / 86**.
+- WSL2 Ubuntu (Node 22.24.0) passed five shell suites (`types`, `isolation`, `gc`, `install`, `ds_doctor`). The two compiled files (`holistic-r2`, `isolated-copy-v3`) recorded **8 / 0 / 49**. The full Linux suite, macOS Seatbelt, ShellCheck and TLA+ were skipped.
