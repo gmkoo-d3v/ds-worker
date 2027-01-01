@@ -145,7 +145,7 @@ export function convertToolsToAnthropic(tools) {
         input_schema: t.function.parameters,
     }));
 }
-export function parseAnthropicMessageJson(body, redact = (s) => s) {
+export function parseAnthropicMessageJson(body, redact = (s) => s, maxArgsBytes = MAX_ARGS_BYTES) {
     if (!isPlainObject(body)) {
         throw new ProtocolError("anthropic response body must be a JSON object");
     }
@@ -194,8 +194,8 @@ export function parseAnthropicMessageJson(body, redact = (s) => s) {
             }
             const argsJson = JSON.stringify(block.input);
             totalArgsBytes += Buffer.byteLength(argsJson, "utf8");
-            if (totalArgsBytes > MAX_ARGS_BYTES) {
-                throw new ProtocolError(`anthropic tool_use arguments exceeded ${MAX_ARGS_BYTES} bytes`);
+            if (totalArgsBytes > maxArgsBytes) {
+                throw new ProtocolError(`anthropic tool_use arguments exceeded ${maxArgsBytes} bytes`);
             }
             toolCalls.push({
                 index: toolCalls.length,

@@ -232,3 +232,139 @@ export function makeTimeoutController(
 }
 
 export const defaultTransport = Object.freeze({ validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController });
+
+export type NegotiatedRequestState = {
+  readonly streamMode: "true" | "false" | "omit";
+  makeBody(): string;
+  applyFallback(status: number, error: string): boolean;
+  enrichProtocolError(error: ProtocolError): void;
+};
+
+export type NegotiatedRequestSpec<TResult> = {
+  transport: typeof defaultTransport;
+  url: string;
+  headers: Record<string, string>;
+  redact: (text: string) => string;
+  maxBodyBytes: number;
+  signal?: AbortSignal;
+  deadlineMs?: number;
+  idleTimeoutMs?: number;
+  onProgress?: () => void;
+  negotiator: NegotiatedRequestState;
+  malformedJsonMessage: string;
+  emptySseBodyMessage: string;
+  extractJsonUsage: (parsed: unknown) => ProtocolError["usage"];
+  decodeJson: (parsed: unknown, mode: "json" | "fallback") => TResult;
+  decodeSse: (body: ReadableStream<Uint8Array>, onProgress: () => void) => Promise<TResult>;
+};
+
+export async function executeNegotiatedRequest<TResult>(
+  spec: NegotiatedRequestSpec<TResult>,
+): Promise<TResult> {
+  const {
+    transport,
+    url,
+    headers,
+    redact,
+    maxBodyBytes,
+    negotiator,
+    malformedJsonMessage,
+    emptySseBodyMessage,
+    extractJsonUsage,
+    decodeJson,
+    decodeSse,
+  } = spec;
+  const tc = transport.makeTimeoutController(spec.signal, spec.deadlineMs, spec.idleTimeoutMs);
+
+  try {
+    for (;;) {
+      if (tc.abortReason() !== null) {
+        const why = tc.abortReason()!;
+        throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
+      }
+      tc.touch();
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: negotiator.makeBody(),
+          redirect: "error",
+          signal: tc.signal,
+        });
+      } catch (error) {
+        const why = tc.abortReason();
+        if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new HttpClientError(`HTTP request failed: ${redact(msg).slice(0, 500)}`);
+      }
+
+      if (!res.ok) {
+        let errText = "";
+        try {
+          errText = await transport.readBoundedText(res, 64 * 1024);
+        } catch {
+          const why = tc.abortReason();
+          if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
+          errText = "";
+        }
+        if (negotiator.applyFallback(res.status, errText)) continue;
+        const safeErr = redact(errText).slice(0, 500);
+        throw new HttpClientError(`HTTP ${res.status}: ${safeErr || "request failed"}`, { status: res.status });
+      }
+
+      const { streamMode } = negotiator;
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      const mediaType = contentType.split(";")[0]?.trim() ?? "";
+      const parseAsSse = streamMode === "true"
+        ? !contentType.includes("application/json")
+        : streamMode === "omit" && mediaType === "text/event-stream";
+
+      if (!parseAsSse) {
+        let text: string;
+        try {
+          text = await transport.readBoundedText(res, maxBodyBytes);
+        } catch (error) {
+          const why = tc.abortReason();
+          if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
+          throw error;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new ProtocolError(malformedJsonMessage);
+        }
+        try {
+          return decodeJson(parsed, streamMode === "true" ? "json" : "fallback");
+        } catch (error) {
+          if (error instanceof ProtocolError) {
+            error.usage = extractJsonUsage(parsed);
+          }
+          throw error;
+        }
+      }
+
+      if (res.body === null) {
+        throw new ProtocolError(emptySseBodyMessage);
+      }
+      try {
+        return await decodeSse(res.body, () => {
+          tc.touch();
+          spec.onProgress?.();
+        });
+      } catch (error) {
+        const why = tc.abortReason();
+        if (why !== null) throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
+        throw error;
+      }
+    }
+  } catch (error) {
+    if (error instanceof ProtocolError) {
+      negotiator.enrichProtocolError(error);
+    }
+    throw error;
+  } finally {
+    tc.dispose();
+  }
+}

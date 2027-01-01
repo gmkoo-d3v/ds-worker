@@ -166,6 +166,7 @@ export function convertToolsToAnthropic(tools: ToolDefinition[]): Array<{
 export function parseAnthropicMessageJson(
   body: unknown,
   redact: (text: string) => string = (s) => s,
+  maxArgsBytes: number = MAX_ARGS_BYTES,
 ): ChatCompletionResult {
   if (!isPlainObject(body)) {
     throw new ProtocolError("anthropic response body must be a JSON object");
@@ -212,8 +213,8 @@ export function parseAnthropicMessageJson(
       }
       const argsJson = JSON.stringify(block.input);
       totalArgsBytes += Buffer.byteLength(argsJson, "utf8");
-      if (totalArgsBytes > MAX_ARGS_BYTES) {
-        throw new ProtocolError(`anthropic tool_use arguments exceeded ${MAX_ARGS_BYTES} bytes`);
+      if (totalArgsBytes > maxArgsBytes) {
+        throw new ProtocolError(`anthropic tool_use arguments exceeded ${maxArgsBytes} bytes`);
       }
       toolCalls.push({
         index: toolCalls.length,

@@ -1,7 +1,7 @@
 import { buildRedactor } from "../config/config.mjs";
 import { MAX_BODY_BYTES, ProtocolError, normalizeUsage, parseChatSseStream, parseNonStreamChatJson, } from "./http-sse.mjs";
 import { classifyStreamUnsupportedError, isMaxTokensUnsupportedError, isPlainObject, nextEffortFallback, isStreamOptionsUnsupportedError, normalizeRequestEffort, } from "./http-client-parameters.mjs";
-import { HttpClientError, buildHeaders, defaultTransport, } from "./http-client-transport.mjs";
+import { buildHeaders, defaultTransport, executeNegotiatedRequest, } from "./http-client-transport.mjs";
 export function targetsDeepSeek(endpoint, model) {
     const host = new URL(endpoint).hostname.replace(/\.$/, "");
     return host === "api.deepseek.com" || (host === "openrouter.ai" && /^deepseek\/.+/i.test(model));
@@ -56,6 +56,9 @@ class ChatRequestNegotiator {
         if (this.omitStreamOptions)
             out.omitStreamOptions = true;
         return out;
+    }
+    enrichProtocolError(error) {
+        error.negotiated = this.currentNegotiated();
     }
     makeBody() {
         const { opts, streamMode, tools, activeEffort, useMaxCompletionTokens } = this;
@@ -130,136 +133,41 @@ class ChatRequestNegotiator {
     }
 }
 export async function callChatCompletions(opts, transport = defaultTransport) {
-    const { validateV3Endpoint, joinEndpointPath, readBoundedText, makeTimeoutController } = transport;
     const apiKey = opts.apiKey ?? "";
     const redact = opts.redact ?? buildRedactor(apiKey === "" ? [] : [apiKey]);
-    const parsedEndpoint = validateV3Endpoint(opts.endpoint, apiKey !== "");
-    const url = joinEndpointPath(parsedEndpoint, "chat/completions");
+    const parsedEndpoint = transport.validateV3Endpoint(opts.endpoint, apiKey !== "");
+    const url = transport.joinEndpointPath(parsedEndpoint, "chat/completions");
     const headers = buildHeaders(apiKey, parsedEndpoint, opts.sessionId);
     const tools = opts.tools ?? [];
     const usageMode = opts.streamOptionsUsage ?? "auto";
     const allowEffortFallback = opts.allowEffortFallback ?? true;
-    const tc = makeTimeoutController(opts.signal, opts.deadlineMs, opts.idleTimeoutMs);
     const negotiation = new ChatRequestNegotiator(opts, tools, usageMode, allowEffortFallback);
-    try {
-        for (;;) {
-            if (tc.abortReason() !== null) {
-                const why = tc.abortReason();
-                throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-            }
-            tc.touch();
-            let res;
-            try {
-                res = await fetch(url, {
-                    method: "POST",
-                    headers,
-                    body: negotiation.makeBody(),
-                    redirect: "error",
-                    signal: tc.signal,
-                });
-            }
-            catch (error) {
-                const why = tc.abortReason();
-                if (why !== null)
-                    throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-                const msg = error instanceof Error ? error.message : String(error);
-                throw new HttpClientError(`HTTP request failed: ${redact(msg).slice(0, 500)}`);
-            }
-            if (!res.ok) {
-                let errText = "";
-                try {
-                    errText = await readBoundedText(res, 64 * 1024);
-                }
-                catch {
-                    const why = tc.abortReason();
-                    if (why !== null)
-                        throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-                    errText = "";
-                }
-                const safeErr = redact(errText).slice(0, 500);
-                if (negotiation.applyFallback(res.status, errText))
-                    continue;
-                throw new HttpClientError(`HTTP ${res.status}: ${safeErr || "request failed"}`, { status: res.status });
-            }
-            const { streamMode, usedStreamOptions } = negotiation;
-            const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-            const mediaType = contentType.split(";")[0]?.trim() ?? "";
-            const parseAsSse = streamMode === "true"
-                ? !contentType.includes("application/json")
-                : streamMode === "omit" && mediaType === "text/event-stream";
-            if (!parseAsSse) {
-                let text;
-                try {
-                    text = await readBoundedText(res, MAX_BODY_BYTES);
-                }
-                catch (error) {
-                    const why = tc.abortReason();
-                    if (why !== null)
-                        throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-                    if (error instanceof ProtocolError)
-                        error.negotiated = negotiation.currentNegotiated();
-                    throw error;
-                }
-                let parsed;
-                try {
-                    parsed = JSON.parse(text);
-                }
-                catch {
-                    const err = new ProtocolError("malformed JSON in chat completion response");
-                    err.negotiated = negotiation.currentNegotiated();
-                    throw err;
-                }
-                let result;
-                try {
-                    result = parseNonStreamChatJson(parsed, redact);
-                }
-                catch (error) {
-                    if (error instanceof ProtocolError) {
-                        if (isPlainObject(parsed))
-                            error.usage = normalizeUsage(parsed.usage);
-                        error.negotiated = negotiation.currentNegotiated();
-                    }
-                    throw error;
-                }
-                return {
-                    mode: streamMode === "true" ? "json" : "fallback",
-                    ...result,
-                    rawSse: "",
-                    usedStreamOptions,
-                    negotiated: negotiation.currentNegotiated(),
-                };
-            }
-            if (res.body === null) {
-                const err = new ProtocolError("empty response body for SSE stream");
-                err.negotiated = negotiation.currentNegotiated();
-                throw err;
-            }
-            try {
-                const parsed = await parseChatSseStream(res.body, {
-                    redact,
-                    onProgress: () => {
-                        tc.touch();
-                        opts.onProgress?.();
-                    },
-                });
-                return {
-                    mode: "stream",
-                    ...parsed,
-                    usedStreamOptions,
-                    negotiated: negotiation.currentNegotiated(),
-                };
-            }
-            catch (error) {
-                const why = tc.abortReason();
-                if (why !== null)
-                    throw new HttpClientError(`request aborted (${why})`, { abortReason: why });
-                if (error instanceof ProtocolError)
-                    error.negotiated = negotiation.currentNegotiated();
-                throw error;
-            }
-        }
-    }
-    finally {
-        tc.dispose();
-    }
+    return executeNegotiatedRequest({
+        transport,
+        url,
+        headers,
+        redact,
+        maxBodyBytes: MAX_BODY_BYTES,
+        signal: opts.signal,
+        deadlineMs: opts.deadlineMs,
+        idleTimeoutMs: opts.idleTimeoutMs,
+        onProgress: opts.onProgress,
+        negotiator: negotiation,
+        malformedJsonMessage: "malformed JSON in chat completion response",
+        emptySseBodyMessage: "empty response body for SSE stream",
+        extractJsonUsage: (parsed) => (isPlainObject(parsed) ? normalizeUsage(parsed.usage) : null),
+        decodeJson: (parsed, mode) => ({
+            mode,
+            ...parseNonStreamChatJson(parsed, redact),
+            rawSse: "",
+            usedStreamOptions: negotiation.usedStreamOptions,
+            negotiated: negotiation.currentNegotiated(),
+        }),
+        decodeSse: async (body, onProgress) => ({
+            mode: "stream",
+            ...(await parseChatSseStream(body, { redact, onProgress })),
+            usedStreamOptions: negotiation.usedStreamOptions,
+            negotiated: negotiation.currentNegotiated(),
+        }),
+    });
 }

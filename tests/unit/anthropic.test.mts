@@ -155,3 +155,16 @@ test("Anthropic keeps first context and earlier pages after a failed continuatio
   assert.deepEqual(result.models, ["shared", "m1", "m2"]);
   assert.equal(result.modelContexts.shared, 16384);
 });
+
+test("parseAnthropicMessageJson honors custom maxArgsBytes", () => {
+  const body = {
+    role: "assistant",
+    stop_reason: "tool_use",
+    content: [{ type: "tool_use", id: "tu_1", name: "write", input: { p: "x".repeat(40) } }],
+  };
+  assert.throws(
+    () => parseAnthropicMessageJson(body, (s) => s, 20),
+    (err: unknown) => err instanceof ProtocolError && /exceeded 20 bytes/.test(err.message),
+  );
+  assert.equal(parseAnthropicMessageJson(body, (s) => s, 100).toolCalls.length, 1);
+});
