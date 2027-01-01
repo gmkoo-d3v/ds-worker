@@ -3,12 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sandboxPolicy, verifyNetworkPolicy } from "../config/config.mjs";
-import { HttpClientError, ProtocolError, callChatCompletions, callResponses, describeV3Endpoint, probeModels, validateV3Endpoint, } from "../http/http-client.mjs";
+import { HttpClientError, ProtocolError, callAnthropicMessages, callChatCompletions, callResponses, describeV3Endpoint, probeModels, validateV3Endpoint, } from "../http/http-client.mjs";
 import { IS_WIN32 } from "../platform/io.mjs";
 import { ensureMktempShim, isOsSandboxSupportedPlatform, resolveBwrapPath, sandboxBackendForPlatform, v3SandboxProblem, } from "../sandbox/sandbox.mjs";
 const OFF = "run ds-doctor outside any outer sandbox; disabling the sandbox is trusted-home-config only and removes every boundary";
 const INITIAL_LIVE_PROBE_MAX_TOKENS = 512;
 const RETRY_LIVE_PROBE_MAX_TOKENS = 2048;
+function canRaiseCap(error) {
+    return isOutputCapExhaustedError(error) && !(error instanceof ProtocolError && error.negotiated?.maxTokensCap);
+}
 function isOutputCapExhaustedError(error) {
     if (!(error instanceof ProtocolError))
         return false;
@@ -23,8 +26,9 @@ export function runSandboxProbes(snapshot, sbPolicy, netPolicy, { report, out })
         report("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", false);
     }
     else if (sbPolicy.value === "on" && isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
-        const tempBase = mkdtempSync(join(tmpdir(), "ds-doctor-v3-"));
+        let tempBase = null;
         try {
+            tempBase = mkdtempSync(join(tmpdir(), "ds-doctor-v3-"));
             if (sbBackend === "bwrap") {
                 const bwrapBin = resolveBwrapPath();
                 if (bwrapBin !== null) {
@@ -81,7 +85,8 @@ export function runSandboxProbes(snapshot, sbPolicy, netPolicy, { report, out })
             report(`v3 sandbox probe error: ${error instanceof Error ? error.message : String(error)}`, false);
         }
         finally {
-            rmSync(tempBase, { recursive: true, force: true });
+            if (tempBase !== null)
+                rmSync(tempBase, { recursive: true, force: true });
         }
     }
     else if (sbPolicy.value === "off") {
@@ -109,13 +114,13 @@ export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { 
         catch {
             continue;
         }
-        const key = `${cfg.normalizedEndpoint}${validated.url.search}\0${cfg.apiKey}`;
+        const key = `${cfg.normalizedEndpoint}${validated.url.search}\0${cfg.apiKey}\0${cfg.wire}`;
         modelProbeKeyByRole.set(cfg.role, key);
         const existing = modelProbes.get(key);
         if (existing)
             existing.roles.push(cfg.role);
         else
-            modelProbes.set(key, { endpoint: cfg.endpoint, apiKey: cfg.apiKey, roles: [cfg.role] });
+            modelProbes.set(key, { endpoint: cfg.endpoint, apiKey: cfg.apiKey, wire: cfg.wire, roles: [cfg.role] });
     }
     const modelsByKey = new Map();
     for (const [key, entry] of modelProbes) {
@@ -125,12 +130,16 @@ export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { 
         const res = await probeModels({
             endpoint: entry.endpoint,
             apiKey: entry.apiKey,
+            wire: entry.wire,
             timeoutMs: 5000,
             signal: cancelSignal,
             redact,
         });
         if (res.ok) {
-            modelsByKey.set(key, res.models);
+            if (res.incomplete)
+                out("warn  incomplete /models listing");
+            else
+                modelsByKey.set(key, res.models);
             report(`GET /models ${desc} [${entry.roles.join(",")}] (${res.models.length} model(s))`, true);
         }
         else {
@@ -194,6 +203,28 @@ export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { 
                     throw new ProtocolError("empty assistant content in responses live probe");
                 }
             }
+            else if (entry.wire === "anthropic") {
+                const res = await callAnthropicMessages({
+                    endpoint: entry.endpoint,
+                    model: entry.model,
+                    apiKey: entry.apiKey,
+                    messages: [{ role: "user", content: "Reply with OK." }],
+                    effort,
+                    allowEffortFallback: !probeEffort,
+                    maxOutputTokens,
+                    deadlineMs,
+                    idleTimeoutMs: 10_000,
+                    signal: cancelSignal,
+                    redact,
+                    sessionId: randomUUID(),
+                });
+                if (res.toolCalls.length > 0) {
+                    throw new ProtocolError(`unexpected tool_calls (${res.toolCalls.length}) in 0-tool anthropic live probe`);
+                }
+                if (res.content.trim() === "") {
+                    throw new ProtocolError("empty assistant content in anthropic live probe");
+                }
+            }
             else {
                 const res = await callChatCompletions({
                     endpoint: entry.endpoint,
@@ -224,7 +255,7 @@ export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { 
                 await runProbe(entry.effort || undefined, initialMaxTokens);
             }
             catch (firstError) {
-                if (isOutputCapExhaustedError(firstError) && retryMaxTokens > initialMaxTokens) {
+                if (canRaiseCap(firstError) && retryMaxTokens > initialMaxTokens) {
                     if (await stopped())
                         return true;
                     usedMaxTokens = retryMaxTokens;
@@ -240,8 +271,10 @@ export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { 
             const msg = redact(error instanceof Error ? error.message : String(error));
             const isHttp4xx = error instanceof HttpClientError && (error.status === 400 || error.status === 422);
             const isTokenParamError = isHttp4xx && /max_tokens|max_completion_tokens/i.test(msg);
-            const isEffortError = isHttp4xx && /effort|reasoning/i.test(msg);
+            const isEffortError = isHttp4xx && /effort|reasoning|output_config/i.test(msg);
             if (isOutputCapExhaustedError(error)) {
+                if (error instanceof ProtocolError)
+                    usedMaxTokens = error.appliedMaxTokens ?? usedMaxTokens;
                 report(`${label}: output-token cap exhausted at ${usedMaxTokens} tokens (${msg})`, false);
             }
             else if (probeEffort && entry.effort !== "" && isTokenParamError) {
@@ -253,7 +286,7 @@ export async function runModelAndLiveProbes(resolvedRoles, live, probeEffort, { 
                         await runProbe(undefined, initialMaxTokens);
                     }
                     catch (noEffortFirstError) {
-                        if (isOutputCapExhaustedError(noEffortFirstError) && retryMaxTokens > initialMaxTokens) {
+                        if (canRaiseCap(noEffortFirstError) && retryMaxTokens > initialMaxTokens) {
                             if (await stopped())
                                 return true;
                             await runProbe(undefined, retryMaxTokens);

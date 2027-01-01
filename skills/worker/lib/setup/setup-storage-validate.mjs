@@ -25,15 +25,15 @@ const TOOL_ROLES = ["explorer", "reviewer", "worker"];
 export function validateMergedWireConfig(entries) {
     const rawBaseWire = entries.get("DS_WIRE") ?? "";
     const baseWire = rawBaseWire === "" ? "chat" : rawBaseWire;
-    if (baseWire !== "chat" && baseWire !== "responses") {
-        throw new SetupError("DS_WIRE must be 'chat' or 'responses'", 2);
+    if (baseWire !== "chat" && baseWire !== "responses" && baseWire !== "anthropic") {
+        throw new SetupError("DS_WIRE must be 'chat', 'responses', or 'anthropic'", 2);
     }
     const invalidToolRoles = [];
     for (const role of V3_ROLES) {
         const roleWireKey = `DS_${role.toUpperCase()}_WIRE`;
         const rawRoleWire = entries.get(roleWireKey) ?? "";
-        if (rawRoleWire !== "" && rawRoleWire !== "chat" && rawRoleWire !== "responses") {
-            throw new SetupError(`${roleWireKey} must be 'chat' or 'responses'`, 2);
+        if (rawRoleWire !== "" && rawRoleWire !== "chat" && rawRoleWire !== "responses" && rawRoleWire !== "anthropic") {
+            throw new SetupError(`${roleWireKey} must be 'chat', 'responses', or 'anthropic'`, 2);
         }
         const effectiveWire = rawRoleWire !== "" ? rawRoleWire : baseWire;
         if (effectiveWire === "responses" && TOOL_ROLES.includes(role)) {
@@ -152,8 +152,8 @@ export function validateSetupEntry(key, value, targetConfig, env = process.env) 
         return;
     }
     if (key === "DS_WIRE" || key.endsWith("_WIRE")) {
-        if (value !== "chat" && value !== "responses") {
-            throw new SetupError(`${key} must be 'chat' or 'responses'`, 2);
+        if (value !== "chat" && value !== "responses" && value !== "anthropic") {
+            throw new SetupError(`${key} must be 'chat', 'responses', or 'anthropic'`, 2);
         }
         if (value === "responses" &&
             (key.startsWith("DS_EXPLORER_") || key.startsWith("DS_REVIEWER_") || key.startsWith("DS_WORKER_"))) {

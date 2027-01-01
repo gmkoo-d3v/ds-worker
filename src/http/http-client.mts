@@ -1,6 +1,7 @@
 import { probeModelsImpl, type ProbeModelsOptions, type ProbeModelsResult } from "./http-models.mts";
 import { defaultTransport, type ValidatedEndpoint } from "./http-client-transport.mts";
 import { callChatCompletions as requestChat, type ChatRequestOptions } from "./http-client-chat.mts";
+import { callAnthropicMessages as requestAnthropic } from "./http-client-anthropic.mts";
 import { callResponses as requestResponses, type ResponsesRequestOptions, type ResponsesResult } from "./http-client-responses.mts";
 import type { ChatCompletionResult } from "./http-sse.mts";
 
@@ -32,6 +33,11 @@ export type {
 export { HttpClientError, isLoopbackHost, joinEndpointPath, validateV3Endpoint } from "./http-client-transport.mts";
 export type { AbortReason, ValidatedEndpoint } from "./http-client-transport.mts";
 export type { ChatRequestOptions } from "./http-client-chat.mts";
+export {
+  ANTHROPIC_API_VERSION,
+  parseAnthropicMessageJson,
+  parseAnthropicSseStream,
+} from "./http-client-anthropic.mts";
 export { parseResponsesBody, type ResponsesRequestOptions, type ResponsesResult } from "./http-client-responses.mts";
 
 export function describeV3Endpoint(parsed: ValidatedEndpoint): string {
@@ -49,6 +55,10 @@ class HttpClient {
     return requestChat(opts, this.transport);
   }
 
+  callAnthropicMessages(opts: ChatRequestOptions): Promise<ChatCompletionResult> {
+    return requestAnthropic(opts, this.transport);
+  }
+
   callResponses(opts: ResponsesRequestOptions): Promise<ResponsesResult> {
     return requestResponses(opts, this.transport);
   }
@@ -62,6 +72,10 @@ const client = new HttpClient();
 
 export function callChatCompletions(opts: ChatRequestOptions): Promise<ChatCompletionResult> {
   return client.callChatCompletions(opts);
+}
+
+export function callAnthropicMessages(opts: ChatRequestOptions): Promise<ChatCompletionResult> {
+  return client.callAnthropicMessages(opts);
 }
 
 export function callResponses(opts: ResponsesRequestOptions): Promise<ResponsesResult> {

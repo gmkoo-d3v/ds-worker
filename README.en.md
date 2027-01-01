@@ -22,7 +22,7 @@ flowchart LR
 - **Zero runtime npm dependencies**. The repository ships compiled `skills/worker/lib/**/*.mjs` files. End users can skip `npm install` and the TypeScript build.
 - **OS sandboxing**. macOS enables Seatbelt by default. Linux/WSL2 defaults to `off`. Set `DS_WORKER_SANDBOX=on` in a config file to enable `bwrap` there. Native Windows has no OS sandbox and rejects `on`. **With `off`, the sandbox enforces no filesystem or network restrictions, including during `--verify`.**
 - **Uniform URL + optional API key**: leave the API key blank for local servers, or use `DS_*_API_KEY_ENV` (recommended) or a `0600` direct key for hosted APIs.
-- **Per-role overrides for all 5 roles**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` inherit from the default profile and can individually override model, endpoint, effort, and budgets. `DS_WIRE=responses` is supported **only** for 0-tool roles (`critic`, `direct`); tool-using roles (`explorer`, `reviewer`, `worker`) use `chat` and reject `responses`.
+- **Per-role overrides for all 5 roles**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` inherit from the default profile and can individually override model, endpoint, effort, wire, and budgets. `DS_WIRE=chat` (OpenAI-compatible) and `DS_WIRE=anthropic` (Anthropic Messages API, official and custom compatible endpoints) are supported on all 5 roles; `DS_WIRE=responses` is supported **only** for 0-tool roles (`critic`, `direct`).
 - **Automatic `reasoning_effort` fallback**: the `local` preset defaults to `DS_EFFORT=max`, and if a local server (vLLM, SGLang, llama.cpp, etc.) rejects `reasoning_effort` with HTTP `400`/`422`, `ds-worker` automatically drops the parameter and retries (`ds-doctor --probe-effort` checks this up front).
 - **Atomic result staging & workspace integrity**: runs stage results atomically (`.result.staged.json` → `result.json`) before releasing locks; `ds-worker apply` defends against concurrent edits and symlink-swap/TOCTOU races using base-hash verification, pinned descriptors, and preserved rescue archives.
 - **Secret redaction & safe credential handling**: API keys and common credential patterns (`Bearer`, `sk-`, `fw_`, `ghp_`, etc.) are redacted across logs, errors, JSON outputs, `/models` probes, and `ds-worker ui` responses while preserving JSON structure, and secret-like `DS_*_API_KEY_ENV` names are refused.
@@ -72,7 +72,7 @@ Built-in presets (`--preset <id>`):
 - `coralbricks`: CoralBricks (`https://inference.coralbricks.ai/v1`, `CORALBRICKS_API_KEY`)
 - `commandcode`: Command Code (`https://api.commandcode.ai/provider/v1`, `COMMAND_CODE_API_KEY` / `COMMANDCODE_API_KEY`)
 - `opencode-zen` / `opencode-go`: OpenCode Zen / Go (`https://opencode.ai/zen/v1`, `https://opencode.ai/zen/go/v1`, `OPENCODE_API_KEY`)
-- `openai`, `deepseek`, `openrouter`, `custom`
+- `openai`, `anthropic` (Claude, `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`, `DS_WIRE=anthropic`), `google` (Gemini, `https://generativelanguage.googleapis.com/v1beta/openai`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `DS_WIRE=chat`), `deepseek`, `openrouter`, `custom` (OpenAI-compatible), `custom-anthropic` (any custom Anthropic Messages-compatible URL)
 
 Non-interactive setup examples:
 
@@ -98,7 +98,7 @@ ds-worker connect codex --mcp --unlink # Remove only [mcp_servers.ds-worker] (ke
 ds-worker connect opencode omp hermes  # Connect optional extra tools on demand
 ds-worker connect opencode --unlink
 
-# Local web GUI (127.0.0.1 only, random session token + CSRF/Origin checks, never returns raw API keys)
+# Local web GUI (127.0.0.1 only, EN/Korean toggle, random session token + CSRF/Origin checks, never returns raw API keys)
 ds-worker ui [--port <n>] [--no-open] [--config <path>]
 ```
 
@@ -216,7 +216,7 @@ ds-worker connect codex --mcp [--unlink]       # (Opt-in) Register/remove Codex 
 
 ## Repository layout (contributors)
 
-`npm run build` maps **144 modules** from `src/**/*.mts` one-to-one to `skills/worker/lib/**/*.mjs`, preserving directory structure. There are 139 modules across 17 domain folders and five entry points at the root of `src/` (`ds-worker`, `ds-doctor`, `hands-runner`, `helper-runner`, `install`).
+`npm run build` maps **149 modules** from `src/**/*.mts` one-to-one to `skills/worker/lib/**/*.mjs`, preserving directory structure. There are 144 modules across 17 domain folders and five entry points at the root of `src/` (`ds-worker`, `ds-doctor`, `hands-runner`, `helper-runner`, `install`).
 
 ## Tests (contributors)
 

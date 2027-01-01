@@ -1801,3 +1801,184 @@ test("FINAL-r17b Option A (Astra #8): Responses refusal BEFORE trailing reasonin
   assert.equal(res.outcome, "TOKEN_BUDGET_EXCEEDED", JSON.stringify(res));
   assert.ok(res.spentTokens > 1000, `expected >1000 spentTokens including trailing reasoning summary, got ${res.spentTokens}`);
 });
+
+test("runAgentLoop supports wire='anthropic' for worker tools and direct single-turn", async (t) => {
+  const seenPaths: string[] = [];
+  let turn = 0;
+  const server = http.createServer((req, res) => {
+    seenPaths.push(req.url ?? "");
+    let body = "";
+    req.on("data", (c) => { body += String(c); });
+    req.on("end", () => {
+      turn += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      if (turn === 1) {
+        res.end(JSON.stringify({
+          id: "msg_1", type: "message", role: "assistant", stop_reason: "tool_use",
+          content: [{ type: "tool_use", id: "tu_1", name: "list", input: {} }],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        }));
+      } else {
+        res.end(JSON.stringify({
+          id: "msg_2", type: "message", role: "assistant", stop_reason: "end_turn",
+          content: [{ type: "text", text: "### STATUS\nDONE\n### CHANGES\n- none\n### VERIFICATION\nnot run\n### NOT DONE\nnone\n### RISKS\nnone\n" }],
+          usage: { input_tokens: 12, output_tokens: 8 },
+        }));
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const dir = mkdtempSync(join(tmpdir(), "ds-ant-loop-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cancel = new AbortController().signal;
+  const redact = (s: string) => s;
+  const workerRes = await runAgentLoop({
+    config: {
+      ...baseConfig("worker", `http://127.0.0.1:${port}/v1`, { wire: "anthropic", contextWindow: 200000 }),
+    },
+    task: "list files",
+    hands: { role: "worker", rootDir: dir, cwd: dir, runDir: dir, tmpDir: dir, stateDir: dir, fakeHome: dir, sandbox: "off", cancel, redact },
+    cancel,
+    redact,
+  });
+  assert.equal(workerRes.outcome, "CLEAN_RESULT", JSON.stringify(workerRes));
+  assert.deepEqual(workerRes.toolsExecuted, ["list"]);
+  assert.deepEqual(seenPaths, ["/v1/messages", "/v1/messages"]);
+
+  const directRes = await runAgentLoop({
+    config: baseConfig("direct", `http://127.0.0.1:${port}/v1`, { wire: "anthropic", contextWindow: 200000 }),
+    task: "hi",
+    cancel,
+    redact,
+  });
+  assert.equal(directRes.outcome, "CLEAN_RESULT", JSON.stringify(directRes));
+});
+
+test("runAgentLoop keeps tools and sends tool_choice=none on anthropic wrap-up turn after tool calls", async (t) => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      bodies.push(JSON.parse(raw) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "application/json" });
+      if (bodies.length === 1) {
+        res.end(JSON.stringify({
+          id: "msg_w1", type: "message", role: "assistant", stop_reason: "tool_use",
+          content: [{ type: "tool_use", id: "tu_w1", name: "list", input: { dir: "." } }],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        }));
+      } else {
+        res.end(JSON.stringify({
+          id: "msg_w2", type: "message", role: "assistant", stop_reason: "end_turn",
+          content: [{ type: "text", text: "### STATUS\nDONE\n### CHANGES\n- none\n### VERIFICATION\nnot run\n### NOT DONE\nnone\n### RISKS\nnone\n" }],
+          usage: { input_tokens: 120, output_tokens: 25 },
+        }));
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const dir = mkdtempSync(join(tmpdir(), "ds-ant-wrap-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cancel = new AbortController().signal;
+  const redact = (s: string) => s;
+  const res = await runAgentLoop({
+    config: baseConfig("worker", `http://127.0.0.1:${port}/v1`, {
+      wire: "anthropic",
+      contextWindow: 200000,
+      maxOutputTokens: 2048,
+      tokenBudget: 100_000,
+    }),
+    maxTurns: 2,
+    task: "list files",
+    hands: { role: "worker", rootDir: dir, cwd: dir, runDir: dir, tmpDir: dir, stateDir: dir, fakeHome: dir, sandbox: "off", cancel, redact },
+    cancel,
+    redact,
+  });
+  assert.equal(res.outcome, "CLEAN_RESULT", JSON.stringify(res));
+  assert.equal(bodies.length, 2);
+  assert.ok(Array.isArray(bodies[1]!.tools) && bodies[1]!.tools.length > 0);
+  assert.deepEqual(bodies[1]!.tool_choice, { type: "none" });
+});
+
+test("Anthropic terminal reasons skip protocol retries, failed tool results preserve signed history and fit the window", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-terminal-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cancel = new AbortController().signal;
+  const redact = (s: string) => s;
+  const opts = {
+    task: "list files", cancel, redact,
+    hands: { role: "worker", rootDir: dir, cwd: dir, runDir: dir, tmpDir: dir, stateDir: dir, fakeHome: dir, sandbox: "off", cancel, redact } as const,
+    config: baseConfig("worker", "https://relay.example/v1", { wire: "anthropic", contextWindow: 5200, maxOutputTokens: 4000 }),
+  };
+  const blocks = [{ type: "thinking", thinking: "hidden", signature: "signature" },
+    { type: "tool_use", name: "list", id: "t", input: { unexpected: true } }];
+  const responses = [
+    { stop_reason: "refusal", content: [] },
+    { stop_reason: "model_context_window_exceeded", content: [] },
+    { stop_reason: "tool_use", content: blocks },
+    { stop_reason: "refusal", content: [] },
+  ];
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    requests.push(String(init.body));
+    return Response.json({ role: "assistant", ...responses.shift() });
+  });
+  for (const expected of [/refusal/, /model_context_window_exceeded/]) {
+    const result = await runAgentLoop(opts);
+    assert.equal(result.turns, 1);
+    assert.match(result.errors.join(" "), expected);
+  }
+  const result = await runAgentLoop({ ...opts, maxTurns: 2 });
+  assert.equal(result.turns, 2);
+  assert.equal(result.toolCallsExecuted, 0);
+  const body = JSON.parse(requests[3]!);
+  assert.deepEqual(body.messages[1].content, blocks);
+  assert.equal(body.messages[2].content[0].is_error, true);
+  assert.deepEqual(body.tool_choice, { type: "none" });
+  assert.ok(estimateTokens(JSON.stringify(body.messages)) + estimateTokens(body.system) +
+    estimateTokens(JSON.stringify(body.tools)) + body.max_tokens <= 5200);
+});
+
+test("DeepSeek tool turns replay only reasoning_content", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-replay-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cancel = new AbortController().signal;
+  const redact = (s: string) => s;
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    requests.push(String(init.body));
+    return Response.json({ choices: [requests.length === 1
+      ? { finish_reason: "tool_calls", message: { role: "assistant", content: null, reasoning_content: "private",
+        tool_calls: [{ id: "t", type: "function", function: { name: "list", arguments: "{}" } }] } }
+      : { finish_reason: "stop", message: { role: "assistant", content: "### STATUS\nDONE\n### CHANGES\nnone\n### VERIFICATION\nnone\n### NOT DONE\nnone\n### RISKS\nnone" } }] });
+  });
+  const result = await runAgentLoop({
+    config: baseConfig("worker", "https://api.deepseek.com/v1", { model: "deepseek-v4-pro" }),
+    task: "list files", cancel, redact,
+    hands: { role: "worker", rootDir: dir, cwd: dir, runDir: dir, tmpDir: dir, stateDir: dir, fakeHome: dir, sandbox: "off", cancel, redact },
+  });
+  assert.equal(result.outcome, "CLEAN_RESULT");
+  assert.equal(JSON.parse(requests[1]!).messages[2].reasoning_content, "private");
+  assert.doesNotMatch(result.finalText, /private/);
+});
+
+test("single-turn protocol errors charge the negotiated Anthropic output cap", async (t) => {
+  let cap = 256;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) =>
+    JSON.parse(String(init.body)).max_tokens > cap
+      ? new Response("max_tokens must be <= " + cap, { status: 400 })
+      : new Response("{", { headers: { "content-type": "application/json" } }));
+  const run = () => runAgentLoop({
+    config: baseConfig("direct", "https://relay.example/v1", { wire: "anthropic" }),
+    task: "hello", cancel: new AbortController().signal, redact: (s) => s,
+  });
+  const first = await run();
+  assert.match(first.errors.join(" "), /malformed JSON/);
+  cap = 512;
+  assert.equal((await run()).spentTokens - first.spentTokens, 256);
+});

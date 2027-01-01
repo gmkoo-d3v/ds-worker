@@ -61,7 +61,7 @@ export function parseConfigValue(raw) {
         return { value: "", error: "config value must not contain CR, LF, or NUL" };
     }
     const trimmed = raw.trim();
-    if (trimmed === "")
+    if (trimmed === "" || /^\s+#/.test(raw))
         return { value: "" };
     const quote = trimmed[0];
     if (quote === '"') {

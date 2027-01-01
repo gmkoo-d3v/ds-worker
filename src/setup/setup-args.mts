@@ -36,7 +36,7 @@ const SETUP_USAGE = `usage: ds-worker setup [options]
   --endpoint <url>               OpenAI-compatible base URL (e.g. http://127.0.0.1:8000/v1)
   --api-key-env <VAR>            env var name holding the API key
   --effort <level>               reasoning effort (none|low|medium|high|max|off|minimal|xhigh)
-  --wire <chat|responses>        wire protocol (responses only for critic/direct)
+  --wire <chat|responses|anthropic>  wire protocol (responses only for critic/direct)
   --context-window <n>           context window in tokens
   --max-output-tokens <n>        max output tokens per call
   --token-budget <n>             total token budget per run
@@ -144,6 +144,14 @@ export function effectiveRuntimeContextWindow(
   return roleEnvCw || roleFileCw || baseEnvCw || baseFileCw;
 }
 
+export function effectiveWire(
+  role: V3Role | null, entries: ReadonlyMap<string, string>, updates: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv,
+): "anthropic" | "responses" | "chat" {
+  const layer = (key: string) => envValue(env, key) || (updates.get(key) ?? entries.get(key));
+  const wire = layer(roleKey(role, "WIRE")) || layer("DS_WIRE");
+  return wire === "anthropic" || wire === "responses" ? wire : "chat";
+}
+
 export function applyNonInteractivePreset(
   preset: SetupPreset,
   role: V3Role | null,
@@ -156,10 +164,11 @@ export function applyNonInteractivePreset(
   const envKey = roleKey(role, "API_KEY_ENV");
   const directKey = roleKey(role, "API_KEY");
   const effortKey = roleKey(role, "EFFORT");
+  const wireKey = roleKey(role, "WIRE");
   const cwKey = roleKey(role, "CONTEXT_WINDOW");
 
-  if (preset.id === "custom" && (updates.get(epKey) ?? "").trim() === "") {
-    throw new SetupError("--non-interactive --preset custom requires --endpoint", 2);
+  if (preset.kind === "custom" && (updates.get(epKey) ?? "").trim() === "") {
+    throw new SetupError(`--non-interactive --preset ${preset.id} requires --endpoint`, 2);
   }
   if (!updates.has(epKey)) {
     if (preset.endpoint) {
@@ -178,6 +187,14 @@ export function applyNonInteractivePreset(
   }
   if (!updates.has(effortKey)) {
     updates.set(effortKey, preset.defaultEffort);
+  }
+  if (!updates.has(wireKey)) {
+    const effective = effectiveWire(role, existingEntries, updates, env);
+    const desired = preset.defaultWire ?? "chat";
+    const supportsResponses = preset.supportsResponses && (role === null || role === "direct" || role === "critic");
+    if (desired === "anthropic" || (effective !== desired && !(effective === "responses" && supportsResponses))) {
+      updates.set(wireKey, desired);
+    }
   }
   if (preset.kind === "local") {
     if (role !== null && !updates.has(envKey) && !updates.has(directKey)) {

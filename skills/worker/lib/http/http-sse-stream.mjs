@@ -20,6 +20,7 @@ class SseStreamParser {
     usage = null;
     contentParts = [];
     toolCallIdToIndex = new Map();
+    reasoningContent = [];
     reasoningParts = [];
     rawLines = [];
     toolCallsByIndex = new Map();
@@ -143,6 +144,7 @@ class SseStreamParser {
                 sawSubstantive = true;
         }
         if (typeof delta.reasoning_content === "string") {
+            this.reasoningContent.push(delta.reasoning_content);
             this.reasoningParts.push(delta.reasoning_content);
             if (delta.reasoning_content !== "")
                 sawSubstantive = true;
@@ -385,17 +387,16 @@ class SseStreamParser {
                 this.feed(readResult.value);
             }
             this.finish(finalizedEarly);
-            if (finalizedEarly) {
-                pendingRead?.catch(() => { });
-                await reader.cancel().catch(() => { });
-            }
         }
         catch (error) {
             if (error instanceof ProtocolError)
                 error.usage = this.usage;
-            pendingRead?.catch(() => { });
-            await reader.cancel().catch(() => { });
             throw error;
+        }
+        finally {
+            void pendingRead?.catch(() => { });
+            void reader.cancel().catch(() => { });
+            reader.releaseLock();
         }
         const { sawDone, finishReason, usage, toolCallsByIndex, contentParts, reasoningParts, rawLines } = this;
         if (!sawDone || finishReason === null) {
@@ -415,6 +416,7 @@ class SseStreamParser {
         return {
             content: contentParts.join(""),
             reasoning: reasoningParts.join(""),
+            ...(this.reasoningContent.length ? { reasoningContent: this.reasoningContent.join("") } : {}),
             toolCalls,
             finishReason,
             usage,
@@ -477,6 +479,7 @@ export function parseNonStreamChatJson(body, redact) {
     return {
         content,
         reasoning,
+        ...(typeof msg.reasoning_content === "string" ? { reasoningContent: msg.reasoning_content } : {}),
         toolCalls,
         finishReason,
         usage: normalizeUsage(body.usage),

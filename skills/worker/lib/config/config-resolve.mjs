@@ -216,8 +216,8 @@ export function resolveRoleConfig(role, snapshot, cli = {}, env = process.env) {
     if (effort !== "") {
         effort = normalizeEffort("EFFORT", effort);
     }
-    if (wireRaw !== "chat" && wireRaw !== "responses") {
-        throw new ConfigError(`invalid WIRE mode '${wireRaw}' (expected 'chat' or 'responses')`);
+    if (wireRaw !== "chat" && wireRaw !== "responses" && wireRaw !== "anthropic") {
+        throw new ConfigError(`invalid WIRE mode '${wireRaw}' (expected 'chat', 'responses', or 'anthropic')`);
     }
     if (wireRaw === "responses" && role !== "critic" && role !== "direct") {
         throw new ConfigError(`wire=responses is only allowed for critic and direct roles (got '${role}')`);
@@ -228,8 +228,11 @@ export function resolveRoleConfig(role, snapshot, cli = {}, env = process.env) {
     if (!contextWindowExplicit && role !== "critic" && role !== "direct") {
         contextWindow = 131_072;
     }
+    if (!maxOutputTokensExplicit && wireRaw === "anthropic") {
+        maxOutputTokens = 32_000;
+    }
     if (!maxOutputTokensExplicit && contextWindow !== null && contextWindow < 131_072) {
-        maxOutputTokens = Math.min(65_536, Math.max(1024, Math.floor(contextWindow / 2)));
+        maxOutputTokens = Math.min(maxOutputTokens, Math.max(1024, Math.floor(contextWindow / 2)));
     }
     return {
         role,

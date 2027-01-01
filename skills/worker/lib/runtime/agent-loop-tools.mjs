@@ -48,7 +48,7 @@ export async function executeBatch(context, hands, messages, calls, state) {
                 }
                 abortBatch = true;
             }
-            messages.push({ role: "tool", tool_call_id: tc.id, content: "SKIPPED" });
+            messages.push({ role: "tool", tool_call_id: tc.id, isError: true, content: "SKIPPED" });
             continue;
         }
         toolCallsExecuted += 1;
@@ -67,7 +67,7 @@ export async function executeBatch(context, hands, messages, calls, state) {
                 errors: [redact(result.output || "sandbox not applied")],
             };
         }
-        messages.push({ role: "tool", tool_call_id: tc.id, content: result.output });
+        messages.push({ role: "tool", tool_call_id: tc.id, ...(!result.ok || result.timedOut || result.interrupted ? { isError: true } : {}), content: result.output });
         if (!result.sweepOk) {
             sweepOk = false;
             survivors = result.survivors;

@@ -307,3 +307,76 @@ export function nextEffortFallback(active: string | undefined, status: number, e
   const lower = active.toLowerCase();
   return lower === "max" || lower === "xhigh" ? "high" : undefined;
 }
+
+const ANTHROPIC_EFFORT_TARGETS: readonly string[] = ["output_config.effort", "output_config"];
+
+function matchesAnthropicEffortMessage(rawMessage: string): boolean {
+  if (rawMessage === "") return false;
+  const cleanMessage = rawMessage.replace(/["'`]/g, "");
+  if (/\b(?:does\s+not|doesn'?t)\s+support\s+(?:the\s+)?effort(?![\w-])/i.test(cleanMessage)) return true;
+  const target = String.raw`(?<![a-z0-9_.-])output_config(?:\.effort)?${PARAM_END_BOUNDARY}`;
+  const before = String.raw`\b${EFFORT_REASON_WORDS}\b[^.;\n]{0,80}${target}`;
+  const after = String.raw`${target}[^.;\n]{0,80}\b${EFFORT_REASON_WORDS}\b`;
+  return new RegExp(`${before}|${after}`, "i").test(cleanMessage);
+}
+
+export function isAnthropicEffortUnsupportedError(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  if (unsupportedParameter(status, bodyText, ANTHROPIC_EFFORT_TARGETS)) return true;
+  const err = parseHttpErrorBody(bodyText);
+  if (err.param !== null) {
+    if (matchesStructuredPath(err.param.split("."), ANTHROPIC_EFFORT_TARGETS)) {
+      return EFFORT_REASON_RE.test(`${err.code} ${err.type} ${err.message}`);
+    }
+    return isReasoningEffortUnsupportedError(status, bodyText);
+  }
+  if (err.details.length > 0) {
+    let sawLoc = false;
+    for (const d of err.details) {
+      if (d.loc.length > 0) {
+        sawLoc = true;
+        if (matchesStructuredPath(d.loc, ANTHROPIC_EFFORT_TARGETS) && EFFORT_REASON_RE.test(`${d.type} ${d.msg}`)) {
+          return true;
+        }
+      } else if (matchesAnthropicEffortMessage(d.raw)) {
+        return true;
+      }
+    }
+    if (sawLoc) return isReasoningEffortUnsupportedError(status, bodyText);
+  }
+  return matchesAnthropicEffortMessage(err.message) || isReasoningEffortUnsupportedError(status, bodyText);
+}
+
+export function nextAnthropicEffortFallback(
+  active: "low" | "medium" | "high" | "xhigh" | "max" | undefined,
+  status: number,
+  bodyText: string,
+): "high" | undefined | null {
+  if (active === undefined || !isAnthropicEffortUnsupportedError(status, bodyText)) return null;
+  return active === "max" || active === "xhigh" ? "high" : undefined;
+}
+
+const OUTPUT_LIMIT = /^(?:must be\s*)?(<=?|less than(?: or equal to)?|at most|maximum(?: is| of)?|exceeds?(?: the)? maximum(?: of)?)\s*/i;
+const TOKEN_COUNT = /^(\d{1,3}(?:,\d{3})+|\d+)(?!\d|[,.]\d)/;
+
+export function parseAnthropicMaxTokensCapError(
+  status: number,
+  bodyText: string,
+  requestedMaxTokens: number,
+): number | null {
+  if (status !== 400 && status !== 422) return null;
+  const message = parseHttpErrorBody(bodyText).message || bodyText;
+  if (/\b(?:context|input|prompt|remaining)(?:\b|_)/i.test(message)) return null;
+  const suffix = /\bmax_tokens\b\s*:?\s*([^\n]+)/i.exec(message)?.[1];
+  if (!suffix) return null;
+
+  const comparison = /^([\d,]+)\s*>\s*/.exec(suffix);
+  if (comparison && Number(comparison[1]!.replaceAll(",", "")) !== requestedMaxTokens) return null;
+  const operator = comparison ?? OUTPUT_LIMIT.exec(suffix);
+  if (!operator) return null;
+  const digits = TOKEN_COUNT.exec(suffix.slice(operator[0].length))?.[1];
+  if (!digits) return null;
+  const strict = /^(?:<|less than)$/i.test(operator[1]!);
+  const limit = Number(digits.replaceAll(",", "")) - Number(strict);
+  return Number.isSafeInteger(limit) && limit >= 1 && limit < requestedMaxTokens ? limit : null;
+}

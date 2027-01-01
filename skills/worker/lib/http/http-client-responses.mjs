@@ -99,7 +99,10 @@ export async function callResponses(opts, transport = defaultTransport) {
     const makeBody = (activeEffort) => {
         const body = {
             model: opts.model,
-            input: opts.input,
+            input: typeof opts.input === "string" ? opts.input : opts.input.map((item) => {
+                const { anthropicContent: _blocks, deepSeekReasoning: _reasoning, isError: _error, ...input } = item;
+                return input;
+            }),
             store: false,
         };
         if (opts.maxOutputTokens !== undefined && opts.maxOutputTokens > 0) {

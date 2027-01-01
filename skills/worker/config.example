@@ -2,7 +2,7 @@
 #DS_MODEL=local
 #DS_ENDPOINT=http://127.0.0.1:8000/v1
 #DS_EFFORT=max                  # none | low | medium | high | max | off | minimal | xhigh
-#DS_WIRE=chat
+#DS_WIRE=chat                   # chat | responses | anthropic (responses: critic/direct only; anthropic: all 5 roles)
 DS_CONTEXT_WINDOW=131072
 #DS_MAX_OUTPUT_TOKENS=65536    # default 65536; auto-clamps to max(1024, floor(contextWindow/2)) if DS_CONTEXT_WINDOW < 131072
 #DS_TOKEN_BUDGET=1000000       # cumulative per-run token cap across all turns

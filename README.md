@@ -21,7 +21,7 @@ flowchart LR
 - **런타임 npm 의존성 0개**. 컴파일된 `skills/worker/lib/**/*.mjs`가 포함되어 일반 사용자는 `npm install`이나 TypeScript 빌드가 필요 없습니다.
 - **OS 샌드박스**. macOS는 Seatbelt가 기본으로 켜지고 Linux/WSL2는 기본값이 `off`입니다. Linux/WSL2에서는 설정 파일에 `DS_WORKER_SANDBOX=on`을 지정해 `bwrap`을 사용합니다. 네이티브 Windows는 OS 샌드박스가 없고 `on`을 지원하지 않습니다. **`off`이면 `--verify`를 포함해 파일 시스템과 네트워크 접근을 OS 샌드박스로 제한하지 않습니다.**
 - **통일된 URL + 선택적 API 키**: 로컬 모델이면 API 키를 비워두고, 외부 API면 `DS_*_API_KEY_ENV`(권장) 또는 `0600` 설정 파일의 직접 키를 사용합니다.
-- **5개 역할 개별 오버라이드**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` 전부 기본 프로필을 상속하며 역할별로 모델·엔드포인트·effort·예산을 따로 지정할 수 있습니다. `DS_WIRE=responses`는 0-도구 역할(`critic`, `direct`)에서만 지원되며, 도구를 사용하는 역할(`explorer`, `reviewer`, `worker`)은 `chat`만 허용하고 `responses`를 거부합니다.
+- **5개 역할 개별 오버라이드**: `EXPLORER | REVIEWER | WORKER | CRITIC | DIRECT` 전부 기본 프로필을 상속하며 역할별로 모델·엔드포인트·effort·예산을 따로 지정할 수 있습니다. `DS_WIRE=chat`(OpenAI 호환)과 `DS_WIRE=anthropic`(Anthropic Messages API, 공식 및 커스텀 호환 엔드포인트)은 5개 역할 모두에서 지원되며, `DS_WIRE=responses`는 0-도구 역할(`critic`, `direct`)에서만 지원됩니다.
 - **자동 `reasoning_effort` 폴백**: `local` 프리셋은 기본값으로 `DS_EFFORT=max`를 설정하며, 로컬 서버(vLLM, SGLang, llama.cpp 등)가 `reasoning_effort`를 HTTP `400`/`422`로 거부하면 해당 파라미터를 자동으로 제거해 재시도합니다(`ds-doctor --probe-effort`로 사전 확인 가능).
 - **원자적 결과 스테이징 및 워크스페이스 무결성**: 모든 실행은 잠금을 해제하기 전에 결과를 원자적으로 스테이징(`.result.staged.json` → `result.json`)하며, `ds-worker apply`는 기준 해시(base hash) 검증·고정 디스크립터·보존형 rescue 아카이브로 동시 편집 및 심볼릭 링크 교체(TOCTOU) 경합을 방어합니다.
 - **시크릿 자동 마스킹 및 안전한 자격증명 처리**: API 키와 일반 자격증명 패턴(`Bearer`, `sk-`, `fw_`, `ghp_` 등)은 JSON 구조를 보존한 채 로그·오류·JSON 출력·`/models` 프로브·`ds-worker ui` 응답에서 모두 마스킹되며, 시크릿 값처럼 보이는 `DS_*_API_KEY_ENV` 이름은 거부됩니다.
@@ -71,7 +71,7 @@ ds-doctor
 - `coralbricks`: CoralBricks (`https://inference.coralbricks.ai/v1`, `CORALBRICKS_API_KEY`)
 - `commandcode`: Command Code (`https://api.commandcode.ai/provider/v1`, `COMMAND_CODE_API_KEY` / `COMMANDCODE_API_KEY`)
 - `opencode-zen` / `opencode-go`: OpenCode Zen / Go (`https://opencode.ai/zen/v1`, `https://opencode.ai/zen/go/v1`, `OPENCODE_API_KEY`)
-- `openai`, `deepseek`, `openrouter`, `custom`
+- `openai`, `anthropic` (Claude, `https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`, `DS_WIRE=anthropic`), `google` (Gemini, `https://generativelanguage.googleapis.com/v1beta/openai`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `DS_WIRE=chat`), `deepseek`, `openrouter`, `custom` (OpenAI 호환), `custom-anthropic` (임의 Anthropic Messages API 호환 URL)
 
 비대화형 설정 예시:
 
@@ -97,7 +97,7 @@ ds-worker connect codex --mcp --unlink # Codex MCP 설정만 제거 (Codex 스�
 ds-worker connect opencode omp hermes  # 선택 툴 필요 시 연결
 ds-worker connect opencode --unlink
 
-# 로컬 웹 GUI (127.0.0.1 전용, 랜덤 세션 토큰 + CSRF/Origin 검증, API 키 원문 절대 미노출)
+# 로컬 웹 GUI (127.0.0.1 전용, EN/한국어 전환 지원, 랜덤 세션 토큰 + CSRF/Origin 검증, API 키 원문 절대 미노출)
 ds-worker ui [--port <n>] [--no-open] [--config <path>]
 ```
 
@@ -215,7 +215,7 @@ ds-worker connect codex --mcp [--unlink]       # (선택) Codex stdio MCP 브리
 
 ## 프로젝트 구조 (기여자용)
 
-`npm run build`는 `src/**/*.mts` 모듈 **144개**를 디렉터리 구조 그대로 `skills/worker/lib/**/*.mjs`에 1:1로 컴파일합니다. 도메인 폴더 17개에 139개가 있고 `src/` 루트의 진입점은 `ds-worker`, `ds-doctor`, `hands-runner`, `helper-runner`, `install` 5개입니다.
+`npm run build`는 `src/**/*.mts` 모듈 **149개**를 디렉터리 구조 그대로 `skills/worker/lib/**/*.mjs`에 1:1로 컴파일합니다. 도메인 폴더 17개에 144개가 있고 `src/` 루트의 진입점은 `ds-worker`, `ds-doctor`, `hands-runner`, `helper-runner`, `install` 5개입니다.
 
 ## 테스트 (기여자용)
 

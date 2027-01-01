@@ -1,3 +1,4 @@
+import { convertMessagesToAnthropic } from "../http/http-client-anthropic-codec.mjs";
 import { RefusalError } from "./agent-loop-runtime.mjs";
 export function estimateTokens(text) {
     return Math.ceil((Buffer.byteLength(text, "utf8") / 3) * 1.15);
@@ -31,18 +32,25 @@ export function usageTotalTokens(usage, reqPromptEst, outputEst, completionOnlyE
     }
     return Math.min(reqPromptEst + outputEst, Number.MAX_VALUE);
 }
+function estimatePrompt(context, messages) {
+    // The normalized text and tool calls duplicate the original Anthropic blocks.
+    const payload = context.config.wire === "anthropic" ? convertMessagesToAnthropic(messages) : messages;
+    return estimateTokens(JSON.stringify(payload));
+}
+function needsToolHistory(context, messages) {
+    return context.config.wire === "anthropic" && messages.some((message) => message.role === "tool");
+}
 export function planTurn(context, budget) {
     const { opts, config, role } = context;
     const { turns, cap, spentTokens, formatRecoveryUsed, wrapUpUsed, messages, wrapUpMsg, estTools, contextWindow } = budget;
-    const promptJson = JSON.stringify(messages);
-    const estPrompt = estimateTokens(promptJson);
+    const estPrompt = estimatePrompt(context, messages);
     const estToolsInput = estPrompt + estTools;
     if (turns === 0 && config.contextWindow !== null && cap > 1 && estToolsInput >= config.contextWindow) {
         throw new RefusalError(`${role} input (${estPrompt} est tokens + ${estTools} tools) exceeds context window ${config.contextWindow}`, 2);
     }
-    const estWrapUpInput = (!wrapUpUsed && !formatRecoveryUsed)
-        ? estimateTokens(JSON.stringify([...messages, wrapUpMsg]))
-        : estPrompt;
+    const history = needsToolHistory(context, messages);
+    const wrapPrompt = wrapUpUsed || formatRecoveryUsed ? estPrompt : estimatePrompt(context, [...messages, wrapUpMsg]);
+    const estWrapUpInput = wrapPrompt + (history ? estTools : 0);
     const clampedToolsOutput = config.contextWindow !== null
         ? Math.min(config.maxOutputTokens, Math.max(0, config.contextWindow - estToolsInput))
         : config.maxOutputTokens;
@@ -70,8 +78,8 @@ export function planTurn(context, budget) {
     if (needWrapUp) {
         messages.push(wrapUpMsg);
     }
-    const requestJson = needWrapUp ? JSON.stringify(messages) : promptJson;
-    const estRequestInput = estimateTokens(requestJson) + (allowTools ? estTools : 0);
+    const sendTools = allowTools || history;
+    const estRequestInput = allowTools ? estToolsInput : estWrapUpInput;
     let turnMaxOutputTokens = config.maxOutputTokens;
     if (config.contextWindow !== null) {
         const headroom = config.contextWindow - estRequestInput;
@@ -84,20 +92,16 @@ export function planTurn(context, budget) {
         }
         turnMaxOutputTokens = Math.min(config.maxOutputTokens, headroom);
     }
-    return { ok: true, needWrapUp, allowTools, estRequestInput, turnMaxOutputTokens };
+    return { ok: true, needWrapUp, allowTools, sendTools, estRequestInput, turnMaxOutputTokens };
 }
-export function reserveFormatRecovery(context, state, finalText) {
+export function reserveFormatRecovery(context, state, assistant) {
     const { role, config } = context;
     const { messages, formatRecoveryUsed, turns, cap, spentTokens } = state;
     const recoveryMsg = {
         role: "user",
         content: `Your final report is missing required heading(s) for role '${role}'. Re-emit the complete final report with exact required headings and NO tool calls.`,
     };
-    const postAppendPrompt = estimateTokens(JSON.stringify([
-        ...messages,
-        { role: "assistant", content: finalText },
-        recoveryMsg,
-    ]));
+    const postAppendPrompt = estimatePrompt(context, [...messages, assistant, recoveryMsg]) + (needsToolHistory(context, messages) ? state.estTools : 0);
     const nextHeadroom = config.contextWindow !== null
         ? config.contextWindow - postAppendPrompt
         : Number.POSITIVE_INFINITY;
@@ -109,7 +113,7 @@ export function reserveFormatRecovery(context, state, finalText) {
         && turns < cap + 1
         && nextHeadroom > 0
         && spentTokens + nextReserve <= config.tokenBudget) {
-        messages.push({ role: "assistant", content: finalText });
+        messages.push(assistant);
         messages.push(recoveryMsg);
         return true;
     }

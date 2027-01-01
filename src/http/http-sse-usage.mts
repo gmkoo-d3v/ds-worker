@@ -2,9 +2,10 @@ import { isPlainObject } from "../platform/guards.mts";
 
 export { isPlainObject };
 
-export type ProtocolErrorCode = "EMPTY_OUTPUT" | "INCOMPLETE";
+export type ProtocolErrorCode = "EMPTY_OUTPUT" | "INCOMPLETE" | "REFUSAL" | "CONTEXT_WINDOW_EXCEEDED";
 
 export type NegotiatedChatParams = {
+  maxTokensCap?: number;
   useMaxCompletionTokens?: boolean;
   streamMode?: "true" | "false" | "omit";
   effort?: string;
@@ -14,6 +15,7 @@ export type NegotiatedChatParams = {
 
 export class ProtocolError extends Error {
   usage: TokenUsage | null = null;
+  appliedMaxTokens?: number;
   negotiated?: NegotiatedChatParams;
   readonly code?: ProtocolErrorCode;
   readonly incompleteReason?: string;
@@ -38,10 +40,18 @@ export type ToolDefinition = {
   };
 };
 
+export type AnthropicAssistantBlock = { type: string; [key: string]: unknown };
+
 export type ChatMessage =
   | { role: "system" | "user"; content: string }
-  | { role: "assistant"; content: string | null; tool_calls?: AssembledToolCall[] }
-  | { role: "tool"; tool_call_id: string; content: string };
+  | {
+      role: "assistant";
+      content: string | null;
+      tool_calls?: AssembledToolCall[];
+      anthropicContent?: AnthropicAssistantBlock[];
+      deepSeekReasoning?: string;
+    }
+  | { role: "tool"; tool_call_id: string; isError?: boolean; content: string };
 
 export type AssembledToolCall = {
   index: number;
@@ -65,12 +75,15 @@ export type ChatCompletionResult = {
   mode: "stream" | "json" | "fallback";
   content: string;
   reasoning: string;
+  anthropicContent?: AnthropicAssistantBlock[];
+  reasoningContent?: string;
   toolCalls: AssembledToolCall[];
   finishReason: string;
   usage: TokenUsage | null;
   sawDone: boolean;
   rawSse: string;
   usedStreamOptions: boolean;
+  appliedMaxTokens?: number;
   negotiated?: NegotiatedChatParams;
 };
 

@@ -36,7 +36,7 @@ export const DS_CANCEL_ALLOWED_KEYS = new Set(["run"]);
 export const MCP_TOOLS = [
     {
         name: "ds_run",
-        description: "Run a ds-worker task (blocks unless detach=true).",
+        description: "Run a ds-worker task.",
         inputSchema: {
             type: "object",
             properties: {
@@ -46,7 +46,7 @@ export const MCP_TOOLS = [
                 files: { type: "array", items: { type: "string" }, maxItems: MAX_ATTACHED_FILES },
                 model: { type: "string" },
                 effort: { type: "string" },
-                wire: { type: "string", enum: ["chat", "responses"] },
+                wire: { type: "string", enum: ["chat", "responses", "anthropic"] },
                 max_runtime: { type: "integer", minimum: 1, maximum: 86400 },
                 idle_timeout: { type: "integer", minimum: 0, maximum: 86400, description: "0 disables; bounded by max_runtime" },
                 verify: { type: "string", minLength: 1 },
@@ -59,7 +59,7 @@ export const MCP_TOOLS = [
             allOf: [
                 {
                     if: { properties: { role: { enum: ["explorer", "reviewer", "worker"] } } },
-                    then: { required: ["dir"], properties: { wire: { const: "chat" } } },
+                    then: { required: ["dir"], properties: { wire: { enum: ["chat", "anthropic"] } } },
                 },
                 {
                     if: { properties: { role: { const: "direct" } } },
@@ -167,8 +167,8 @@ export function validateDsRunArgs(args, serverCwd, cfgPath, env) {
     }
     let wire;
     if (args.wire !== undefined) {
-        if (args.wire !== "chat" && args.wire !== "responses") {
-            return { ok: false, error: "wire must be 'chat' or 'responses'" };
+        if (args.wire !== "chat" && args.wire !== "responses" && args.wire !== "anthropic") {
+            return { ok: false, error: "wire must be 'chat', 'responses', or 'anthropic'" };
         }
         if (args.wire === "responses" && typedRole !== "critic" && typedRole !== "direct") {
             return { ok: false, error: "wire='responses' is only allowed for critic and direct roles" };

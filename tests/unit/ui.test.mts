@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import type * as Ui from "../../src/ui/ui.mts";
 import { readConfigSnapshot, resolveRoleConfig, trustedConfigPath } from "../../src/config/config.mts";
+import { platformSandboxDefault } from "../../src/config/config-policy.mts";
+import { runDoctorSubprocess } from "../../src/ui/ui-state.mts";
 import { renderHtml } from "../../src/ui/ui-html.mts";
 
 const UI_URL = new URL("../../src/ui/ui.mjs", import.meta.url).href;
@@ -885,7 +887,7 @@ function makeMockEl(id = ""): MockEl {
       }
     },
     querySelector(sel: string) {
-      const m = /option\[value="([^"]+)"\]/.exec(sel);
+      const m = /option\[value="([^"]*)"\]/.exec(sel);
       if (m) return children.find((c) => c.value === m[1]) ?? null;
       return null;
     },
@@ -893,7 +895,8 @@ function makeMockEl(id = ""): MockEl {
   return el;
 }
 
-async function mountUiScript(htmlBody: string, port: number, cookie: string) {
+async function mountUiScript(htmlBody: string, port: number, cookie: string,
+  beforeState?: (setLang: (lang: string) => void, sandbox: MockEl) => void) {
   const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(htmlBody);
   assert.ok(scriptMatch, "expected inline <script> in UI HTML");
   const elements = new Map<string, MockEl>();
@@ -906,11 +909,12 @@ async function mountUiScript(htmlBody: string, port: number, cookie: string) {
     return el;
   };
   const wireSel = getEl("wire");
-  for (const val of ["", "chat", "responses"]) {
+  for (const val of ["", "chat", "anthropic", "responses"]) {
     const opt = makeMockEl();
     opt.value = val;
     wireSel.appendChild(opt);
   }
+  getEl("rt-sandbox").appendChild(makeMockEl());
   const authSel = getEl("auth-mode");
   for (const val of ["inherit", "env", "direct", "keep", "none"]) {
     const opt = makeMockEl();
@@ -957,6 +961,7 @@ async function mountUiScript(htmlBody: string, port: number, cookie: string) {
     },
   };
   runInNewContext(scriptMatch[1]!, ctx);
+  beforeState?.((lang) => runInNewContext(`setLang(${JSON.stringify(lang)})`, ctx), getEl("rt-sandbox"));
   await Promise.all(pendingFetches);
   await new Promise((r) => setTimeout(r, 15));
   return {
@@ -1168,6 +1173,13 @@ test("ui Sol #3 & Sol #4 & Sol #5 & Sol #13: preserves local auth and custom loc
     });
     assert.equal(okDefaultWire.status, 200, okDefaultWire.body);
     assert.equal(JSON.parse(okDefaultWire.body).state.profiles.default.wire, "responses");
+
+    const toolsDom = await mountUiScript(html.body, running.port, cookie);
+    await toolsDom.getEl("role-pills").children.find((p) => p.dataset.role === "worker")!.click();
+    for (const id of ["anthropic", "google", "inherit"]) {
+      await toolsDom.getEl("preset-grid").children.find((p) => p.dataset.preset === id)!.click();
+      assert.equal(toolsDom.getEl("wire").value, id === "anthropic" ? "anthropic" : "chat");
+    }
 
     // Clearing worker's chat override while DS_WIRE=responses is active must be rejected naming worker.
     const badClearWorker = await rawHttp({
@@ -1768,13 +1780,16 @@ test("ui html selector offers none..max and off effort options", () => {
 
 test("ui html offers empty platform-default options for rt-sandbox and rt-net", () => {
   const html = renderHtml("test-csrf");
-  assert.match(html, /<select id="rt-sandbox">[\s\S]*?<option value="">\(platform default\)<\/option>[\s\S]*?<\/select>/);
-  assert.match(html, /<select id="rt-net">[\s\S]*?<option value="">\(default: none\)<\/option>[\s\S]*?<\/select>/);
+  assert.equal(platformSandboxDefault("linux"), "off");
+  assert.equal(platformSandboxDefault("win32"), "off");
+  assert.equal(platformSandboxDefault("darwin"), "on");
+  assert.match(html, /<select id="rt-sandbox">[\s\S]*?<option value="">Default<\/option>[\s\S]*?<\/select>/);
+  assert.match(html, /<select id="rt-net">[\s\S]*?<option value="">Default \(none — blocked\)<\/option>[\s\S]*?<\/select>/);
 });
 
 test("ui html includes rt-dotenv selector with default, 1, and 0 options", () => {
   const html = renderHtml("test-csrf");
-  assert.match(html, /<select id="rt-dotenv">[\s\S]*?<option value="">\(default: block remote, allow loopback\)<\/option>[\s\S]*?<option value="1">[\s\S]*?<option value="0">[\s\S]*?<\/select>/);
+  assert.match(html, /<select id="rt-dotenv">[\s\S]*?<option value="">Default \(block remote, allow loopback\)<\/option>[\s\S]*?<option value="1">[\s\S]*?<option value="0">[\s\S]*?<\/select>/);
 });
 
 test("ui runtime save with unset sandbox and verifyNetwork does not write defaults", async () => {
@@ -1806,8 +1821,14 @@ test("ui runtime save with unset sandbox and verifyNetwork does not write defaul
     const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
     const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
     const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
-    const dom = await mountUiScript(html.body, running.port, cookie);
+    const dom = await mountUiScript(html.body, running.port, cookie, (setLang, sandbox) => {
+      setLang("ko");
+      assert.equal(sandbox.children[0]?.textContent, "기본값");
+      setLang("en");
+      assert.equal(sandbox.children[0]?.textContent, "Default");
+    });
     assert.equal(dom.getEl("rt-sandbox").value, "");
+    assert.equal(dom.getEl("rt-sandbox").children[0]?.textContent, "Default (" + platformSandboxDefault() + ")");
     assert.equal(dom.getEl("rt-net").value, "");
     dom.getEl("rt-idle").value = "777";
     await dom.getEl("btn-save-rt").click();
@@ -2029,6 +2050,428 @@ test("win32 native: ui uses rundll32.exe for openBrowser and starts with USERPRO
     assert.ok(running.baseUrl.startsWith("http://127.0.0.1:"));
   } finally {
     await running.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ui html includes EN/Korean toggle and anthropic wire option; state exposes anthropic/google/custom-anthropic presets", async () => {
+  const html = renderHtml("test-csrf");
+  assert.match(html, /data-lang="en">EN<\/button>/);
+  assert.match(html, /data-lang="ko">한국어<\/button>/);
+  assert.match(html, /<option value="anthropic">anthropic \(Anthropic Messages\)<\/option>/);
+
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-presets-"));
+  const home = join(root, "home");
+  const cfg = join(root, "cfg", "config");
+  mkdirSync(home, { recursive: true });
+  let seenWire: string | undefined;
+  const ui = await import(UI_URL) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: cfg,
+    home,
+    noOpen: true,
+    probeModels: async (opts) => {
+      seenWire = opts.wire;
+      if (!opts.apiKey) {
+        return {
+          ok: false,
+          status: 404,
+          models: [],
+          modelContexts: {} as Record<string, number>,
+          error: '{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}',
+        };
+      }
+      return { ok: true, status: 200, models: ["claude-sonnet-5-6"], modelContexts: { "claude-sonnet-5-6": 1000000 }, error: null };
+    },
+  });
+  try {
+    const entryRes = await rawHttp({ port: running.port, path: new URL(running.entryUrl).pathname + new URL(running.entryUrl).search });
+    const cookie = String(entryRes.headers["set-cookie"]?.[0] ?? "").split(";")[0] ?? "";
+    const pageRes = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const csrf = /const CSRF = "([a-f0-9]+)"/.exec(pageRes.body)?.[1] ?? "";
+
+    const stateRes = await rawHttp({ port: running.port, path: "/api/state", headers: { Cookie: cookie, "X-DS-Token": csrf } });
+    assert.equal(stateRes.status, 200);
+    const state = JSON.parse(stateRes.body) as {
+      presets: Array<{
+        id: string;
+        defaultWire: string;
+        endpoint: string;
+        envVars: string[];
+        quickModels: string[];
+        quickModelContexts: Record<string, number>;
+      }>;
+    };
+    const ant = state.presets.find((p) => p.id === "anthropic");
+    const goog = state.presets.find((p) => p.id === "google");
+    const oai = state.presets.find((p) => p.id === "openai");
+    const ds = state.presets.find((p) => p.id === "deepseek");
+    const customAnt = state.presets.find((p) => p.id === "custom-anthropic");
+    assert.equal(ant?.defaultWire, "anthropic");
+    assert.equal(ant?.endpoint, "https://api.anthropic.com/v1");
+    assert.deepEqual(ant?.envVars, ["ANTHROPIC_API_KEY"]);
+    assert.ok(ant?.quickModels.includes("claude-opus-5-6"));
+    assert.equal(ant?.quickModelContexts["claude-opus-5-6"], 1000000);
+    assert.equal(goog?.defaultWire, "chat");
+    assert.equal(goog?.endpoint, "https://generativelanguage.googleapis.com/v1beta/openai");
+    assert.deepEqual(goog?.envVars, ["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+    assert.ok(goog?.quickModels.includes("gemini-4-carbon"));
+    assert.equal(goog?.quickModelContexts["gemini-4-carbon"], 1048576);
+    assert.ok(oai?.quickModels.includes("gpt-6.3-astra"));
+    assert.ok(ds?.quickModels.includes("deepseek-v4-pro"));
+    assert.equal(customAnt?.defaultWire, "anthropic");
+
+    const probeRes = await rawHttp({
+      port: running.port,
+      method: "POST",
+      path: "/api/probe",
+      headers: { Cookie: cookie, "X-DS-Token": csrf, "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: "https://custom-claude.example/v1", wire: "anthropic", directApiKey: "sk-ant-test" }),
+    });
+    assert.equal(probeRes.status, 200);
+    assert.equal(seenWire, "anthropic");
+    assert.equal((JSON.parse(probeRes.body) as { hasApiKey?: boolean }).hasApiKey, true);
+
+    const probeNoKey = await rawHttp({
+      port: running.port,
+      method: "POST",
+      path: "/api/probe",
+      headers: { Cookie: cookie, "X-DS-Token": csrf, "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", wire: "chat" }),
+    });
+    assert.equal(probeNoKey.status, 200);
+    const probeNoKeyJson = JSON.parse(probeNoKey.body) as { ok: boolean; status: number; hasApiKey?: boolean };
+    assert.equal(probeNoKeyJson.ok, false);
+    assert.equal(probeNoKeyJson.status, 404);
+    assert.equal(probeNoKeyJson.hasApiKey, false);
+
+    // Mounted DOM UX checks: quickModels, dynamic #auth-env placeholder, custom URL cleanup, friendly missing-key toast.
+    const dom = await mountUiScript(pageRes.body, running.port, cookie);
+    const clickPreset = async (id: string) => {
+      const btn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === id);
+      assert.ok(btn, `expected preset button for ${id}`);
+      await btn.click();
+      await dom.flush();
+    };
+
+    await clickPreset("google");
+    assert.equal(dom.getEl("models-wrap").classList.contains("hidden"), false);
+    assert.ok(dom.getEl("models-list").children.length > 0);
+    assert.match(dom.getEl("models-hint").textContent, /Suggested models/);
+    assert.equal(dom.getEl("auth-env").placeholder, "GEMINI_API_KEY");
+    assert.equal(dom.getEl("ep-url").value, "https://generativelanguage.googleapis.com/v1beta/openai");
+
+    // Probe without API key should show friendly guidance instead of raw 404 JSON.
+    await dom.getEl("btn-probe").click();
+    await dom.flush();
+    assert.match(dom.getEl("toast").textContent, /without an API key \(HTTP 404\)/);
+    assert.doesNotMatch(dom.getEl("toast").textContent, /Requested entity was not found/);
+
+    await clickPreset("custom");
+    assert.equal(dom.getEl("ep-url").value, "");
+    assert.equal(dom.getEl("auth-env").placeholder, "API_KEY");
+
+    await clickPreset("anthropic");
+    assert.equal(dom.getEl("auth-env").placeholder, "ANTHROPIC_API_KEY");
+  } finally {
+    await running.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ui runtime pre-fills defaults, marks default vs saved badges, saves only overrides, and resets to defaults", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-rt-defaults-"));
+  const home = join(root, "home");
+  const xdg = join(root, "xdg");
+  const skill = join(root, "skill");
+  const cfgDir = join(root, "cfg");
+  const cfg = join(cfgDir, "config");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(xdg, { recursive: true, mode: 0o700 });
+  mkdirSync(skill, { recursive: true, mode: 0o700 });
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+  writeFileSync(cfg, "DS_ENDPOINT=http://127.0.0.1:8000/v1\nDS_MODEL=m1\n", { mode: 0o600 });
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: cfg,
+    home,
+    xdgConfigHome: xdg,
+    skillDir: skill,
+    env: {},
+    probeModels: async () => ({ ok: true, status: 200, models: [], modelContexts: {}, error: null }),
+  });
+  try {
+    const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+    const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+    const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const csrf = /const CSRF = "([a-f0-9]+)";/.exec(html.body)![1]!;
+    const stateRes = await rawHttp({ port: running.port, path: "/api/state", headers: { Cookie: cookie, "X-DS-Token": csrf } });
+    assert.equal(stateRes.status, 200);
+    const state = JSON.parse(stateRes.body) as {
+      runtimeDefaults: { idleTimeout: string; maxRuntime: string; stateDir: string };
+    };
+    assert.equal(state.runtimeDefaults.idleTimeout, "1200");
+    assert.equal(state.runtimeDefaults.maxRuntime, "3600");
+    assert.ok(state.runtimeDefaults.stateDir.length > 0);
+
+    const dom = await mountUiScript(html.body, running.port, cookie);
+    assert.equal(dom.getEl("rt-idle").value, "1200");
+    assert.equal(dom.getEl("rt-max").value, "3600");
+    assert.equal(dom.getEl("rt-state").value, state.runtimeDefaults.stateDir);
+    assert.equal(dom.getEl("rt-badge-idle").textContent, "default");
+    assert.equal(dom.getEl("rt-badge-max").textContent, "default");
+    assert.equal(dom.getEl("rt-badge-state").textContent, "default");
+
+    // Editing only idle timeout saves only DS_IDLE_TIMEOUT, leaving untouched defaults unpersisted.
+    dom.getEl("rt-idle").value = "900";
+    await dom.getEl("btn-save-rt").click();
+    await dom.flush();
+    const afterSave = readFileSync(cfg, "utf8");
+    assert.match(afterSave, /^DS_IDLE_TIMEOUT=900$/m);
+    assert.doesNotMatch(afterSave, /^DS_MAX_RUNTIME=/m);
+    assert.doesNotMatch(afterSave, /^DS_STATE_DIR=/m);
+    assert.equal(dom.getEl("rt-badge-idle").textContent, "saved");
+    assert.equal(dom.getEl("rt-badge-max").textContent, "default");
+
+    // Reset button clears overrides and restores pre-filled defaults.
+    await dom.getEl("btn-reset-rt").click();
+    await dom.flush();
+    const afterReset = readFileSync(cfg, "utf8");
+    assert.doesNotMatch(afterReset, /^DS_IDLE_TIMEOUT=/m);
+    assert.equal(dom.getEl("rt-idle").value, "1200");
+    assert.equal(dom.getEl("rt-badge-idle").textContent, "default");
+
+    // Editing a previously saved override back to the default value deletes it from config.
+    dom.getEl("rt-idle").value = "888";
+    await dom.getEl("btn-save-rt").click();
+    await dom.flush();
+    assert.match(readFileSync(cfg, "utf8"), /^DS_IDLE_TIMEOUT=888$/m);
+    dom.getEl("rt-idle").value = "1200";
+    await dom.getEl("btn-save-rt").click();
+    await dom.flush();
+    assert.doesNotMatch(readFileSync(cfg, "utf8"), /^DS_IDLE_TIMEOUT=/m);
+    assert.equal(dom.getEl("rt-badge-idle").textContent, "default");
+  } finally {
+    await running.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ui isolates wire inheritance, preserves doctor output across language switches, protects local 404 errors, clears direct key on preset switch, and checks probe wire origin", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-audit-"));
+  const home = join(root, "home");
+  const xdg = join(root, "xdg");
+  const skill = join(root, "skill");
+  const cfgDir = join(root, "cfg");
+  const cfg = join(cfgDir, "config");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(xdg, { recursive: true, mode: 0o700 });
+  mkdirSync(skill, { recursive: true, mode: 0o700 });
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+  writeFileSync(
+    cfg,
+    [
+      "DS_ENDPOINT=https://api.anthropic.com/v1",
+      "DS_MODEL=claude-opus-5-6",
+      "DS_WIRE=anthropic",
+      "DS_API_KEY_ENV=ANTHROPIC_API_KEY",
+      "DS_REVIEWER_ENDPOINT=https://custom-relay.example/v1",
+      "DS_REVIEWER_MODEL=relay-claude",
+      "DS_WORKER_ENDPOINT=http://127.0.0.1:8000/v1",
+    ].join("\n") + "\n",
+    { mode: 0o600 },
+  );
+  let lastProbeWire: string | undefined;
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: cfg,
+    home,
+    xdgConfigHome: xdg,
+    skillDir: skill,
+    env: {},
+    probeModels: async (opts) => {
+      lastProbeWire = opts.wire;
+      if (opts.endpoint.includes("googleapis")) {
+        return { ok: true, status: 200, models: ["abc$&xyz"], modelContexts: { "abc$&xyz": 32768 }, error: null };
+      }
+      if (opts.endpoint.includes("127.0.0.1")) {
+        return { ok: false, status: 404, models: [], modelContexts: {} as Record<string, number>, error: "local 404 not found" };
+      }
+      return { ok: true, status: 200, models: ["relay-claude"], modelContexts: {} as Record<string, number>, error: null };
+    },
+  });
+  try {
+    const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+    const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+    const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const csrf = /const CSRF = "([a-f0-9]+)";/.exec(html.body)![1]!;
+
+    // /api/probe must NOT inherit storedWire=anthropic when probing a different origin without explicit wire.
+    const diffOriginProbe = await rawHttp({
+      port: running.port,
+      method: "POST",
+      path: "/api/probe",
+      headers: { Cookie: cookie, "X-DS-Token": csrf, "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: "https://other-host.example/v1", role: "default" }),
+    });
+    assert.equal(diffOriginProbe.status, 200);
+    assert.equal(lastProbeWire, "chat");
+
+    // Verify piNote preserves <code>~/.pi</code> markup.
+    assert.match(html.body, /<span data-i18n="connect\.piNotePre">Official <\/span><code>~\/\.pi<\/code><span data-i18n="connect\.piNotePost"> is never touched\.<\/span>/);
+
+    const dom = await mountUiScript(html.body, running.port, cookie);
+    // Reviewer has custom URL and no wire override; inherits DS_WIRE=anthropic -> custom-anthropic and probes with anthropic.
+    const reviewerPill = dom.getEl("role-pills").children.find((p) => p.dataset.role === "reviewer")!;
+    await reviewerPill.click();
+    await dom.flush();
+    await dom.getEl("btn-probe").click();
+    await dom.flush();
+    assert.equal(lastProbeWire, "anthropic");
+
+    await dom.getEl("role-pills").children.find((p) => p.dataset.role === "worker")!.click();
+    await dom.getEl("btn-probe").click();
+    assert.equal(lastProbeWire, "anthropic");
+    const preset = (id: string) => dom.getEl("preset-grid").children.find((b) => b.dataset.preset === id)!.click();
+    await preset("custom-anthropic");
+    assert.equal(dom.getEl("ep-url").value, "");
+    await preset("google");
+    await dom.getEl("btn-probe").click();
+    await dom.getEl("models-list").children[0]!.click();
+    assert.equal(dom.getEl("model-id").value, "abc$&xyz");
+    assert.equal(dom.getEl("ctx-window").value, "32768");
+    assert.ok(dom.getEl("toast").textContent.includes("abc$&xyz"));
+    await preset("anthropic");
+    assert.equal(dom.getEl("model-id").value, "");
+    assert.equal(dom.getEl("ctx-window").value, "");
+    await preset("google");
+    await dom.getEl("models-list").children[0]!.click();
+    await preset("inherit");
+    assert.equal(dom.getEl("model-id").value, "");
+    assert.equal(dom.getEl("ctx-window").value, "");
+    await reviewerPill.click();
+
+    // Switching reviewer to OpenAI when Default is anthropic sets #wire to "chat".
+    const openAiBtn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === "openai")!;
+    await openAiBtn.click();
+    assert.equal(dom.getEl("wire").value, "chat");
+
+    // Typing a direct key and switching presets clears #auth-direct.
+    dom.getEl("auth-direct").value = "sk-temp-secret";
+    const antBtn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === "anthropic")!;
+    await antBtn.click();
+    assert.equal(dom.getEl("auth-direct").value, "");
+    assert.equal(dom.getEl("wire").value, "anthropic");
+
+    // Clicking inherit clears #wire back to "".
+    const inheritBtn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === "inherit")!;
+    await inheritBtn.click();
+    assert.equal(dom.getEl("wire").value, "");
+
+    // Local preset HTTP 404 shows raw error instead of missing-key guidance.
+    const localBtn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === "local")!;
+    await localBtn.click();
+    await dom.getEl("btn-probe").click();
+    await dom.flush();
+    assert.match(dom.getEl("toast").textContent, /local 404 not found/);
+    assert.doesNotMatch(dom.getEl("toast").textContent, /without an API key/);
+
+    // Custom preset defaults auth-mode to "none" so saving without auth does not 400.
+    const customBtn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === "custom")!;
+    await customBtn.click();
+    assert.equal(dom.getEl("auth-mode").value, "none");
+
+    // Switching from Fireworks (model-id "auto") to Anthropic clears stale "auto".
+    const fwBtn = dom.getEl("preset-grid").children.find((b) => b.dataset.preset === "fireworks")!;
+    dom.getEl("model-id").value = "";
+    await fwBtn.click();
+    assert.equal(dom.getEl("model-id").value, "auto");
+    await antBtn.click();
+    assert.equal(dom.getEl("model-id").value, "");
+  } finally {
+    await running.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ui doctor subprocess redacts secrets straddling the 128 KiB truncation boundary", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ds-unit-ui-doc-redact-"));
+  const home = join(root, "home");
+  const xdg = join(root, "xdg");
+  const skill = join(root, "skill");
+  const cfgDir = join(root, "cfg");
+  const cfg = join(cfgDir, "config");
+  const fakeDoctor = join(root, "fake-doctor.mjs");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(xdg, { recursive: true, mode: 0o700 });
+  mkdirSync(skill, { recursive: true, mode: 0o700 });
+  mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(skill, "SKILL.md"), "# skill\n");
+  writeFileSync(
+    cfg,
+    "DS_ENDPOINT=https://api.openai.com/v1\nDS_MODEL=gpt-6.2-sol\nDS_API_KEY_ENV=MY_SECRET_KEY\n",
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    fakeDoctor,
+    `process.stdout.write("A".repeat(128 * 1024 - 10) + "sk-boundary-secret-999999" + "B".repeat(50));\n`,
+    { mode: 0o600 },
+  );
+  const ui = (await import(UI_URL)) as typeof Ui;
+  const running = await ui.startUiServer({
+    port: 0,
+    configPath: cfg,
+    home,
+    xdgConfigHome: xdg,
+    skillDir: skill,
+    env: { MY_SECRET_KEY: "sk-boundary-secret-999999" },
+    doctorScript: fakeDoctor,
+    probeModels: async () => ({ ok: true, status: 200, models: [], modelContexts: {}, error: null }),
+  });
+  try {
+    const entryToken = new URL(running.entryUrl).searchParams.get("token")!;
+    const login = await rawHttp({ port: running.port, path: `/?token=${entryToken}` });
+    const cookie = String(login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const html = await rawHttp({ port: running.port, path: "/", headers: { Cookie: cookie } });
+    const csrf = /const CSRF = "([a-f0-9]+)";/.exec(html.body)![1]!;
+    const docRes = await rawHttp({
+      port: running.port,
+      method: "POST",
+      path: "/api/doctor",
+      headers: { Cookie: cookie, "X-DS-Token": csrf, "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "config" }),
+    });
+    assert.equal(docRes.status, 200);
+    const json = JSON.parse(docRes.body) as { output: string };
+    assert.ok(Buffer.byteLength(json.output, "utf8") <= 128 * 1024, `expected <= 128 KiB, got ${json.output.length}`);
+    assert.equal(json.output.includes("sk-boundary"), false, "secret prefix leaked at 128 KiB boundary");
+    assert.equal(json.output.includes("999999"), false, "secret suffix leaked at 128 KiB boundary");
+  } finally {
+    await running.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor clips UTF-8 at a complete character after split writes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ds-unicode-"));
+  try {
+    const script = join(root, "doctor.mjs");
+    writeFileSync(script, `
+      const data = Buffer.from("한".repeat(70000));
+      for (let i = 0; i < data.length; i += 65536) process.stdout.write(data.subarray(i, i + 65536));
+    `);
+    const result = await runDoctorSubprocess(script, "config", join(root, "config"), {}, (s) => s);
+    assert.equal(result.exitCode, 0);
+    assert.equal(Buffer.byteLength(result.output, "utf8"), 131070);
+    assert.ok(/^한+$/.test(result.output));
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,7 @@ export const MAX_CONFIG_BYTES = 1024 * 1024;
 
 export const V3_ROLES = ["explorer", "reviewer", "worker", "critic", "direct"] as const;
 export type V3Role = (typeof V3_ROLES)[number];
-export type WireMode = "chat" | "responses";
+export type WireMode = "chat" | "responses" | "anthropic";
 export type StreamUsageMode = "auto" | "on" | "off";
 export type VerifyNetworkMode = "none" | "loopback";
 
@@ -77,7 +77,7 @@ export function parseConfigValue(raw: string): { value: string; error?: string }
     return { value: "", error: "config value must not contain CR, LF, or NUL" };
   }
   const trimmed = raw.trim();
-  if (trimmed === "") return { value: "" };
+  if (trimmed === "" || /^\s+#/.test(raw)) return { value: "" };
   const quote = trimmed[0];
   if (quote === '"') {
     let out = "";

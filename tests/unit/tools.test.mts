@@ -206,12 +206,14 @@ function checkHandsImports(inject?: { file: string; source: string }): void {
   const allowed = new Set(trustedRunnerFiles("hands-runner"));
   const entry = [...allowed].find(file => basename(file) === "hands-runner.mjs");
   assert.ok(entry);
-  const sources = [...allowed].map(file => readFileSync(file, "utf8") + (inject?.file === basename(file) ? inject.source : ""));
+  // Pass paths instead of piping all module bodies through a synchronous child stdin.
   const parsed = execFileSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "-e", `
     const { SourceTextModule } = require("node:vm");
-    const sources = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const { files, inject } = JSON.parse(process.argv[1]);
+    const sources = files.map(file => require("node:fs").readFileSync(file, "utf8")
+      + (inject?.file === require("node:path").basename(file) ? inject.source : ""));
     process.stdout.write(JSON.stringify(sources.map(source => new SourceTextModule(source).dependencySpecifiers)));
-  `], { input: JSON.stringify(sources), encoding: "utf8" });
+  `, JSON.stringify({ files: [...allowed], inject })], { encoding: "utf8" });
   const imports: string[][] = JSON.parse(parsed);
   const graph = new Map([...allowed].map((file, index) => [file, imports[index]!]));
   const reached = new Set([entry]);

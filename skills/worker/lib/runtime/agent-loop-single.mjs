@@ -1,4 +1,4 @@
-import { callChatCompletions, callResponses, ProtocolError } from "../http/http-client.mjs";
+import { callAnthropicMessages, callChatCompletions, callResponses, ProtocolError } from "../http/http-client.mjs";
 import { parseCriticVerdict } from "../outcome/outcome.mjs";
 import { estimateTokens, usageTotalTokens } from "./agent-loop-budget.mjs";
 import { RefusalError, mapRequestError, stripThinkBlocks } from "./agent-loop-runtime.mjs";
@@ -122,7 +122,7 @@ export async function runSingleTurn(context) {
                 return overBudget(spent, finalText);
             return finishSingleTurn(role, finalText, spent);
         }
-        const res = await callChatCompletions({
+        const reqOpts = {
             endpoint: config.endpoint,
             model: config.model,
             apiKey: config.apiKey,
@@ -138,7 +138,10 @@ export async function runSingleTurn(context) {
             signal: cancel,
             redact,
             sessionId,
-        });
+        };
+        const res = config.wire === "anthropic"
+            ? await callAnthropicMessages(reqOpts)
+            : await callChatCompletions(reqOpts);
         const finalText = redact(stripThinkBlocks(res.content));
         const visibleChatOut = `${res.content}${res.toolCalls.length > 0 ? JSON.stringify(res.toolCalls) : ""}`;
         const spent = usageTotalTokens(res.usage, estInput, estimateTokens(`${visibleChatOut}${res.reasoning}`), estimateTokens(visibleChatOut));
@@ -163,19 +166,20 @@ export async function runSingleTurn(context) {
         return finishSingleTurn(role, finalText, spent);
     }
     catch (error) {
-        const isEmptyOutput = error instanceof ProtocolError && error.code === "EMPTY_OUTPUT";
+        if (!(error instanceof ProtocolError))
+            return mapRequestError(error, redact, 1, 0, [], 0);
+        const errorCap = error.appliedMaxTokens ?? config.maxOutputTokens;
+        const isEmptyOutput = error.code === "EMPTY_OUTPUT";
         const estErrOut = isEmptyOutput
             ? (error.observedOutput ? estimateTokens(error.observedOutput) : 0)
-            : config.maxOutputTokens;
+            : errorCap;
         const estErrCompletion = isEmptyOutput
             ? (error.observedCompletion ? estimateTokens(error.observedCompletion) : 0)
-            : config.maxOutputTokens;
-        const spent = error instanceof ProtocolError
-            ? usageTotalTokens(error.usage ?? null, estInput, estErrOut, estErrCompletion)
-            : 0;
+            : errorCap;
+        const spent = usageTotalTokens(error.usage ?? null, estInput, estErrOut, estErrCompletion);
         if (spent > config.tokenBudget)
             return overBudget(spent);
-        if (error instanceof ProtocolError && error.code === "EMPTY_OUTPUT") {
+        if (isEmptyOutput) {
             return {
                 outcome: "FINAL_ARTIFACT_MISSING",
                 execution: "failed",

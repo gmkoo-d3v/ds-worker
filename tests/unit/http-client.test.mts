@@ -1,4 +1,5 @@
 import "./isolated-env.mts";
+import { targetsDeepSeek } from "../../src/http/http-client-chat.mts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -11,16 +12,21 @@ import {
   MAX_PROBE_MODELS,
   MAX_PROBE_MODEL_ID_CHARS,
   ProtocolError,
+  callAnthropicMessages,
   callChatCompletions,
   callResponses,
   describeV3Endpoint,
   isLoopbackHost,
   mergeUsage,
+  parseAnthropicMessageJson,
+  parseAnthropicSseStream,
   parseChatSseStream,
   parseResponsesBody,
   probeModels,
   validateV3Endpoint,
 } from "../../src/http/http-client.mts";
+import { convertMessagesToAnthropic } from "../../src/http/http-client-anthropic-codec.mts";
+import { callAnthropicMessages as callAnthropicWithTransport } from "../../src/http/http-client-anthropic.mts";
 
 const REL_FIXTURES_DIR = fileURLToPath(new URL("../../../../../tools/p0-spikes/fixtures", import.meta.url));
 const FIXTURES_DIR = [
@@ -2878,5 +2884,373 @@ test("semicolon-separated model error mentioning supported effort does not trigg
       );
       assert.deepEqual(seen, ["xhigh"], `${wire} ${status}`);
     }
+  }
+});
+
+test("callAnthropicMessages handles SSE tools, consecutive role merging, effort fallback, and probeModels anthropic headers", async (t) => {
+  const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  let seq = 0;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const hdrs = Object.fromEntries(new Headers(init?.headers).entries());
+    if (new URL(url).pathname.endsWith("/models")) {
+      calls.push({ url, headers: hdrs, body: {} });
+      return Response.json({ data: [{ id: "claude-sonnet-5-6" }] });
+    }
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    calls.push({ url, headers: hdrs, body });
+    seq += 1;
+    if (seq <= 2) {
+      return Response.json({ type: "error", error: { message: "output_config is not supported" } }, { status: 400 });
+    }
+    const sse = [
+      `event: message_start`,
+      `data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5}}}`,
+      ``,
+      `event: content_block_start`,
+      `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+      ``,
+      `event: content_block_delta`,
+      `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+      ``,
+      `data: {"type":"content_block_stop","index":0}`, ``,
+      `event: content_block_start`,
+      `data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+      ``,
+      `event: content_block_delta`,
+      `data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}`,
+      ``,
+      `data: {"type":"content_block_stop","index":1}`, ``,
+      `event: content_block_start`,
+      `data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"read","input":{}}}`,
+      ``,
+      `event: content_block_delta`,
+      `data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.ts\\"}"}}`,
+      ``,
+      `data: {"type":"content_block_stop","index":2}`, ``,
+      `event: message_delta`,
+      `data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}`,
+      ``,
+      `event: message_stop`,
+      `data: {"type":"message_stop"}`,
+      ``,
+    ].join("\n");
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+  });
+
+  const res = await callAnthropicMessages({
+    endpoint: "https://relay.example/v1",
+    model: "claude-sonnet-5-6",
+    apiKey: "sk-ant-test-key",
+    effort: "xhigh",
+    maxOutputTokens: 1024,
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "u1" },
+      { role: "user", content: "u2" },
+    ],
+    tools: [{ type: "function", function: { name: "read", description: "read file", parameters: { type: "object" } } }],
+  });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0]!.url, "https://relay.example/v1/messages");
+  assert.equal(calls[0]!.headers["x-api-key"], "sk-ant-test-key");
+  assert.equal(calls[0]!.headers["anthropic-version"], "2023-06-01");
+  assert.equal(calls[0]!.body.system, "sys");
+  assert.deepEqual(calls[0]!.body.output_config, { effort: "xhigh" });
+  assert.equal((calls[0]!.body.messages as unknown[]).length, 1);
+  assert.deepEqual(calls[1]!.body.output_config, { effort: "high" });
+  assert.equal(calls[2]!.body.output_config, undefined);
+  assert.equal(res.content, "hi");
+  assert.equal(res.reasoning, "plan");
+  assert.equal(res.finishReason, "tool_calls");
+  assert.deepEqual(res.toolCalls, [{ index: 0, id: "tu_1", type: "function", function: { name: "read", arguments: "{\"path\":\"a.ts\"}" } }]);
+  assert.deepEqual(res.usage, { prompt_tokens: 15, completion_tokens: 7, total_tokens: 22 });
+
+  const probe = await probeModels({ endpoint: "https://relay.example/v1", apiKey: "sk-ant-test-key", wire: "anthropic" });
+  assert.equal(probe.ok, true);
+  assert.deepEqual(probe.models, ["claude-sonnet-5-6"]);
+  assert.equal(new URL(calls[3]!.url).searchParams.get("limit"), "1000");
+  assert.equal(calls[3]!.headers["x-api-key"], "sk-ant-test-key");
+  assert.equal(calls[3]!.headers["anthropic-version"], "2023-06-01");
+});
+
+function sseStreamFromText(text: string): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(enc.encode(text));
+      controller.close();
+    },
+  });
+}
+
+test("Anthropic codec and SSE parser reject truncated streams, bad tool_use input, duplicate index, post-stop deltas, conflicting stop_reason, oversized initialInput, and preserve error usage", async (t) => {
+  // 1. Truncated SSE stream without message_stop throws ProtocolError with usage.
+  const truncated = [
+    `event: message_start`,
+    `data: {"type":"message_start","message":{"usage":{"input_tokens":12}}}`,
+    ``,
+    `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`, ``,
+    `event: content_block_delta`,
+    `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}`,
+    ``,
+    `event: message_delta`,
+    `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(truncated)),
+    (err: unknown) => err instanceof ProtocolError && /truncated anthropic SSE/i.test(err.message) && err.usage?.total_tokens === 15,
+  );
+
+  // 2. Non-object tool_use.input rejected in both JSON and SSE.
+  assert.throws(
+    () => parseAnthropicMessageJson({
+      role: "assistant",
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "tu_bad", name: "read", input: "not-an-object" }],
+    }),
+    (err: unknown) => err instanceof ProtocolError && /JSON object/.test(err.message),
+  );
+  const badInputSse = [
+    `data: {"type":"message_start"}`, ``,
+    `event: content_block_start`,
+    `data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_bad","name":"read","input":[1,2,3]}}`,
+    ``,
+    `event: message_delta`,
+    `data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+    ``,
+    `event: message_stop`,
+    `data: {"type":"message_stop"}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(badInputSse)),
+    (err: unknown) => err instanceof ProtocolError && /JSON object/.test(err.message),
+  );
+
+  // 3. initialInput enforces maxArgsBytes.
+  const hugeInitial = [
+    `data: {"type":"message_start"}`, ``,
+    `event: content_block_start`,
+    `data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_big","name":"write","input":{"p":"${"x".repeat(100)}"}}}`,
+    ``,
+    `event: message_stop`,
+    `data: {"type":"message_stop"}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(hugeInitial), { maxArgsBytes: 20 }),
+    (err: unknown) => err instanceof ProtocolError && /exceeded 20 bytes/.test(err.message),
+  );
+
+  // 4. Duplicate block index rejected.
+  const dupIdx = [
+    `data: {"type":"message_start"}`, ``,
+    `event: content_block_start`,
+    `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}`,
+    ``,
+    `event: content_block_start`,
+    `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"b"}}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(dupIdx)),
+    (err: unknown) => err instanceof ProtocolError && /duplicate content block index 0/.test(err.message),
+  );
+
+  // 5. Delta after stop_reason rejected.
+  const postStop = [
+    `data: {"type":"message_start"}`, ``,
+    `event: message_delta`,
+    `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+    ``,
+    `event: content_block_delta`,
+    `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sneaky"}}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(postStop)),
+    (err: unknown) => err instanceof ProtocolError && /after stop_reason/.test(err.message),
+  );
+
+  // 6. Conflicting stop_reason rejected.
+  const conflictStop = [
+    `data: {"type":"message_start"}`, ``,
+    `event: message_delta`,
+    `data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+    ``,
+    `event: message_delta`,
+    `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(conflictStop)),
+    (err: unknown) => err instanceof ProtocolError && /conflicting stop_reason/.test(err.message),
+  );
+
+  // 7. JSON data error frame merges usage before throwing.
+  const errWithUsage = [
+    `event: message_start`,
+    `data: {"type":"message_start","message":{"usage":{"input_tokens":8}}}`,
+    ``,
+    `data: {"type":"error","error":{"message":"overloaded"},"usage":{"output_tokens":4}}`,
+    ``,
+  ].join("\n");
+  await assert.rejects(
+    () => parseAnthropicSseStream(sseStreamFromText(errWithUsage)),
+    (err: unknown) => err instanceof ProtocolError && /overloaded/.test(err.message) && err.usage?.total_tokens === 12,
+  );
+
+  // 8. Post-message_stop drain guard resolves cleanly even if stream never closes.
+  const enc = new TextEncoder();
+  let lingeringController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const lingering = new ReadableStream<Uint8Array>({
+    start(controller) {
+      lingeringController = controller;
+      controller.enqueue(enc.encode([
+        `data: {"type":"message_start"}`, ``,
+        `event: content_block_start`,
+        `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}`,
+        ``,
+        `data: {"type":"content_block_stop","index":0}`, ``,
+        `event: message_delta`,
+        `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+        ``,
+        `event: message_stop`,
+        `data: {"type":"message_stop"}`,
+        ``,
+        ``,
+      ].join("\n")));
+      // Intentionally do NOT close controller until after parseAnthropicSseStream resolves.
+    },
+  });
+  const drained = await parseAnthropicSseStream(lingering);
+  assert.equal(drained.content, "ok");
+  assert.equal(drained.finishReason, "stop");
+  assert.equal(drained.sawDone, true);
+  try { lingeringController?.close(); } catch {}
+
+  // 9. convertMessagesToAnthropic skips empty user content and rejects non-object outbound tool_calls args.
+  const conv = convertMessagesToAnthropic([
+    { role: "user", content: "" },
+    { role: "user", content: "hi" },
+  ]);
+  assert.deepEqual(conv.messages, [{ role: "user", content: [{ type: "text", text: "hi" }] }]);
+  assert.throws(
+    () => convertMessagesToAnthropic([
+      { role: "assistant", content: null, tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: "r", arguments: "[1,2]" } }] },
+    ]),
+    (err: unknown) => err instanceof ProtocolError && /JSON object/.test(err.message),
+  );
+
+  // 10. Unrelated 400 error mentioning "best-effort" must NOT trigger effort stripping.
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts += 1;
+    return Response.json({ type: "error", error: { message: "best-effort parsing failed" } }, { status: 400 });
+  });
+  await assert.rejects(
+    () => callAnthropicWithTransport({
+      endpoint: "https://relay.example/v1",
+      model: "claude-sonnet-5-6",
+      apiKey: "sk-ant-test-key",
+      effort: "high",
+      messages: [{ role: "user", content: "hi" }],
+    }),
+    (err: unknown) => err instanceof HttpClientError && err.status === 400,
+  );
+  assert.equal(attempts, 1);
+});
+
+test("callAnthropicMessages retries once on max_tokens cap 400, sends tool_choice none, and skips timeout controller on conversion failure", async (t) => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    seenBodies.push(body);
+    if (seenBodies.length === 1) {
+      return Response.json({ type: "error", error: { message: "max_tokens: 65536 > 64000, which is the maximum allowed" } }, { status: 400 });
+    }
+    return Response.json({
+      id: "msg_cap",
+      type: "message",
+      role: "assistant",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "ok" }],
+      usage: { input_tokens: 5, output_tokens: 2 },
+    });
+  });
+  const res = await callAnthropicMessages({
+    endpoint: "https://relay.example/v1",
+    model: "claude-sonnet-5-6",
+    apiKey: "sk-ant-test-key",
+    maxOutputTokens: 65536,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "list", description: "list", parameters: { type: "object" } } }],
+    toolChoice: "none",
+  });
+  assert.equal(res.content, "ok");
+  assert.equal(seenBodies.length, 2);
+  assert.equal(seenBodies[0]!.max_tokens, 65536);
+  assert.equal(seenBodies[1]!.max_tokens, 64000);
+  assert.deepEqual(seenBodies[1]!.tool_choice, { type: "none" });
+  assert.ok(Array.isArray(seenBodies[1]!.tools) && seenBodies[1]!.tools.length === 1);
+
+  let tcCreated = 0;
+  await assert.rejects(
+    () => callAnthropicWithTransport(
+      {
+        endpoint: "https://relay.example/v1",
+        model: "claude-sonnet-5-6",
+        apiKey: "sk-ant-test-key",
+        messages: [
+          { role: "assistant", content: null, tool_calls: [{ index: 0, id: "t1", type: "function", function: { name: "r", arguments: "not-json" } }] },
+        ],
+      },
+      {
+        validateV3Endpoint,
+        joinEndpointPath: (parsed, suffix) => `${parsed.url.href.replace(/\/$/, "")}/${suffix}`,
+        readBoundedText: async (r) => r.text(),
+        makeTimeoutController: () => {
+          tcCreated += 1;
+          return { signal: new AbortController().signal, abortReason: () => null, touch: () => {}, dispose: () => {} };
+        },
+      },
+    ),
+    (err: unknown) => err instanceof ProtocolError && /JSON object/.test(err.message),
+  );
+  assert.equal(tcCreated, 0);
+});
+
+test("DeepSeek reasoning replay requires a trusted host and OpenRouter namespace", () => {
+  for (const host of ["api.openai.com", "api.anthropic.com", "api.deepseek.com.example", "evil.example",
+    "0.0.0.0", "[::]", "[::ffff:0:0]", "127.0.0.1", "[::1]"]) {
+    for (const model of ["deepseek-r1", "deepseek/deepseek-v4-pro"]) {
+      assert.equal(targetsDeepSeek(`https://${host}/v1`, model), false, host);
+    }
+  }
+  assert.equal(targetsDeepSeek("https://api.deepseek.com/v1", "deepseek-chat"), true);
+  assert.equal(targetsDeepSeek("https://openrouter.ai/api/v1", "deepseek/deepseek-r1"), true);
+  assert.equal(targetsDeepSeek("https://openrouter.ai/api/v1", "deepseek-r1"), false);
+});
+
+test("Chat SSE releases its reader without waiting for cancellation", { timeout: 2000 }, async () => {
+  const valid = 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  for (const mode of ["drain", "error", "eof"]) {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.from(mode === "error" ? "data: {\n\n" : valid));
+        if (mode === "eof") controller.close();
+      },
+      cancel() {
+        cancelled = true;
+        return new Promise<void>(() => {});
+      },
+    });
+    if (mode === "error") await assert.rejects(parseChatSseStream(body), ProtocolError);
+    else assert.equal((await parseChatSseStream(body)).content, "ok");
+    assert.equal(cancelled, mode !== "eof");
+    assert.equal(body.locked, false);
   }
 });

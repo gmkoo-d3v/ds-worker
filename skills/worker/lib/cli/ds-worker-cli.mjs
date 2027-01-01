@@ -41,7 +41,7 @@ options:
   --api-key-env <VAR>        override env var name holding the API key
   --effort <level>           override reasoning effort (none|low|medium|high|max|off|minimal|xhigh)
   --variant <level>          alias for --effort
-  --wire <chat|responses>    override wire protocol (responses only for critic/direct)
+  --wire <chat|responses|anthropic>  override wire protocol (responses only for critic/direct)
   --max-runtime <sec>        give the run up after this long
   --detach                   start in background and return immediately with run ID & PID
   --json                     print the result as one JSON v2 object

@@ -1,3 +1,4 @@
+import { convertMessagesToAnthropic } from "../http/http-client-anthropic-codec.mts";
 import type { ChatMessage, TokenUsage } from "../http/http-client.mts";
 import { RefusalError, type TurnContext } from "./agent-loop-runtime.mts";
 
@@ -51,15 +52,24 @@ type TurnBudget = {
   contextWindow: number;
 };
 
+function estimatePrompt(context: TurnContext, messages: ChatMessage[]): number {
+  // The normalized text and tool calls duplicate the original Anthropic blocks.
+  const payload = context.config.wire === "anthropic" ? convertMessagesToAnthropic(messages) : messages;
+  return estimateTokens(JSON.stringify(payload));
+}
+
+function needsToolHistory(context: TurnContext, messages: ChatMessage[]): boolean {
+  return context.config.wire === "anthropic" && messages.some((message) => message.role === "tool");
+}
+
 export function planTurn(
   context: TurnContext,
   budget: TurnBudget,
-): { ok: true; needWrapUp: boolean; allowTools: boolean; estRequestInput: number; turnMaxOutputTokens: number }
+): { ok: true; needWrapUp: boolean; allowTools: boolean; sendTools: boolean; estRequestInput: number; turnMaxOutputTokens: number }
   | { ok: false; outcome: "TOKEN_BUDGET_EXCEEDED" | "FAILED"; error: string } {
   const { opts, config, role } = context;
   const { turns, cap, spentTokens, formatRecoveryUsed, wrapUpUsed, messages, wrapUpMsg, estTools, contextWindow } = budget;
-  const promptJson = JSON.stringify(messages);
-  const estPrompt = estimateTokens(promptJson);
+  const estPrompt = estimatePrompt(context, messages);
   const estToolsInput = estPrompt + estTools;
 
   if (turns === 0 && config.contextWindow !== null && cap > 1 && estToolsInput >= config.contextWindow) {
@@ -69,9 +79,9 @@ export function planTurn(
     );
   }
 
-  const estWrapUpInput = (!wrapUpUsed && !formatRecoveryUsed)
-    ? estimateTokens(JSON.stringify([...messages, wrapUpMsg]))
-    : estPrompt;
+  const history = needsToolHistory(context, messages);
+  const wrapPrompt = wrapUpUsed || formatRecoveryUsed ? estPrompt : estimatePrompt(context, [...messages, wrapUpMsg]);
+  const estWrapUpInput = wrapPrompt + (history ? estTools : 0);
   const clampedToolsOutput = config.contextWindow !== null
     ? Math.min(config.maxOutputTokens, Math.max(0, config.contextWindow - estToolsInput))
     : config.maxOutputTokens;
@@ -104,8 +114,8 @@ export function planTurn(
     messages.push(wrapUpMsg);
   }
 
-  const requestJson = needWrapUp ? JSON.stringify(messages) : promptJson;
-  const estRequestInput = estimateTokens(requestJson) + (allowTools ? estTools : 0);
+  const sendTools = allowTools || history;
+  const estRequestInput = allowTools ? estToolsInput : estWrapUpInput;
 
   let turnMaxOutputTokens = config.maxOutputTokens;
   if (config.contextWindow !== null) {
@@ -119,13 +129,13 @@ export function planTurn(
     }
     turnMaxOutputTokens = Math.min(config.maxOutputTokens, headroom);
   }
-  return { ok: true, needWrapUp, allowTools, estRequestInput, turnMaxOutputTokens };
+  return { ok: true, needWrapUp, allowTools, sendTools, estRequestInput, turnMaxOutputTokens };
 }
 
 export function reserveFormatRecovery(
   context: TurnContext,
-  state: Pick<TurnBudget, "messages" | "formatRecoveryUsed" | "turns" | "cap" | "spentTokens">,
-  finalText: string,
+  state: Pick<TurnBudget, "messages" | "formatRecoveryUsed" | "turns" | "cap" | "spentTokens" | "estTools">,
+  assistant: ChatMessage,
 ): boolean {
   const { role, config } = context;
   const { messages, formatRecoveryUsed, turns, cap, spentTokens } = state;
@@ -133,11 +143,7 @@ export function reserveFormatRecovery(
     role: "user",
     content: `Your final report is missing required heading(s) for role '${role}'. Re-emit the complete final report with exact required headings and NO tool calls.`,
   };
-  const postAppendPrompt = estimateTokens(JSON.stringify([
-    ...messages,
-    { role: "assistant", content: finalText },
-    recoveryMsg,
-  ]));
+  const postAppendPrompt = estimatePrompt(context, [...messages, assistant, recoveryMsg]) + (needsToolHistory(context, messages) ? state.estTools : 0);
   const nextHeadroom = config.contextWindow !== null
     ? config.contextWindow - postAppendPrompt
     : Number.POSITIVE_INFINITY;
@@ -151,7 +157,7 @@ export function reserveFormatRecovery(
     && nextHeadroom > 0
     && spentTokens + nextReserve <= config.tokenBudget
   ) {
-    messages.push({ role: "assistant", content: finalText });
+    messages.push(assistant);
     messages.push(recoveryMsg);
     return true;
   }

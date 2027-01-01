@@ -7,6 +7,7 @@ import type { ConfigSnapshot, ResolvedRoleConfig } from "../config/config.mts";
 import {
   HttpClientError,
   ProtocolError,
+  callAnthropicMessages,
   callChatCompletions,
   callResponses,
   describeV3Endpoint,
@@ -25,6 +26,10 @@ import {
 const OFF = "run ds-doctor outside any outer sandbox; disabling the sandbox is trusted-home-config only and removes every boundary";
 const INITIAL_LIVE_PROBE_MAX_TOKENS = 512;
 const RETRY_LIVE_PROBE_MAX_TOKENS = 2048;
+
+function canRaiseCap(error: unknown): boolean {
+  return isOutputCapExhaustedError(error) && !(error instanceof ProtocolError && error.negotiated?.maxTokensCap);
+}
 
 function isOutputCapExhaustedError(error: unknown): boolean {
   if (!(error instanceof ProtocolError)) return false;
@@ -54,8 +59,9 @@ export function runSandboxProbes(
   if (sbPolicy.value === "on" && !isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
     report("DS_WORKER_SANDBOX=on needs macOS (sandbox-exec) or Linux (bwrap)", false);
   } else if (sbPolicy.value === "on" && isOsSandboxSupportedPlatform(process.platform) && sbPolicy.error === null) {
-    const tempBase = mkdtempSync(join(tmpdir(), "ds-doctor-v3-"));
+    let tempBase: string | null = null;
     try {
+      tempBase = mkdtempSync(join(tmpdir(), "ds-doctor-v3-"));
       if (sbBackend === "bwrap") {
         const bwrapBin = resolveBwrapPath();
         if (bwrapBin !== null) {
@@ -112,7 +118,7 @@ export function runSandboxProbes(
     } catch (error) {
       report(`v3 sandbox probe error: ${error instanceof Error ? error.message : String(error)}`, false);
     } finally {
-      rmSync(tempBase, { recursive: true, force: true });
+      if (tempBase !== null) rmSync(tempBase, { recursive: true, force: true });
     }
   } else if (sbPolicy.value === "off") {
     if (IS_WIN32) {
@@ -132,7 +138,7 @@ export async function runModelAndLiveProbes(
   probeEffort: boolean,
   { report, out, redact, stopped, cancelSignal }: DoctorContext,
 ): Promise<boolean> {
-  const modelProbes = new Map<string, { endpoint: string; apiKey: string; roles: string[] }>();
+  const modelProbes = new Map<string, { endpoint: string; apiKey: string; wire: ResolvedRoleConfig["wire"]; roles: string[] }>();
   const modelProbeKeyByRole = new Map<string, string>();
   for (const cfg of resolvedRoles) {
     if (cfg.endpoint === "") continue;
@@ -142,11 +148,11 @@ export async function runModelAndLiveProbes(
     } catch {
       continue;
     }
-    const key = `${cfg.normalizedEndpoint}${validated.url.search}\0${cfg.apiKey}`;
+    const key = `${cfg.normalizedEndpoint}${validated.url.search}\0${cfg.apiKey}\0${cfg.wire}`;
     modelProbeKeyByRole.set(cfg.role, key);
     const existing = modelProbes.get(key);
     if (existing) existing.roles.push(cfg.role);
-    else modelProbes.set(key, { endpoint: cfg.endpoint, apiKey: cfg.apiKey, roles: [cfg.role] });
+    else modelProbes.set(key, { endpoint: cfg.endpoint, apiKey: cfg.apiKey, wire: cfg.wire, roles: [cfg.role] });
   }
 
   const modelsByKey = new Map<string, string[]>();
@@ -156,12 +162,14 @@ export async function runModelAndLiveProbes(
     const res = await probeModels({
       endpoint: entry.endpoint,
       apiKey: entry.apiKey,
+      wire: entry.wire,
       timeoutMs: 5000,
       signal: cancelSignal,
       redact,
     });
     if (res.ok) {
-      modelsByKey.set(key, res.models);
+      if (res.incomplete) out("warn  incomplete /models listing");
+      else modelsByKey.set(key, res.models);
       report(`GET /models ${desc} [${entry.roles.join(",")}] (${res.models.length} model(s))`, true);
     } else {
       report(`GET /models ${desc} [${entry.roles.join(",")}]: ${res.error ?? `HTTP ${res.status}`}`, false);
@@ -220,6 +228,27 @@ export async function runModelAndLiveProbes(
         if (res.content.trim() === "") {
           throw new ProtocolError("empty assistant content in responses live probe");
         }
+      } else if (entry.wire === "anthropic") {
+        const res = await callAnthropicMessages({
+          endpoint: entry.endpoint,
+          model: entry.model,
+          apiKey: entry.apiKey,
+          messages: [{ role: "user", content: "Reply with OK." }],
+          effort,
+          allowEffortFallback: !probeEffort,
+          maxOutputTokens,
+          deadlineMs,
+          idleTimeoutMs: 10_000,
+          signal: cancelSignal,
+          redact,
+          sessionId: randomUUID(),
+        });
+        if (res.toolCalls.length > 0) {
+          throw new ProtocolError(`unexpected tool_calls (${res.toolCalls.length}) in 0-tool anthropic live probe`);
+        }
+        if (res.content.trim() === "") {
+          throw new ProtocolError("empty assistant content in anthropic live probe");
+        }
       } else {
         const res = await callChatCompletions({
           endpoint: entry.endpoint,
@@ -249,7 +278,7 @@ export async function runModelAndLiveProbes(
       try {
         await runProbe(entry.effort || undefined, initialMaxTokens);
       } catch (firstError) {
-        if (isOutputCapExhaustedError(firstError) && retryMaxTokens > initialMaxTokens) {
+        if (canRaiseCap(firstError) && retryMaxTokens > initialMaxTokens) {
           if (await stopped()) return true;
           usedMaxTokens = retryMaxTokens;
           await runProbe(entry.effort || undefined, retryMaxTokens);
@@ -262,8 +291,9 @@ export async function runModelAndLiveProbes(
       const msg = redact(error instanceof Error ? error.message : String(error));
       const isHttp4xx = error instanceof HttpClientError && (error.status === 400 || error.status === 422);
       const isTokenParamError = isHttp4xx && /max_tokens|max_completion_tokens/i.test(msg);
-      const isEffortError = isHttp4xx && /effort|reasoning/i.test(msg);
+      const isEffortError = isHttp4xx && /effort|reasoning|output_config/i.test(msg);
       if (isOutputCapExhaustedError(error)) {
+        if (error instanceof ProtocolError) usedMaxTokens = error.appliedMaxTokens ?? usedMaxTokens;
         report(`${label}: output-token cap exhausted at ${usedMaxTokens} tokens (${msg})`, false);
       } else if (probeEffort && entry.effort !== "" && isTokenParamError) {
         report(`${label}: token-parameter mismatch (${msg})`, false);
@@ -272,7 +302,7 @@ export async function runModelAndLiveProbes(
           try {
             await runProbe(undefined, initialMaxTokens);
           } catch (noEffortFirstError) {
-            if (isOutputCapExhaustedError(noEffortFirstError) && retryMaxTokens > initialMaxTokens) {
+            if (canRaiseCap(noEffortFirstError) && retryMaxTokens > initialMaxTokens) {
               if (await stopped()) return true;
               await runProbe(undefined, retryMaxTokens);
             } else {

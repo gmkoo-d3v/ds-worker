@@ -37,10 +37,13 @@ function trustedSnapshot(path, ls, active) {
         return active;
     return readConfigSnapshotFrom(path);
 }
+export function platformSandboxDefault(platform = process.platform) {
+    return platform === "darwin" ? "on" : "off";
+}
 export function sandboxPolicyFor(activeConfigPath, stateDir, activeSnapshot) {
     const warnings = [];
     const trustedPath = trustedConfigPath();
-    const def = process.platform === "darwin" ? "on" : "off";
+    const def = platformSandboxDefault();
     if (process.env.DS_WORKER_SANDBOX) {
         warnings.push("DS_WORKER_SANDBOX in the environment is ignored; configure it in the trusted home config instead");
     }

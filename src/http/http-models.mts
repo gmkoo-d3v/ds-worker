@@ -4,7 +4,7 @@ import {
   isFireworksEndpoint,
   sortFireworksModels,
 } from "./fireworks-catalog.mts";
-import { buildRedactor } from "../config/config.mts";
+import { buildRedactor, type WireMode } from "../config/config.mts";
 
 const CTRL_RE = /[\r\n\0]/;
 
@@ -36,6 +36,7 @@ export type ProbeModelsOptions = {
   redact?: (text: string) => string;
   includeDocsFallback?: boolean;
   docsBaseUrl?: string;
+  wire?: WireMode;
 };
 
 export type ProbeModelsResult = {
@@ -45,6 +46,7 @@ export type ProbeModelsResult = {
   modelContexts: Record<string, number>;
   error: string | null;
   source?: string;
+  incomplete?: boolean;
   warning?: string | null;
 };
 
@@ -157,7 +159,7 @@ function parseModelsPayload(
     if (models.length >= MAX_PROBE_MODELS) break;
     if (!isPlainObject(item)) continue;
     let ctx: number | null = null;
-    for (const key of ["context_length", "contextLength", "max_model_len", "context_window", "max_context_length"] as const) {
+    for (const key of ["max_input_tokens", "context_length", "contextLength", "max_model_len", "context_window", "max_context_length"] as const) {
       const val = item[key];
       if (typeof val === "number" && Number.isSafeInteger(val) && val > 0) {
         ctx = val;
@@ -199,7 +201,7 @@ function parseModelsPayload(
 }
 
 type SingleModelsFetchResult =
-  | { ok: true; status: number; models: string[]; modelContexts: Record<string, number> }
+  | { ok: true; status: number; more?: boolean; cursor?: string; models: string[]; modelContexts: Record<string, number> }
   | { ok: false; status: number | null; error: string };
 
 async function fetchModelsJson(
@@ -229,7 +231,10 @@ async function fetchModelsJson(
     if (!result.ok) {
       return { ok: false, status: res.status, error: result.error };
     }
-    return { ok: true, status: res.status, models: result.models, modelContexts: result.modelContexts };
+    const more = isPlainObject(parsed) && parsed.has_more === true;
+    const cursor = isPlainObject(parsed) && typeof parsed.last_id === "string"
+      ? sanitizeModelId(parsed.last_id, redact) ?? "" : "";
+    return { ok: true, status: res.status, models: result.models, modelContexts: result.modelContexts, more, cursor };
   } catch (error) {
     const why = tc.abortReason();
     const msg = why !== null ? `request aborted (${why})` : error instanceof Error ? error.message : String(error);
@@ -266,31 +271,56 @@ export async function probeModelsImpl(opts: ProbeModelsOptions, deps: ProbeModel
     };
   }
   const url = deps.joinEndpointPath(parsedEndpoint, "models");
-  const headers: Record<string, string> = apiKey === "" ? {} : { Authorization: `Bearer ${apiKey}` };
+  const isAnthropic = opts.wire === "anthropic" || (opts.wire === undefined && parsedEndpoint.url.hostname === "api.anthropic.com");
+  let probeUrl = url;
+  if (isAnthropic) {
+    const u = new URL(url);
+    if (!u.searchParams.has("limit")) u.searchParams.set("limit", "1000");
+    probeUrl = u.href;
+  }
+  const headers: Record<string, string> = isAnthropic
+    ? { "anthropic-version": "2023-06-01", ...(apiKey === "" ? {} : { "x-api-key": apiKey }) }
+    : (apiKey === "" ? {} : { Authorization: `Bearer ${apiKey}` });
   const timeoutMs = opts.timeoutMs ?? 5000;
   const deadlineMs = performance.now() + timeoutMs;
   const tc = deps.makeTimeoutController(opts.signal, deadlineMs, undefined);
   const fireworksRegion = isFireworksEndpoint(opts.endpoint);
 
   try {
-    if (fireworksRegion === null) {
-      const res = await fetchModelsJson(url, headers, tc, redact, deps.readBoundedText);
-      if (!res.ok) {
-        return {
-          ok: false,
-          status: res.status,
-          models: [],
-          modelContexts: emptyModelContexts(),
-          error: res.error,
-        };
+    if (fireworksRegion === null || isAnthropic) {
+      const models = new Set<string>();
+      const cursors = new Set<string>();
+      const modelContexts = emptyModelContexts();
+      for (;;) {
+        const page = await fetchModelsJson(probeUrl, headers, tc, redact, deps.readBoundedText);
+        if (!page.ok) {
+          if (!cursors.size) return { ...page, models: [], modelContexts };
+          return {
+            ok: true, status: page.status, models: [...models], modelContexts, error: null,
+            incomplete: true, warning: `Incomplete /models listing: ${page.error}`,
+          };
+        }
+        for (const id of page.models) {
+          if (models.size >= MAX_PROBE_MODELS) break;
+          models.add(id);
+          if (!Object.hasOwn(modelContexts, id) && Object.hasOwn(page.modelContexts, id)) {
+            modelContexts[id] = page.modelContexts[id]!;
+          }
+        }
+        const full = models.size >= MAX_PROBE_MODELS;
+        const cursor = page.cursor;
+        if (!isAnthropic || !page.more || full || !cursor || cursors.has(cursor) || cursors.size >= MAX_PROBE_MODELS - 1) {
+          const incomplete = full || (isAnthropic && page.more);
+          return {
+            ok: true, status: page.status, models: [...models], modelContexts, error: null,
+            ...(incomplete ? { incomplete: true, warning: "Incomplete /models listing" } : {}),
+          };
+        }
+        cursors.add(cursor);
+        const next = new URL(probeUrl);
+        next.searchParams.set("after_id", cursor);
+        probeUrl = next.href;
       }
-      return {
-        ok: true,
-        status: res.status,
-        models: res.models,
-        modelContexts: res.modelContexts,
-        error: null,
-      };
     }
 
     const primaryPromise = fetchModelsJson(url, headers, tc, redact, deps.readBoundedText);

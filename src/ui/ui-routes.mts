@@ -101,8 +101,28 @@ export async function handleProbeRoute(
       }
     }
     const probeSnap = readConfigSnapshot(targetConfig);
+    const pRole = rolePrefix(role);
+    const storedEp = probeSnap.error === null
+      ? (probeSnap.entries.get(`${pRole}ENDPOINT`) || probeSnap.entries.get("DS_ENDPOINT") || "")
+      : "";
+    let wireSameOrigin = false;
+    try {
+      wireSameOrigin = storedEp !== "" && endpoint !== ""
+        && normalizeEndpointForBinding(storedEp) === normalizeEndpointForBinding(endpoint);
+    } catch {
+      wireSameOrigin = false;
+    }
+    const storedWire = probeSnap.error === null && wireSameOrigin
+      ? (probeSnap.entries.get(`${pRole}WIRE`) || probeSnap.entries.get("DS_WIRE") || "")
+      : "";
+    const rawWire = typeof body.wire === "string" && body.wire.trim() !== ""
+      ? body.wire.trim()
+      : storedWire;
+    const probeWire = rawWire === "anthropic" || rawWire === "responses" || rawWire === "chat"
+      ? rawWire
+      : "chat";
     const redact = buildRedactor(collectSecretValues(probeSnap, env, apiKey === "" ? [] : [apiKey]));
-    const result = await probe({ endpoint, apiKey, timeoutMs: 5000, redact, includeDocsFallback: true });
+    const result = await probe({ endpoint, apiKey, wire: probeWire, timeoutMs: 5000, redact, includeDocsFallback: true });
     const safeModels = result.models.map((m) => redact(m));
     const safeContexts = Object.create(null) as Record<string, number>;
     for (const [k, v] of Object.entries(result.modelContexts)) {
@@ -111,6 +131,7 @@ export async function handleProbeRoute(
     sendJson(res, 200, {
       ok: result.ok,
       status: result.status,
+      hasApiKey: apiKey !== "",
       models: safeModels,
       modelContexts: safeContexts,
       source: typeof result.source === "string" && result.source !== "" ? redact(result.source) : null,

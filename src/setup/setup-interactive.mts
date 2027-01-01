@@ -1,5 +1,5 @@
 import {
-  V3_ROLES, type V3Role,
+  V3_ROLES, type V3Role, type WireMode,
   buildRedactor,
   collectSecretValues,
   isSecretLikeEnvName,
@@ -15,11 +15,12 @@ import {
   firstDetectedEnv,
   parseLocalEndpointDefaults,
   readEnv,
+  sameEndpointOrigin,
 } from "./setup-presets.mts";
 import type { SetupPreset } from "./setup-presets.mts";
 import { describeV3Endpoint, probeModels, validateV3Endpoint } from "../http/http-client.mts";
 import { SetupError, validateSetupEntry } from "./setup-storage.mts";
-import { API_KEY_ENV_RE, sanitizeForTty, PRESET_BY_ID, readTtyLine, roleKey } from "./setup-args.mts";
+import { effectiveWire, API_KEY_ENV_RE, sanitizeForTty, PRESET_BY_ID, readTtyLine, roleKey } from "./setup-args.mts";
 import type { SetupOptions, ParsedSetupArgs } from "./setup-args.mts";
 
 export async function runInteractiveSetup(
@@ -76,6 +77,8 @@ class SetupWizard {
     if (endpointError !== null) return endpointError;
     const authError = await this.resolveAuth();
     if (authError !== null) return authError;
+    const wireError = await this.selectWire();
+    if (wireError !== null) return wireError;
     const modelError = await this.selectModel();
     if (modelError !== null) return modelError;
     return this.promptRemainingFields();
@@ -149,7 +152,9 @@ class SetupWizard {
       } else if (activePreset?.endpoint) {
         endpoint = activePreset.endpoint;
       } else {
-        let safeDefaultEp = "https://api.openai.com/v1";
+        let safeDefaultEp = activePreset?.id === "custom-anthropic"
+          ? "https://api.anthropic.com/v1"
+          : "https://api.openai.com/v1";
         if (existingEp !== "") {
           try {
             validateV3Endpoint(existingEp, false);
@@ -199,6 +204,16 @@ class SetupWizard {
       endpointSameOrigin = false;
     }
 
+    const envKey = envValue(env, "DS_API_KEY");
+    const envRef = envValue(env, "DS_API_KEY_ENV");
+    const useEnvAuth = envKey !== undefined || envRef !== undefined;
+    const baseKey = useEnvAuth ? envKey : existingEntries.get("DS_API_KEY");
+    const baseEnvRef = useEnvAuth ? envRef : existingEntries.get("DS_API_KEY_ENV");
+    const savedEndpoint = existingEntries.get("DS_ENDPOINT") ?? "";
+    const baseEndpoint = envValue(env, "DS_ENDPOINT") || savedEndpoint;
+    const inheritsBase = role !== null && !existingEntries.has(apiKeyName) && !existingEntries.has(apiKeyEnvName)
+      && sameEndpointOrigin(endpoint, baseEndpoint)
+      && (useEnvAuth || sameEndpointOrigin(endpoint, savedEndpoint));
     if (promptApiKey) {
       const secret = await secretPrompt(`${apiKeyName} (input hidden, leave empty to skip): `);
       if (secret === null) {
@@ -229,11 +244,8 @@ class SetupWizard {
     } else if (activePreset?.kind === "local") {
       if (!updates.has(apiKeyEnvName) && !updates.has(apiKeyName)) {
         const roleHasAuth = (existingEntries.get(apiKeyName) ?? "") !== "" || (existingEntries.get(apiKeyEnvName) ?? "") !== "";
-        const baseHasAuth = role !== null && (
-          (existingEntries.get("DS_API_KEY") ?? "") !== ""
-          || (existingEntries.get("DS_API_KEY_ENV") ?? "") !== ""
-          || (envValue(env, "DS_API_KEY") ?? "") !== ""
-          || (envValue(env, "DS_API_KEY_ENV") ?? "") !== ""
+        const baseHasAuth = role !== null && Boolean(
+          envKey || envRef || existingEntries.get("DS_API_KEY") || existingEntries.get("DS_API_KEY_ENV"),
         );
         if (endpointSameOrigin && roleHasAuth) {
         } else {
@@ -250,7 +262,8 @@ class SetupWizard {
     } else {
       const detected = firstDetectedEnv(activePreset, env);
       const hasExistingDirectKey = endpointSameOrigin && (existingEntries.get(apiKeyName) ?? "") !== "";
-      if (detected !== null && !hasExistingDirectKey) {
+      const inherit = inheritsBase && Boolean(baseKey || baseEnvRef);
+      if (detected !== null && !hasExistingDirectKey && !inherit) {
         const confirm = await linePrompt(`Use detected ${detected} from environment? (Y/n)`, "Y");
         if (confirm === null) { stderr.write("ds-worker setup: cancelled\n"); return 130; }
         if (!/^n/i.test(confirm.trim())) {
@@ -272,10 +285,12 @@ class SetupWizard {
         if (hasExistingDirectKey) {
           stdout.write(`  [${keepChoice}] Keep existing saved API key\n`);
         }
-        const authPick = await linePrompt("Auth", hasExistingDirectKey ? keepChoice : "1");
+        if (inherit) stdout.write("  [0] Inherit default authentication\n");
+        const authPick = await linePrompt("Auth", inherit ? "0" : hasExistingDirectKey ? keepChoice : "1");
         if (authPick === null) { stderr.write("ds-worker setup: cancelled\n"); return 130; }
         const choice = authPick.trim();
-        if (hasExistingDirectKey && choice === keepChoice) {
+        if ((inherit && choice === "0") || (hasExistingDirectKey && choice === keepChoice)) {
+          // Resolve the saved binding below without creating a role override.
         } else if (choice === "2") {
           const secret = await secretPrompt(`${apiKeyName} (input hidden, leave empty to skip): `);
           if (secret === null) {
@@ -323,20 +338,37 @@ class SetupWizard {
       }
     }
 
-    if (probeKey === "" && !explicitNoAuth && !authChanged && endpointSameOrigin) {
-      const existingEnvRef = existingEntries.get(apiKeyEnvName) ?? "";
-      if (
-        existingEnvRef !== ""
-        && API_KEY_ENV_RE.test(existingEnvRef)
-        && !isSecretLikeEnvName(existingEnvRef, env)
-        && readEnv(env, existingEnvRef) !== ""
-      ) {
-        probeKey = readEnv(env, existingEnvRef);
-      } else if ((existingEntries.get(apiKeyName) ?? "") !== "") {
-        probeKey = existingEntries.get(apiKeyName)!;
+    if (probeKey === "" && !explicitNoAuth && !authChanged && (endpointSameOrigin || inheritsBase)) {
+      const ref = inheritsBase ? baseEnvRef : existingEntries.get(apiKeyEnvName);
+      const key = inheritsBase ? baseKey : existingEntries.get(apiKeyName);
+      if (ref && API_KEY_ENV_RE.test(ref) && !isSecretLikeEnvName(ref, env)) {
+        probeKey = readEnv(env, ref);
+      } else if (!ref && key) {
+        probeKey = key;
       }
     }
     this.probeKey = probeKey;
+    return null;
+  }
+
+  private async selectWire(): Promise<number | null> {
+    const { parsed: { updates }, env, existingEntries, linePrompt, stderr } = this.context;
+    const { role, endpoint, activePreset } = this;
+    const key = roleKey(role, "WIRE");
+    if (updates.has(key)) return null;
+    const previous = existingEntries.get(roleKey(role, "ENDPOINT")) || existingEntries.get("DS_ENDPOINT") || "";
+    const current = effectiveWire(role, existingEntries, updates, env);
+    const same = sameEndpointOrigin(endpoint, previous);
+    const acceptsResponses = activePreset?.supportsResponses || !activePreset || activePreset.id === "custom";
+    const reusable = same && (current !== "responses" || (acceptsResponses && (role === "direct" || role === "critic" || !role)));
+    const desired: WireMode = activePreset?.defaultWire ?? (reusable ? current : "chat");
+    if (role === "direct" || role === "critic") {
+      const answer = await linePrompt(key + " (chat|responses|anthropic)", desired);
+      if (answer === null) { stderr.write("ds-worker setup: cancelled\n"); return 130; }
+      updates.set(key, answer.trim());
+    } else if (desired !== current || activePreset?.defaultWire === "anthropic") {
+      updates.set(key, desired);
+    }
     return null;
   }
 
@@ -380,9 +412,11 @@ class SetupWizard {
         const probeSnap = readConfigSnapshot(targetConfig);
         const redact = buildRedactor(collectSecretValues(probeSnap, env, probeKey === "" ? [] : [probeKey]));
         const cleanProbeText = (s: string): string => redact(sanitizeForTty(redact(s)));
+        const probeWire = effectiveWire(role, existingEntries, updates, env);
         const probeRes = await probe({
           endpoint,
           apiKey: probeKey,
+          wire: probeWire,
           timeoutMs: 5000,
           includeDocsFallback: true,
           redact,
@@ -392,6 +426,7 @@ class SetupWizard {
           if (isFireworksPreset) {
             mergeContextMap(FIREWORKS_MODEL_CONTEXTS, false);
           }
+          mergeContextMap(activePreset?.quickModelContexts, false);
           if (typeof probeRes.source === "string" && probeRes.source !== "") {
             const safeSrc = cleanProbeText(probeRes.source);
             probeSource = safeSrc !== "" ? safeSrc : null;
@@ -399,19 +434,16 @@ class SetupWizard {
           if (typeof probeRes.warning === "string" && probeRes.warning !== "") {
             stderr.write(`ds-worker setup: note: ${cleanProbeText(probeRes.warning)}\n`);
           }
-          if (isFireworksPreset && probeRes.models.length > 0) {
-            if (quickModels.includes("auto")) pushUnique("auto");
-            for (const m of probeRes.models) pushUnique(cleanProbeText(m));
-            for (const q of quickModels) pushUnique(q);
-          } else {
-            for (const q of quickModels) pushUnique(q);
-            for (const m of probeRes.models) pushUnique(cleanProbeText(m));
-          }
+          const docsFallback = isFireworksPreset && probeRes.source === "fireworks-docs";
+          if (docsFallback && quickModels.includes("auto")) pushUnique("auto");
+          for (const m of probeRes.models) pushUnique(cleanProbeText(m));
+          if (docsFallback || !candidates.length) for (const q of quickModels) pushUnique(q);
         } else {
           for (const q of quickModels) pushUnique(q);
           if (isFireworksPreset) {
             mergeContextMap(FIREWORKS_MODEL_CONTEXTS, false);
           }
+          mergeContextMap(activePreset?.quickModelContexts, false);
           if (probeRes.error) {
             stderr.write(`ds-worker setup: note: /models probe unavailable (${cleanProbeText(probeRes.error)}); enter model manually\n`);
           }
@@ -421,6 +453,7 @@ class SetupWizard {
         if (isFireworksPreset) {
           mergeContextMap(FIREWORKS_MODEL_CONTEXTS, false);
         }
+        mergeContextMap(activePreset?.quickModelContexts, false);
       }
 
       if (candidates.length === 0) {
@@ -447,9 +480,7 @@ class SetupWizard {
           if (filtered.length > shown.length) {
             stdout.write(`  ... ${filtered.length - shown.length} more (type /keyword to filter, or /all to show all)\n`);
           }
-          const defaultChoice = shown.includes(activePreset?.defaultModel ?? "")
-            ? activePreset!.defaultModel!
-            : shown.includes(existingModel) ? existingModel : shown[0]!;
+          const defaultChoice = filtered.includes(existingModel) ? existingModel : shown[0]!;
           const ans = await linePrompt("Model (number, /filter, or ID)", sanitizeForTty(defaultChoice));
           if (ans === null) { stderr.write("ds-worker setup: cancelled\n"); return 130; }
           const trimmed = ans.trim();
@@ -471,8 +502,17 @@ class SetupWizard {
             continue;
           }
           const num = Number.parseInt(trimmed, 10);
-          if (Number.isInteger(num) && String(num) === trimmed && num >= 1 && num <= shown.length) {
-            selectedModel = shown[num - 1]!;
+          if (trimmed.startsWith("id:") && trimmed.length > 3) {
+            selectedModel = trimmed.slice(3);
+          } else if (candidates.includes(trimmed)) {
+            selectedModel = trimmed;
+          } else if (Number.isInteger(num) && String(num) === trimmed) {
+            if (num >= 1 && num <= shown.length) {
+              selectedModel = shown[num - 1]!;
+            } else {
+              stdout.write(`Invalid selection '${trimmed}' (choose 1-${shown.length}, /filter, or model ID).\n`);
+              continue;
+            }
           } else {
             selectedModel = trimmed;
           }
@@ -491,7 +531,6 @@ class SetupWizard {
     const { role, activePreset, selectedModel, modelContexts } = this;
     const effKey = roleKey(role, "EFFORT");
     const cwKey = roleKey(role, "CONTEXT_WINDOW");
-    const wireKey = roleKey(role, "WIRE");
     if (!updates.has(effKey)) {
       const effDef = existingEntries.get(effKey) || activePreset?.defaultEffort || "max";
       const v = await linePrompt(`${effKey} (none|low|medium|high|max|off|minimal|xhigh)`, effDef);
@@ -518,12 +557,6 @@ class SetupWizard {
           updates.set(cwKey, trimmedCw);
         }
       }
-    }
-    if (!updates.has(wireKey) && (role === "critic" || role === "direct")) {
-      const wireDef = existingEntries.get(wireKey) || "chat";
-      const v = await linePrompt(`${wireKey} (chat|responses)`, wireDef);
-      if (v === null) { stderr.write("ds-worker setup: cancelled\n"); return 130; }
-      updates.set(wireKey, v.trim());
     }
     return null;
   }

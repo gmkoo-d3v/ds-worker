@@ -462,4 +462,87 @@ DS_ALLOW_DOTENV=bogus run --config
 check "Item 3.1: invalid DS_ALLOW_DOTENV fails --config with exit 1" \
   eval '[ "$RC" -eq 1 ] && grep -q "FAIL  DS_ALLOW_DOTENV invalid" "$TMP/out"'
 
+cat >"$TMP/ant_server.mjs" <<'NODE'
+import http from "node:http";
+const server = http.createServer(async (req, res) => {
+  const ver = req.headers["anthropic-version"];
+  const key = req.headers["x-api-key"];
+  if (ver !== "2023-06-01" || key !== "sk-ant-mock-123456") {
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "missing anthropic headers" } }));
+    return;
+  }
+  const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (reqUrl.pathname === "/v1/models") {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (reqUrl.searchParams.has("partial")) {
+      res.end(JSON.stringify({ data: [{ id: "first" }], has_more: true }));
+      return;
+    }
+    res.end(JSON.stringify(reqUrl.searchParams.get("after_id") === "first"
+      ? { data: [{ id: "custom-claude-model", max_input_tokens: 1000000 }] }
+      : { data: [{ id: "first" }], has_more: true, last_id: "first" }));
+    return;
+  }
+  if (reqUrl.pathname === "/v1/messages") {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (body.model === "cap-model") {
+      console.error(body.max_tokens);
+      res.writeHead(body.max_tokens > 128 ? 400 : 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body.max_tokens > 128
+        ? { error: { message: "max_tokens must be <= 128" } }
+        : { role: "assistant", content: [], stop_reason: "max_tokens" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      id: "msg_doc", type: "message", role: "assistant", stop_reason: "end_turn",
+      content: [{ type: "text", text: "OK" }],
+      usage: { input_tokens: 4, output_tokens: 1 },
+    }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => { console.log(server.address().port); });
+NODE
+node "$TMP/ant_server.mjs" >"$TMP/ant.port" 2>"$TMP/ant-caps" &
+ANT_PID=$!
+for _ in $(seq 1 50); do [ -s "$TMP/ant.port" ] && break; sleep 0.05; done
+ANT_PORT="$(cat "$TMP/ant.port")"
+printf 'DS_MODEL=custom-claude-model\nDS_ENDPOINT=http://127.0.0.1:%s/v1\nDS_WIRE=anthropic\nDS_API_KEY=sk-ant-mock-123456\nDS_CONTEXT_WINDOW=200000\n' "$ANT_PORT" >"$DS_CONFIG"
+chmod 600 "$DS_CONFIG"
+RC=0
+env -u DS_MODEL -u DS_ENDPOINT -u DS_API_KEY -u DS_API_KEY_ENV -u DS_WIRE "$DOC" --live >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "custom anthropic endpoint passes ds-doctor --live with x-api-key and anthropic-version" \
+  eval '[ "$RC" -eq 0 ] && grep -q "^ok    GET /models .*2 model(s)" "$TMP/out" && ! grep -q "not listed" "$TMP/out" && grep -q "^ok    live probe .*wire=anthropic" "$TMP/out"'
+
+RC=0
+env -u DS_ENDPOINT -u DS_API_KEY -u DS_API_KEY_ENV -u DS_WIRE DS_MODEL=cap-model "$DOC" --live >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "doctor reports negotiated cap without retrying above it" \
+  eval '[ "$RC" -eq 1 ] && grep -q "output-token cap exhausted at 128 tokens" "$TMP/out" && [ "$(xargs < "$TMP/ant-caps")" = "512 128" ]'
+
+RC=0
+printf 'DS_MODEL=custom-claude-model\nDS_ENDPOINT=http://127.0.0.1:%s/v1?partial=1\nDS_WIRE=anthropic\nDS_API_KEY=sk-ant-mock-123456\nDS_CONTEXT_WINDOW=200000\n' "$ANT_PORT" >"$DS_CONFIG"
+env -u DS_MODEL -u DS_ENDPOINT -u DS_API_KEY -u DS_API_KEY_ENV -u DS_WIRE "$DOC" >"$TMP/out" 2>"$TMP/err" || RC=$?
+kill "$ANT_PID" 2>/dev/null || true
+wait "$ANT_PID" 2>/dev/null || true
+check "doctor suppresses missing-model warnings for incomplete pages" \
+  eval 'grep -q "incomplete /models listing" "$TMP/out" && ! grep -q "not listed" "$TMP/out"'
+
+if [ "$(id -u)" -ne 0 ] && [ "$(uname -s)" != "MINGW64_NT" ]; then
+  mkdir -p "$TMP/ro_tmp"
+  chmod 500 "$TMP/ro_tmp"
+  printf 'DS_MODEL=localllm\nDS_ENDPOINT=http://127.0.0.1:8000/v1\nDS_CONTEXT_WINDOW=131072\n' >"$DS_CONFIG"
+  chmod 600 "$DS_CONFIG"
+  RC=0
+  TMPDIR="$TMP/ro_tmp" env -u DS_MODEL -u DS_ENDPOINT -u DS_API_KEY -u DS_API_KEY_ENV -u DS_WIRE "$DOC" --offline >"$TMP/out" 2>"$TMP/err" || RC=$?
+  chmod 700 "$TMP/ro_tmp"
+  check "read-only TMPDIR reports sandbox probe error without uncaught mkdtempSync crash" \
+    eval '[ "$RC" -eq 1 ] && grep -q "FAIL  v3 sandbox probe error:" "$TMP/out" && ! grep -q "at mkdtempSync" "$TMP/err"'
+fi
+
 finish

@@ -1,9 +1,28 @@
 export const UI_HTML_SCRIPT_CORE = `let STATE = null;
 let ACTIVE_ROLE = "default";
 let ACTIVE_PRESET = "local";
+let autoModel = "";
+let autoContext = "";
+
+function clearProviderDefaults() {
+  if ($("model-id").value === autoModel) $("model-id").value = "";
+  if ($("ctx-window").value === autoContext) $("ctx-window").value = "";
+  autoModel = autoContext = "";
+}
+
+function inheritedWire() {
+  return ACTIVE_ROLE === "default" ? "chat" : STATE?.profiles?.default?.wire || "chat";
+}
+
+function compatibleWire(wire) {
+  return wire === "responses" && ["worker", "reviewer", "explorer"].includes(ACTIVE_ROLE) ? "chat" : wire;
+}
+
 let PROBE_SEQ = 0;
 let PROBED_MODELS = [];
 let PROBED_CTX = Object.create(null);
+let MODELS_HINT_STATE = { kind: "none", count: 0 };
+let DOC_HAS_OUTPUT = false;
 let LOCAL_EP_BASE = {
   raw: "",
   protocol: "http:",
@@ -81,16 +100,32 @@ function setProbedContexts(primary, fallback) {
   PROBED_CTX = next;
 }
 
+function renderModelsHint() {
+  const hint = $("models-hint");
+  if (!hint) return;
+  if (MODELS_HINT_STATE.kind === "quick") {
+    hint.textContent = t("models.hintQuick");
+  } else if (MODELS_HINT_STATE.kind === "live") {
+    hint.textContent = t("models.hintLive", { count: MODELS_HINT_STATE.count });
+  } else {
+    hint.textContent = "";
+  }
+}
+
 function applyPresetQuickModels(p) {
   const quick = Array.isArray(p?.quickModels) ? p.quickModels : [];
   if (quick.length > 0) {
     PROBED_MODELS = [...quick];
     setProbedContexts(p?.quickModelContexts, null);
+    MODELS_HINT_STATE = { kind: "quick", count: quick.length };
+    renderModelsHint();
     $("models-wrap").classList.remove("hidden");
     renderModels();
   } else {
     PROBED_MODELS = [];
     PROBED_CTX = Object.create(null);
+    MODELS_HINT_STATE = { kind: "none", count: 0 };
+    renderModelsHint();
     $("models-wrap").classList.add("hidden");
     renderModels();
   }
@@ -126,6 +161,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
   });
 });
 
+document.querySelectorAll(".lang-btn").forEach((btn) => {
+  btn.addEventListener("click", () => { setLang(btn.dataset.lang); });
+});
+
 function currentPreset() {
   if (ACTIVE_PRESET === "inherit") return null;
   return (STATE?.presets || []).find((p) => p.id === ACTIVE_PRESET) || null;
@@ -134,7 +173,7 @@ function currentPreset() {
 function renderConfigError() {
   const banner = $("cfg-error-banner");
   if (STATE && STATE.configError) {
-    banner.textContent = "Config error: " + STATE.configError;
+    banner.textContent = t("cfg.errorPrefix") + STATE.configError;
     banner.classList.remove("hidden");
   } else {
     banner.textContent = "";
@@ -146,12 +185,12 @@ function updateEndpointPreview() {
   if (ACTIVE_PRESET === "inherit") {
     const defEp = STATE?.profiles?.default?.endpoint || "";
     $("ep-preview").textContent = defEp
-      ? "Endpoint: (inherit from Default: " + defEp + ")"
-      : "Endpoint: (inherit from Default)";
+      ? t("ep.prefix") + t("ep.inheritVal", { ep: defEp })
+      : t("ep.prefix") + t("ep.inherit");
     return;
   }
   const ep = computeEndpoint();
-  $("ep-preview").textContent = ep ? "Endpoint: " + ep : "";
+  $("ep-preview").textContent = ep ? t("ep.prefix") + ep : "";
 }
 
 function updateAuthUI() {
@@ -159,13 +198,34 @@ function updateAuthUI() {
   $("auth-env-wrap").classList.toggle("hidden", mode !== "env");
   $("auth-direct-wrap").classList.toggle("hidden", mode !== "direct");
   const p = currentPreset();
+  const authEnvInput = $("auth-env");
+  if (authEnvInput) {
+    if (p?.envVars?.[0]) authEnvInput.placeholder = p.envVars[0];
+    else if (ACTIVE_PRESET === "custom-anthropic") authEnvInput.placeholder = "ANTHROPIC_API_KEY";
+    else authEnvInput.placeholder = "API_KEY";
+  }
   const badge = $("env-badge");
   const detected = (p?.envVars || []).find((v) => STATE.detectedEnvVars[v]);
   if (detected) {
-    badge.textContent = "Detected in env: " + detected;
+    badge.textContent = t("auth.detected", { name: detected });
     badge.className = "badge ok";
   } else {
     badge.className = "badge hidden";
+  }
+}
+
+function updateWireOptions() {
+  const toolRolesAllowed = ["explorer", "reviewer", "worker"].every((r) => {
+    const rw = STATE?.profiles?.[r]?.wire;
+    return rw === "chat" || rw === "anthropic";
+  });
+  const respOpt = $("wire").querySelector('option[value="responses"]');
+  if (respOpt) {
+    const allowResponses = ACTIVE_ROLE === "critic" || ACTIVE_ROLE === "direct" || (ACTIVE_ROLE === "default" && toolRolesAllowed);
+    respOpt.disabled = !allowResponses;
+    respOpt.textContent = ACTIVE_ROLE === "default" && !toolRolesAllowed
+      ? t("wire.respNeedChat")
+      : t("wire.respOnly");
   }
 }
 
@@ -181,6 +241,7 @@ function renderRoleForm() {
   else if (matched) ACTIVE_PRESET = matched.id;
   else if (prof.endpoint && isLocalEndpointUrl(prof.endpoint)) ACTIVE_PRESET = "local";
   else if (!prof.endpoint) ACTIVE_PRESET = "local";
+  else if ((prof.wire || STATE?.profiles?.default?.wire || "") === "anthropic") ACTIVE_PRESET = "custom-anthropic";
   else ACTIVE_PRESET = "custom";
 
   renderPresets();
@@ -190,6 +251,7 @@ function renderRoleForm() {
   $("local-ep-box").classList.toggle("hidden", isInherit || !isLocal);
   $("url-ep-box").classList.toggle("hidden", isInherit || !!isLocal);
   $("auth-box").classList.remove("hidden");
+  $("ep-url").value = "";
   if (isInherit) {
     LOCAL_EP_BASE = parseLocalBase("");
     $("ep-url").value = "";
@@ -197,10 +259,13 @@ function renderRoleForm() {
     LOCAL_EP_BASE = parseLocalBase(prof.endpoint || "");
     $("local-host").value = LOCAL_EP_BASE.host;
     $("local-port").value = LOCAL_EP_BASE.port;
-    $("local-port").placeholder = LOCAL_EP_BASE.implicitPort ? (LOCAL_EP_BASE.defaultPort + " (default)") : "8000";
+    $("local-port").placeholder = LOCAL_EP_BASE.implicitPort ? t("ph.portDefault", { port: LOCAL_EP_BASE.defaultPort }) : "8000";
   } else {
     LOCAL_EP_BASE = parseLocalBase("");
     $("ep-url").value = prof.endpoint || p?.endpoint || "";
+    $("ep-url").placeholder = ACTIVE_PRESET === "custom-anthropic"
+      ? "https://api.anthropic.com/v1"
+      : (ACTIVE_PRESET === "custom" ? "https://api.openai.com/v1" : (p?.endpoint || "https://api.fireworks.ai/inference/v1"));
   }
   const inheritAuthOpt = $("auth-mode").querySelector('option[value="inherit"]');
   if (inheritAuthOpt) {
@@ -219,9 +284,9 @@ function renderRoleForm() {
   } else if (prof.hasExplicitNoAuth) {
     $("auth-mode").value = "none";
     $("auth-env").value = "";
-  } else if (!isLocal) {
+  } else if (!isLocal && p?.envVars?.length) {
     $("auth-mode").value = "env";
-    $("auth-env").value = p?.envVars?.[0] || "";
+    $("auth-env").value = p.envVars[0];
   } else {
     $("auth-mode").value = "none";
     $("auth-env").value = "";
@@ -230,16 +295,12 @@ function renderRoleForm() {
   $("model-id").value = prof.model || (ACTIVE_ROLE === "default" ? (p?.defaultModel || "") : "");
   $("effort").value = prof.effort || "";
   $("ctx-window").value = prof.contextWindow || (ACTIVE_ROLE === "default" ? String(p?.defaultContextWindow || 131072) : "");
+  $("ctx-window").placeholder = String(p?.defaultContextWindow || 131072);
+  autoModel = !prof.model || p?.quickModels?.includes(prof.model) || prof.model === p?.defaultModel ? $("model-id").value : "";
+  autoContext = !prof.contextWindow || (autoModel && String(p?.quickModelContexts?.[autoModel]) === prof.contextWindow)
+    ? $("ctx-window").value : "";
   $("wire").value = prof.wire || "";
-  const toolRolesHaveChat = ["explorer", "reviewer", "worker"].every((r) => STATE?.profiles?.[r]?.wire === "chat");
-  const respOpt = $("wire").querySelector('option[value="responses"]');
-  if (respOpt) {
-    const allowResponses = ACTIVE_ROLE === "critic" || ACTIVE_ROLE === "direct" || (ACTIVE_ROLE === "default" && toolRolesHaveChat);
-    respOpt.disabled = !allowResponses;
-    respOpt.textContent = ACTIVE_ROLE === "default" && !toolRolesHaveChat
-      ? "responses (requires chat override on explorer, reviewer, worker)"
-      : "responses (critic / direct only)";
-  }
+  updateWireOptions();
   $("wire-wrap").classList.remove("hidden");
   applyPresetQuickModels(p);
   updateEndpointPreview();

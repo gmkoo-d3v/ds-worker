@@ -2,6 +2,25 @@ import { buildRedactor } from "../config/config.mjs";
 import { MAX_BODY_BYTES, ProtocolError, normalizeUsage, parseChatSseStream, parseNonStreamChatJson, } from "./http-sse.mjs";
 import { classifyStreamUnsupportedError, isMaxTokensUnsupportedError, isPlainObject, nextEffortFallback, isStreamOptionsUnsupportedError, normalizeRequestEffort, } from "./http-client-parameters.mjs";
 import { HttpClientError, buildHeaders, defaultTransport, } from "./http-client-transport.mjs";
+export function targetsDeepSeek(endpoint, model) {
+    const host = new URL(endpoint).hostname.replace(/\.$/, "");
+    return host === "api.deepseek.com" || (host === "openrouter.ai" && /^deepseek\/.+/i.test(model));
+}
+function chatMessages(opts) {
+    const replay = targetsDeepSeek(opts.endpoint, opts.model);
+    return opts.messages.map((message) => {
+        const { role, content } = message;
+        if (role === "tool")
+            return { role, content, tool_call_id: message.tool_call_id };
+        if (role !== "assistant")
+            return { role, content };
+        const { tool_calls, deepSeekReasoning } = message;
+        return {
+            role, content, tool_calls,
+            ...(replay && tool_calls?.length && deepSeekReasoning !== undefined ? { reasoning_content: deepSeekReasoning } : {}),
+        };
+    });
+}
 class ChatRequestNegotiator {
     opts;
     tools;
@@ -42,7 +61,7 @@ class ChatRequestNegotiator {
         const { opts, streamMode, tools, activeEffort, useMaxCompletionTokens } = this;
         const body = {
             model: opts.model,
-            messages: opts.messages,
+            messages: chatMessages(opts),
         };
         if (streamMode === "true")
             body.stream = true;
@@ -56,7 +75,7 @@ class ChatRequestNegotiator {
         }
         if (tools.length > 0) {
             body.tools = tools;
-            body.tool_choice = "auto";
+            body.tool_choice = opts.toolChoice ?? "auto";
         }
         if (activeEffort !== undefined) {
             body.reasoning_effort = activeEffort;

@@ -1,8 +1,11 @@
+import { StringDecoder } from "node:string_decoder";
+import { platformSandboxDefault } from "../config/config-policy.mts";
 import { timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { expandTildePath } from "../config/config-paths.mts";
 import {
   V3_ROLES,
   canonicalPath,
@@ -173,6 +176,14 @@ export function buildState(
   };
   for (const r of V3_ROLES) profiles[r] = buildProfile(r);
 
+  const defaultStateBase = envValue(env, "XDG_STATE_HOME") || join(home, ".local", "state");
+  const resolvedStateBase = defaultStateBase === "~"
+    ? home
+    : (defaultStateBase.startsWith("~/") || (process.platform === "win32" && defaultStateBase.startsWith("~\\"))
+      ? join(home, defaultStateBase.slice(2))
+      : expandTildePath(defaultStateBase, env));
+  const defaultStateDir = join(resolvedStateBase, "ds-worker");
+
   return {
     configPath: targetConfig,
     configExists: snap.exists,
@@ -185,6 +196,11 @@ export function buildState(
           if (Number.isSafeInteger(v) && v > 0) quickModelContexts[k] = v;
         }
       }
+      if (p.quickModelContexts) {
+        for (const [k, v] of Object.entries(p.quickModelContexts)) {
+          if (Number.isSafeInteger(v) && v > 0) quickModelContexts[k] = v;
+        }
+      }
       return {
         id: p.id,
         label: p.label,
@@ -194,6 +210,7 @@ export function buildState(
         quickModels: p.quickModels ?? [],
         quickModelContexts,
         defaultModel: p.defaultModel ?? "",
+        defaultWire: p.defaultWire ?? "chat",
         defaultEffort: p.defaultEffort,
         supportsResponses: p.supportsResponses,
         defaultContextWindow: p.defaultContextWindow,
@@ -208,6 +225,13 @@ export function buildState(
       sandbox: get("DS_WORKER_SANDBOX"),
       verifyNetwork: get("DS_VERIFY_NETWORK"),
       allowDotenv: get("DS_ALLOW_DOTENV"),
+    },
+    runtimeDefaults: {
+      idleTimeout: "1200",
+      maxRuntime: "3600",
+      stateDir: defaultStateDir,
+      sandbox: platformSandboxDefault(),
+      verifyNetwork: "none",
     },
     tools: getConnectStatuses({ home, xdgConfigHome, skillDir }),
   };
@@ -224,13 +248,26 @@ export function runDoctorSubprocess(doctorScript: string, mode: string, targetCo
       timeout: 20_000,
       windowsHide: true,
     });
-    let out = "";
-    const push = (chunk: Buffer | string): void => {
-      if (out.length < 128 * 1024) out += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const MAX_DOC_OUT = 128 * 1024;
+    const REDACT_MARGIN = 4096;
+    const streams = [child.stdout, child.stderr].map((stream) => {
+      const decoder = new StringDecoder("utf8");
+      let text = "";
+      let remaining = MAX_DOC_OUT + REDACT_MARGIN;
+      stream.on("data", (chunk: Buffer) => {
+        if (remaining <= 0) return;
+        text += decoder.write(chunk.subarray(0, remaining));
+        remaining -= chunk.length;
+      });
+      return () => redact(text + (remaining > 0 ? decoder.end() : ""));
+    });
+    const bounded = (text: string): string => {
+      const bytes = Buffer.from(text);
+      return new StringDecoder("utf8").write(bytes.subarray(0, MAX_DOC_OUT));
     };
-    child.stdout.on("data", push);
-    child.stderr.on("data", push);
-    child.once("error", (err) => resolvePromise({ exitCode: 1, output: redact(err.message) }));
-    child.once("close", (code) => resolvePromise({ exitCode: code ?? 1, output: redact(out) }));
+    child.once("error", (err) => resolvePromise({ exitCode: 1, output: bounded(redact(err.message)) }));
+    child.once("close", (code) => {
+      resolvePromise({ exitCode: code ?? 1, output: bounded(streams.map((finish) => finish()).join("")) });
+    });
   });
 }

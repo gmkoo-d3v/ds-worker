@@ -1,4 +1,5 @@
 import { UI_HTML_STYLE, UI_HTML_BODY } from "./ui-html-markup.mjs";
+import { UI_HTML_SCRIPT_I18N } from "./ui-html-i18n.mjs";
 import { UI_HTML_SCRIPT_CORE } from "./ui-html-script-core.mjs";
 import { UI_HTML_SCRIPT_ACTIONS } from "./ui-html-script-actions.mjs";
 export function renderHtml(csrfToken) {
@@ -15,6 +16,7 @@ ${UI_HTML_BODY}
 
 <script>
 const CSRF = "${safeCsrf}";
+${UI_HTML_SCRIPT_I18N}
 ${UI_HTML_SCRIPT_CORE}
 ${UI_HTML_SCRIPT_ACTIONS}
 </script>

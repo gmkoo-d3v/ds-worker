@@ -1,6 +1,8 @@
+import { convertToolsToAnthropic } from "../http/http-client-anthropic-codec.mts";
+import { targetsDeepSeek } from "../http/http-client-chat.mts";
 import { randomUUID } from "node:crypto";
 import type { ResolvedRoleConfig } from "../config/config.mts";
-import { ProtocolError, callChatCompletions, type ChatMessage, type NegotiatedChatParams } from "../http/http-client.mts";
+import { ProtocolError, callAnthropicMessages, callChatCompletions, type ChatMessage, type NegotiatedChatParams } from "../http/http-client.mts";
 import { reportCompleteV2, type Verdict } from "../outcome/outcome.mts";
 import { ROLE_SPECS, buildUserMessage, getRolePrompt } from "./prompts.mts";
 import { getToolDefinitions } from "../tools/tools.mts";
@@ -100,7 +102,9 @@ class AgentLoopRunner {
     }
     const hands = opts.hands;
     const tools = getToolDefinitions(role);
-    const toolsJson = JSON.stringify(tools);
+    const toolsJson = JSON.stringify(config.wire === "anthropic"
+      ? { tools: convertToolsToAnthropic(tools), tool_choice: { type: "none" } }
+      : tools);
     const estTools = estimateTokens(toolsJson);
     const cap = opts.maxTurns ?? roleTurnCap(role);
     const contextWindow = config.contextWindow ?? 131_072;
@@ -144,12 +148,13 @@ class AgentLoopRunner {
       this.turns += 1;
       let res;
       try {
-        res = await callChatCompletions({
+        const reqOpts = {
           endpoint: config.endpoint,
           model: config.model,
           apiKey: config.apiKey,
           messages,
-          tools: allowTools ? tools : [],
+          tools: plan.sendTools ? tools : [],
+          ...(plan.sendTools && !allowTools ? { toolChoice: "none" as const } : {}),
           effort: config.effort || undefined,
           maxOutputTokens: turnMaxOutputTokens,
           streamOptionsUsage: this.streamOptionsMode,
@@ -159,15 +164,21 @@ class AgentLoopRunner {
           signal: cancel,
           redact,
           sessionId,
-        });
+        };
+        res = config.wire === "anthropic"
+          ? await callAnthropicMessages(reqOpts)
+          : await callChatCompletions(reqOpts);
       } catch (error) {
         if (error instanceof ProtocolError) {
           if (error.negotiated !== undefined) this.negotiated = error.negotiated;
           if (this.negotiated?.omitStreamOptions && this.streamOptionsMode === "auto") {
             this.streamOptionsMode = "off";
           }
-          this.spentTokens += usageTotalTokens(error.usage, estRequestInput, turnMaxOutputTokens);
+          this.spentTokens += usageTotalTokens(error.usage, estRequestInput, error.appliedMaxTokens ?? turnMaxOutputTokens);
           if (this.spentTokens > config.tokenBudget) return this.overBudget("");
+          if (error.code === "REFUSAL" || error.code === "CONTEXT_WINDOW_EXCEEDED") {
+            return mapRequestError(error, redact, this.turns, this.toolCallsExecuted, toolsExecuted, this.spentTokens, sweepOk, survivors);
+          }
           if (this.protocolLimitReached(cap)) {
             return {
               outcome: "MODEL_PROTOCOL_ERROR",
@@ -222,6 +233,13 @@ class AgentLoopRunner {
         continue;
       }
 
+      const assistant: ChatMessage = {
+        role: "assistant", content: cleanContent || null,
+        ...(res.anthropicContent ? { anthropicContent: res.anthropicContent } : {}),
+        ...(res.toolCalls.length ? { tool_calls: res.toolCalls } : {}),
+        ...(res.toolCalls.length && res.reasoningContent !== undefined && targetsDeepSeek(config.endpoint, config.model)
+          ? { deepSeekReasoning: res.reasoningContent } : {}),
+      };
       if (res.toolCalls.length > 0 && allowTools) {
         const batch = validateBatch(role, res.toolCalls);
         if (!batch.ok) {
@@ -235,15 +253,15 @@ class AgentLoopRunner {
               errors: [redact(batch.error)],
             };
           }
-          messages.push({ role: "assistant", content: cleanContent || null, tool_calls: res.toolCalls });
+          messages.push(assistant);
           for (const tc of res.toolCalls) {
-            messages.push({ role: "tool", tool_call_id: tc.id, content: `error: batch rejected (0 tools executed): ${redact(batch.error)}` });
+            messages.push({ role: "tool", tool_call_id: tc.id, isError: true, content: `error: batch rejected (0 tools executed): ${redact(batch.error)}` });
           }
           continue;
         }
 
         this.consecutiveProtocolFailures = 0;
-        messages.push({ role: "assistant", content: cleanContent || null, tool_calls: batch.parsed.map((p) => p.tc) });
+        messages.push(assistant);
 
         const state = this.snapshot();
         const failure = await executeBatch(context, hands, messages, batch.parsed, state);
@@ -257,8 +275,8 @@ class AgentLoopRunner {
 
       if (!isFinalReportComplete(role, this.finalText)) {
         if (reserveFormatRecovery(context, {
-          messages, formatRecoveryUsed: this.formatRecoveryUsed, turns: this.turns, cap, spentTokens: this.spentTokens,
-        }, this.finalText)) {
+          messages, estTools, formatRecoveryUsed: this.formatRecoveryUsed, turns: this.turns, cap, spentTokens: this.spentTokens,
+        }, assistant)) {
           this.formatRecoveryUsed = true;
           continue;
         }

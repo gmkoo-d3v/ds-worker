@@ -1,5 +1,5 @@
 import { envValue } from "../platform/io.mts";
-import { normalizeEndpointForBinding } from "../config/config.mts";
+import { normalizeEndpointForBinding, type WireMode } from "../config/config.mts";
 import {
   FIREWORKS_FALLBACK_MODELS,
   FIREWORKS_US_FALLBACK_MODELS,
@@ -15,9 +15,12 @@ export type SetupPresetId =
   | "opencode-zen"
   | "opencode-go"
   | "openai"
+  | "anthropic"
+  | "google"
   | "deepseek"
   | "openrouter"
-  | "custom";
+  | "custom"
+  | "custom-anthropic";
 
 export type SetupPreset = {
   id: SetupPresetId;
@@ -26,11 +29,63 @@ export type SetupPreset = {
   endpoint?: string;
   envVars?: readonly string[];
   quickModels?: readonly string[];
+  quickModelContexts?: Readonly<Record<string, number>>;
   defaultModel?: string;
+  defaultWire?: WireMode;
   defaultEffort: string;
   supportsResponses: boolean;
   defaultContextWindow: number;
 };
+
+function makeQuickContextMap(entries: ReadonlyArray<readonly [string, number]>): Readonly<Record<string, number>> {
+  const map = Object.create(null) as Record<string, number>;
+  for (const [k, v] of entries) {
+    if (Number.isSafeInteger(v) && v > 0) map[k] = v;
+  }
+  return Object.freeze(map);
+}
+
+const ANTHROPIC_QUICK_MODELS: readonly string[] = Object.freeze([
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
+  "claude-haiku-5-5",
+  "claude-fable-5-2",
+]);
+
+const ANTHROPIC_MODEL_CONTEXTS = makeQuickContextMap(
+  ANTHROPIC_QUICK_MODELS.map((model) => [model, 1_000_000] as const),
+);
+
+const GOOGLE_QUICK_MODELS: readonly string[] = Object.freeze([
+  "gemini-4-carbon",
+  "gemini-4-neon",
+  "gemini-4-hydrogen",
+  "gemini-helium",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-flash-latest",
+  "gemini-pro-latest",
+]);
+
+const GOOGLE_MODEL_CONTEXTS: Readonly<Record<string, number>> = makeQuickContextMap(
+  GOOGLE_QUICK_MODELS.map((m) => [m, 1_048_576] as const),
+);
+
+const OPENAI_QUICK_MODELS: readonly string[] = Object.freeze([
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.2-astra",
+  "gpt-6.1-terra",
+  "gpt-6.1-sol",
+  "gpt-6-luna",
+  "gpt-5.6-sol",
+  "gpt-5.4",
+]);
+
+const DEEPSEEK_QUICK_MODELS: readonly string[] = Object.freeze([
+  "deepseek-v4-pro",
+  "deepseek-flash",
+]);
 
 export const SETUP_PRESETS: readonly SetupPreset[] = [
   {
@@ -111,9 +166,36 @@ export const SETUP_PRESETS: readonly SetupPreset[] = [
     kind: "hosted",
     endpoint: "https://api.openai.com/v1",
     envVars: ["OPENAI_API_KEY"],
+    quickModels: OPENAI_QUICK_MODELS,
     defaultEffort: "high",
     supportsResponses: true,
     defaultContextWindow: 131072,
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic Claude (https://api.anthropic.com/v1)",
+    kind: "hosted",
+    endpoint: "https://api.anthropic.com/v1",
+    envVars: ["ANTHROPIC_API_KEY"],
+    quickModels: ANTHROPIC_QUICK_MODELS,
+    quickModelContexts: ANTHROPIC_MODEL_CONTEXTS,
+    defaultWire: "anthropic",
+    defaultEffort: "high",
+    supportsResponses: false,
+    defaultContextWindow: 1_000_000,
+  },
+  {
+    id: "google",
+    label: "Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai)",
+    kind: "hosted",
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/openai",
+    envVars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    quickModels: GOOGLE_QUICK_MODELS,
+    quickModelContexts: GOOGLE_MODEL_CONTEXTS,
+    defaultWire: "chat",
+    defaultEffort: "high",
+    supportsResponses: false,
+    defaultContextWindow: 1048576,
   },
   {
     id: "deepseek",
@@ -121,6 +203,7 @@ export const SETUP_PRESETS: readonly SetupPreset[] = [
     kind: "hosted",
     endpoint: "https://api.deepseek.com/v1",
     envVars: ["DEEPSEEK_API_KEY"],
+    quickModels: DEEPSEEK_QUICK_MODELS,
     defaultEffort: "high",
     supportsResponses: false,
     defaultContextWindow: 131072,
@@ -143,8 +226,27 @@ export const SETUP_PRESETS: readonly SetupPreset[] = [
     supportsResponses: false,
     defaultContextWindow: 131072,
   },
+  {
+    id: "custom-anthropic",
+    label: "Custom Anthropic-compatible URL",
+    kind: "custom",
+    defaultWire: "anthropic",
+    defaultEffort: "high",
+    supportsResponses: false,
+    defaultContextWindow: 131072,
+  },
 ];
 
+
+export function sameEndpointOrigin(a: string, b: string): boolean {
+  if (a === "" || b === "") return false;
+  if (a === b) return true;
+  try {
+    return normalizeEndpointForBinding(a) === normalizeEndpointForBinding(b);
+  } catch {
+    return false;
+  }
+}
 
 export function detectPresetFromEndpoint(endpoint: string): SetupPreset | null {
   if (endpoint === "") return null;

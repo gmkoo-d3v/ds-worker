@@ -697,4 +697,23 @@ test("default maxOutputTokens=65536 and tokenBudget=1_000_000 with small-context
     assert.equal(w.maxOutputTokens, 12_345);
     assert.equal(w.tokenBudget, 500_000);
   });
+  await withConfig("DS_WIRE=anthropic\nDS_CONTEXT_WINDOW=200000\n", {}, (c) => {
+    const w = c.resolveRoleConfig("worker", c.readConfigSnapshot());
+    assert.equal(w.maxOutputTokens, 32_000);
+  });
+  await withConfig("DS_WIRE=anthropic\nDS_CONTEXT_WINDOW=200000\nDS_MAX_OUTPUT_TOKENS=64000\n", {}, (c) => {
+    const w = c.resolveRoleConfig("worker", c.readConfigSnapshot());
+    assert.equal(w.maxOutputTokens, 64_000);
+  });
+  await withConfig("DS_EFFORT= # todo\n", {}, (c) => {
+    assert.equal(c.readConfigSnapshot().entries.get("DS_EFFORT"), "");
+  });
 });
+
+test("literal hash at value start is distinct from a whitespace-delimited comment", () =>
+  withConfig('DS_MODEL=#abc\nDS_DIRECT_MODEL="#abc"\nDS_EFFORT= # todo\n', {}, (config, dir) => {
+    const { entries } = config.readConfigSnapshot(join(dir, "config"));
+    assert.equal(entries.get("DS_MODEL"), "#abc");
+    assert.equal(entries.get("DS_DIRECT_MODEL"), "#abc");
+    assert.equal(entries.get("DS_EFFORT"), "");
+  }));

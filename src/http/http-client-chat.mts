@@ -30,6 +30,7 @@ export type ChatRequestOptions = {
   apiKey?: string;
   messages: ChatMessage[];
   tools?: ToolDefinition[];
+  toolChoice?: "auto" | "none";
   effort?: string;
   allowEffortFallback?: boolean;
   maxOutputTokens?: number;
@@ -42,6 +43,25 @@ export type ChatRequestOptions = {
   onProgress?: () => void;
   sessionId?: string;
 };
+
+export function targetsDeepSeek(endpoint: string, model: string): boolean {
+  const host = new URL(endpoint).hostname.replace(/\.$/, "");
+  return host === "api.deepseek.com" || (host === "openrouter.ai" && /^deepseek\/.+/i.test(model));
+}
+
+function chatMessages(opts: ChatRequestOptions): unknown[] {
+  const replay = targetsDeepSeek(opts.endpoint, opts.model);
+  return opts.messages.map((message) => {
+    const { role, content } = message;
+    if (role === "tool") return { role, content, tool_call_id: message.tool_call_id };
+    if (role !== "assistant") return { role, content };
+    const { tool_calls, deepSeekReasoning } = message;
+    return {
+      role, content, tool_calls,
+      ...(replay && tool_calls?.length && deepSeekReasoning !== undefined ? { reasoning_content: deepSeekReasoning } : {}),
+    };
+  });
+}
 
 class ChatRequestNegotiator {
   private readonly opts: ChatRequestOptions;
@@ -85,7 +105,7 @@ class ChatRequestNegotiator {
     const { opts, streamMode, tools, activeEffort, useMaxCompletionTokens } = this;
     const body: Record<string, unknown> = {
       model: opts.model,
-      messages: opts.messages,
+      messages: chatMessages(opts),
     };
     if (streamMode === "true") body.stream = true;
     else if (streamMode === "false") body.stream = false;
@@ -95,7 +115,7 @@ class ChatRequestNegotiator {
     }
     if (tools.length > 0) {
       body.tools = tools;
-      body.tool_choice = "auto";
+      body.tool_choice = opts.toolChoice ?? "auto";
     }
     if (activeEffort !== undefined) {
       body.reasoning_effort = activeEffort;

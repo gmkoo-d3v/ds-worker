@@ -523,7 +523,7 @@ test("setup preserves pre-existing blank role auth opt-out across base rebinding
 
 test("setup --non-interactive --preset configures all hosted and local presets accurately", () =>
   withTemp(async (dir, setup) => {
-    const cases: Array<{ preset: string; endpoint: string; envKey: string; env?: NodeJS.ProcessEnv; model?: string }> = [
+    const cases: Array<{ preset: string; endpoint: string; envKey: string; env?: NodeJS.ProcessEnv; model?: string; ctx?: string }> = [
       { preset: "fireworks", endpoint: "https://api.fireworks.ai/inference/v1", envKey: "FIREWORKS_API_KEY", model: "auto" },
       { preset: "fireworks-us", endpoint: "https://us.api.fireworks.ai/inference/v1", envKey: "FIREWORKS_API_KEY", model: "auto" },
       { preset: "coralbricks", endpoint: "https://inference.coralbricks.ai/v1", envKey: "CORALBRICKS_API_KEY" },
@@ -532,6 +532,9 @@ test("setup --non-interactive --preset configures all hosted and local presets a
       { preset: "opencode-zen", endpoint: "https://opencode.ai/zen/v1", envKey: "OPENCODE_API_KEY" },
       { preset: "opencode-go", endpoint: "https://opencode.ai/zen/go/v1", envKey: "OPENCODE_API_KEY" },
       { preset: "openai", endpoint: "https://api.openai.com/v1", envKey: "OPENAI_API_KEY" },
+      { preset: "anthropic", endpoint: "https://api.anthropic.com/v1", envKey: "ANTHROPIC_API_KEY", ctx: "1000000" },
+      { preset: "google", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", envKey: "GEMINI_API_KEY", ctx: "1048576" },
+      { preset: "google", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", envKey: "GOOGLE_API_KEY", env: { GOOGLE_API_KEY: "goog-alt" }, ctx: "1048576" },
       { preset: "deepseek", endpoint: "https://api.deepseek.com/v1", envKey: "DEEPSEEK_API_KEY" },
       { preset: "openrouter", endpoint: "https://openrouter.ai/api/v1", envKey: "OPENROUTER_API_KEY" },
     ];
@@ -553,7 +556,7 @@ test("setup --non-interactive --preset configures all hosted and local presets a
       assert.equal(snap.entries.get("DS_ENDPOINT"), c.endpoint);
       assert.equal(snap.entries.get("DS_API_KEY_ENV"), c.envKey);
       assert.equal(snap.entries.get("DS_EFFORT"), "high");
-      assert.equal(snap.entries.get("DS_CONTEXT_WINDOW"), "131072");
+      assert.equal(snap.entries.get("DS_CONTEXT_WINDOW"), c.ctx ?? "131072");
       if (c.model) assert.equal(snap.entries.get("DS_MODEL"), c.model);
     }
 
@@ -617,7 +620,7 @@ test("setup interactive wizard: local host/port (no hardcoded LAN IP), /models c
 
     // 2. Fireworks wizard with env auto-detect, /kimi-k3p1 filter, numbered pick, critic context window, and critic wire prompt.
     const fwCfg = join(dir, "wiz-fw", "config");
-    const fwAnswers = ["fireworks", "Y", "/kimi-k3p1", "1", "high", "", "responses"];
+    const fwAnswers = ["fireworks", "Y", "responses", "/kimi-k3p1", "1", "high", ""];
     const ioFw = captureStreams();
     const rcFw = await setup.runSetup(["--no-doctor", "--config", fwCfg, "--role", "critic"], {
       isTTY: true,
@@ -1504,7 +1507,7 @@ test("setup Carbon #2: defaults DS_CONTEXT_WINDOW=131072 in non-interactive Defa
     // 2. Interactive --role direct when effective context window is unset prompts DS_DIRECT_CONTEXT_WINDOW.
     const cfgDirect = join(dir, "c2-direct", "config");
     const promptsDirect: string[] = [];
-    const ansDirect = ["1", "127.0.0.1", "8000", "direct-m", "high", "", "chat"];
+    const ansDirect = ["1", "127.0.0.1", "8000", "chat", "direct-m", "high", ""];
     const ioDirect = captureStreams();
     assert.equal(await setup.runSetup(["--no-doctor", "--no-probe", "--config", cfgDirect, "--role", "direct"], {
       isTTY: true,
@@ -1777,22 +1780,22 @@ test("setup Helium #6/#7/#11 & Sol #13: redacts all stored/env secrets on probe,
     // 4. Sol #13: validateMergedWireConfig rejects quoted spaced wire values (" chat ") consistently with config.mts.
     assert.throws(
       () => setup.validateMergedWireConfig(new Map([["DS_WIRE", " chat "]])),
-      /DS_WIRE must be 'chat' or 'responses'/,
+      /DS_WIRE must be 'chat', 'responses', or 'anthropic'/,
     );
     assert.throws(
       () => setup.validateMergedWireConfig(new Map([["DS_WIRE", "   "]])),
-      /DS_WIRE must be 'chat' or 'responses'/,
+      /DS_WIRE must be 'chat', 'responses', or 'anthropic'/,
     );
     assert.throws(
       () => setup.validateMergedWireConfig(new Map([["DS_CRITIC_WIRE", " chat "]])),
-      /DS_CRITIC_WIRE must be 'chat' or 'responses'/,
+      /DS_CRITIC_WIRE must be 'chat', 'responses', or 'anthropic'/,
     );
     const cfgSol13 = join(dir, "sol13-spaced", "config");
     mkdirSync(join(dir, "sol13-spaced"), { mode: 0o700 });
     writeFileSync(cfgSol13, 'DS_WIRE=" chat "\n', { mode: 0o600 });
     assert.throws(
       () => setup.updateConfigFileAtomic(cfgSol13, new Map([["DS_MODEL", "m1"]])),
-      /DS_WIRE must be 'chat' or 'responses'/,
+      /DS_WIRE must be 'chat', 'responses', or 'anthropic'/,
     );
   }));
 
@@ -2320,4 +2323,230 @@ test("setup warns on short or dummy API keys without blocking save or echoing ke
     );
     assert.equal(rcGood, 0, ioGood.stderr.text());
     assert.doesNotMatch(ioGood.stderr.text(), /over-redaction/);
+  }));
+
+test("setup supports custom-anthropic preset with required --endpoint and sets DS_WIRE=anthropic", () =>
+  withTemp(async (dir, setup) => {
+    const cfg = join(dir, "custom-ant", "config");
+    const ioMissing = captureStreams();
+    const rcMissing = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--preset", "custom-anthropic", "--model", "my-claude"],
+      {
+        isTTY: false,
+        env: { HOME: dir },
+        stdout: ioMissing.stdout as unknown as NodeJS.WritableStream,
+        stderr: ioMissing.stderr as unknown as NodeJS.WritableStream,
+      },
+    );
+    assert.equal(rcMissing, 2);
+    assert.match(ioMissing.stderr.text(), /--preset custom-anthropic requires --endpoint/);
+
+    const ioOk = captureStreams();
+    const rcOk = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--preset", "custom-anthropic", "--endpoint", "https://relay.example/v1", "--model", "my-claude", "--api-key-env", "RELAY_KEY"],
+      {
+        isTTY: false,
+        env: { HOME: dir, RELAY_KEY: "sk-ant-relay-123456" },
+        stdout: ioOk.stdout as unknown as NodeJS.WritableStream,
+        stderr: ioOk.stderr as unknown as NodeJS.WritableStream,
+      },
+    );
+    assert.equal(rcOk, 0, ioOk.stderr.text());
+    const snap = readConfigSnapshot(cfg);
+    assert.equal(snap.entries.get("DS_ENDPOINT"), "https://relay.example/v1");
+    assert.equal(snap.entries.get("DS_WIRE"), "anthropic");
+    assert.equal(snap.entries.get("DS_API_KEY_ENV"), "RELAY_KEY");
+  }));
+
+test("setup resets stale DS_WIRE=anthropic when switching presets and passes explicit wire to interactive probe", () =>
+  withTemp(async (dir, setup) => {
+    const cfg = join(dir, "wire-reset", "config");
+    mkdirSync(join(dir, "wire-reset"), { recursive: true, mode: 0o700 });
+    writeFileSync(cfg, "DS_ENDPOINT=https://api.anthropic.com/v1\nDS_MODEL=claude-opus-5-6\nDS_WIRE=anthropic\nDS_API_KEY_ENV=ANTHROPIC_API_KEY\n", { mode: 0o600 });
+
+    // Switching Default to openai resets DS_WIRE=chat.
+    const io1 = captureStreams();
+    const rc1 = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--preset", "openai", "--model", "gpt-6.2-sol"],
+      { isTTY: false, env: { HOME: dir, OPENAI_API_KEY: "sk-oai" }, stdout: io1.stdout as unknown as NodeJS.WritableStream, stderr: io1.stderr as unknown as NodeJS.WritableStream },
+    );
+    assert.equal(rc1, 0, io1.stderr.text());
+    assert.equal(readConfigSnapshot(cfg).entries.get("DS_WIRE"), "chat");
+
+    // Non-default role switching to openai when Default has DS_WIRE=anthropic sets DS_WORKER_WIRE=chat.
+    writeFileSync(cfg, "DS_ENDPOINT=https://api.anthropic.com/v1\nDS_MODEL=claude-opus-5-6\nDS_WIRE=anthropic\nDS_API_KEY_ENV=ANTHROPIC_API_KEY\n", { mode: 0o600 });
+    const io2 = captureStreams();
+    const rc2 = await setup.runSetup(
+      ["--non-interactive", "--no-doctor", "--config", cfg, "--role", "worker", "--preset", "openai", "--model", "gpt-6.2-sol"],
+      { isTTY: false, env: { HOME: dir, OPENAI_API_KEY: "sk-oai" }, stdout: io2.stdout as unknown as NodeJS.WritableStream, stderr: io2.stderr as unknown as NodeJS.WritableStream },
+    );
+    assert.equal(rc2, 0, io2.stderr.text());
+    assert.equal(readConfigSnapshot(cfg).entries.get("DS_WORKER_WIRE"), "chat");
+
+    // Interactive setup with explicit --endpoint and --wire anthropic (no preset) passes wire: "anthropic" to probeModels.
+    let probedWire: string | undefined;
+    const answers = ["1", "RELAY_KEY", "claude-sonnet-5-6", "high", "200000"];
+    const io3 = captureStreams();
+    const rc3 = await setup.runSetup(
+      ["--no-doctor", "--config", join(dir, "wire-probe", "config"), "--endpoint", "https://proxy.example/v1", "--wire", "anthropic"],
+      {
+        isTTY: true,
+        env: { HOME: dir, RELAY_KEY: "sk-ant-relay-probe" },
+        stdout: io3.stdout as unknown as NodeJS.WritableStream,
+        stderr: io3.stderr as unknown as NodeJS.WritableStream,
+        promptLine: async (_label: string, def: string) => answers.shift() ?? def,
+        probeModels: async (opts) => {
+          probedWire = opts.wire;
+          return { ok: true, status: 200, models: ["claude-sonnet-5-6"], modelContexts: { "claude-sonnet-5-6": 200000 }, error: null };
+        },
+      },
+    );
+    assert.equal(rc3, 0, io3.stderr.text());
+    assert.equal(probedWire, "anthropic");
+  }));
+
+test("interactive setup merges quickModelContexts, rejects out-of-range numeric model picks, and inherits default key for same-origin role probe", () =>
+  withTemp(async (dir, setup) => {
+    const cfgDir = join(dir, "quick-ctx");
+    mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const cfg = join(cfgDir, "config");
+    writeFileSync(
+      cfg,
+      "DS_ENDPOINT=https://api.anthropic.com/v1\nDS_MODEL=claude-opus-5-6\nDS_WIRE=anthropic\nDS_API_KEY_ENV=ANTHROPIC_API_KEY\n",
+      { mode: 0o600 },
+    );
+    let probedKey = "";
+    let sawCwDefault = "";
+    const answers = [
+      "0",                   // inherit base authentication
+      "99",                  // invalid out-of-range index -> must re-prompt
+      "claude-sonnet-5-6",   // valid model ID
+      "high",                // effort
+    ];
+    const io = captureStreams();
+    const rc = await setup.runSetup(
+      ["--no-doctor", "--config", cfg, "--role", "reviewer", "--endpoint", "https://api.anthropic.com/v1"],
+      {
+        isTTY: true,
+        env: { HOME: dir, ANTHROPIC_API_KEY: "sk-ant-inherited-key" },
+        stdout: io.stdout as unknown as NodeJS.WritableStream,
+        stderr: io.stderr as unknown as NodeJS.WritableStream,
+        promptLine: async (label: string, def: string) => {
+          if (label === "DS_REVIEWER_CONTEXT_WINDOW") {
+            sawCwDefault = def;
+            return def;
+          }
+          return answers.shift() ?? def;
+        },
+        probeModels: async (opts) => {
+          probedKey = opts.apiKey ?? "";
+          return { ok: false, status: 500, models: [], modelContexts: {}, error: "offline" };
+        },
+      },
+    );
+    assert.equal(rc, 0, io.stderr.text());
+    assert.equal(probedKey, "sk-ant-inherited-key");
+    assert.match(io.stdout.text(), /Invalid selection '99'/);
+    assert.equal(readConfigSnapshot(cfg).entries.get("DS_REVIEWER_MODEL"), "claude-sonnet-5-6");
+    assert.equal(sawCwDefault, "1000000");
+    assert.equal(readConfigSnapshot(cfg).entries.get("DS_REVIEWER_CONTEXT_WINDOW"), "1000000");
+  }));
+
+test("preset wire follows updated base and environment, excluding obsolete quick models", async () => {
+  const { applyNonInteractivePreset, PRESET_BY_ID } = await import("../../src/setup/setup-args.mts");
+  const updates = new Map<string, string>();
+  applyNonInteractivePreset(PRESET_BY_ID.get("google")!, "direct", new Map([["DS_DIRECT_WIRE", "responses"]]), updates, {});
+  assert.equal(updates.get("DS_DIRECT_WIRE"), "chat");
+  for (const useEnv of [true, false]) {
+    const changes = new Map<string, string>();
+    if (!useEnv) changes.set("DS_WIRE", "anthropic");
+    applyNonInteractivePreset(PRESET_BY_ID.get("openai")!, "worker", new Map(), changes, useEnv ? { DS_WIRE: "anthropic" } : {});
+    assert.equal(changes.get("DS_WORKER_WIRE"), "chat");
+  }
+  const quick = [...PRESET_BY_ID.values()].flatMap((preset) => preset.quickModels ?? []);
+  for (const id of ["gemini-4-argon", "deepseek-chat", "deepseek-reasoner"]) assert.ok(!quick.includes(id));
+});
+
+test("wizard Enter inherits team authentication and wire, prefers live IDs including digits", () =>
+  withTemp(async (dir, setup) => {
+    for (const [role, id] of [["reviewer", "123"], ["direct", "claude-sonnet-5-6"]] as const) {
+      const cfg = join(dir, role);
+      const endpoint = "https://api.anthropic.com/v1";
+      writeFileSync(cfg, "DS_ENDPOINT=" + endpoint + "\nDS_WIRE=anthropic\nDS_MODEL=base\nDS_API_KEY_ENV=TEAM_KEY\n", { mode: 0o600 });
+      const io = captureStreams();
+      const env = { HOME: dir, TEAM_KEY: "team-inherited-key" };
+      let prompts = 0;
+      const rc = await setup.runSetup(["--no-doctor", "--config", cfg, "--role", role, "--endpoint", endpoint], {
+        isTTY: true, env, stdout: io.stdout as unknown as NodeJS.WritableStream, stderr: io.stderr as unknown as NodeJS.WritableStream,
+        promptLine: async (_label, def) => { assert.ok(++prompts < 10); return def; },
+        probeModels: async (opts) => {
+          assert.equal(opts.wire, "anthropic");
+          assert.equal(opts.apiKey, env.TEAM_KEY);
+          return { ok: true, status: 200, models: [id, "other"], modelContexts: { [id]: 32768 }, error: null };
+        },
+      });
+      assert.equal(rc, 0, io.stderr.text());
+      const snapshot = readConfigSnapshot(cfg);
+      assert.equal(snapshot.entries.has("DS_" + role.toUpperCase() + "_API_KEY_ENV"), false);
+      const resolved = resolveRoleConfig(role, snapshot, {}, env);
+      assert.equal(resolved.apiKey, env.TEAM_KEY);
+      assert.equal(resolved.model, id);
+      assert.equal(resolved.contextWindow, 32768);
+      assert.equal(resolved.wire, "anthropic");
+    }
+  }));
+
+test("reviewer inherits environment authentication before saved defaults", () =>
+  withTemp(async (dir, setup) => {
+    for (const [name, saved, auth] of [
+      ["ref", "", { DS_API_KEY_ENV: "TEAM_KEY", TEAM_KEY: "team-secret" }],
+      ["direct", "DS_API_KEY_ENV=OLD_KEY", { DS_API_KEY: "team-secret", OLD_KEY: "old-secret" }],
+      ["override", "DS_API_KEY=old-secret", { DS_API_KEY_ENV: "TEAM_KEY", TEAM_KEY: "team-secret" }],
+    ] as const) {
+      const cfg = join(dir, name);
+      writeFileSync(cfg, "DS_ENDPOINT=https://api.anthropic.com/v1\nDS_MODEL=base\n" + saved + "\n", { mode: 0o600 });
+      const io = captureStreams();
+      let probed = "";
+      let authDefault = "";
+      const rc = await setup.runSetup(["--no-doctor", "--config", cfg, "--role", "reviewer", "--preset", "anthropic"], {
+        isTTY: true, env: { HOME: dir, ...auth }, stdout: io.stdout as unknown as NodeJS.WritableStream,
+        stderr: io.stderr as unknown as NodeJS.WritableStream,
+        promptLine: async (label, def) => {
+          if (label === "Auth") authDefault = def;
+          return def;
+        },
+        probeModels: async (opts) => {
+          probed = opts.apiKey ?? "";
+          return { ok: true, status: 200, models: ["base"], modelContexts: { base: 32768 }, error: null };
+        },
+      });
+      assert.equal(rc, 0, io.stderr.text());
+      assert.equal(authDefault, "0");
+      assert.equal(probed, "team-secret");
+      assert.doesNotMatch(readFileSync(cfg, "utf8"), /DS_REVIEWER_API_KEY|team-secret/);
+    }
+  }));
+
+test("custom preset retains same-endpoint Responses wire for direct and critic", () =>
+  withTemp(async (dir, setup) => {
+    for (const role of ["direct", "critic"]) {
+      const cfg = join(dir, role);
+      const key = "DS_" + role.toUpperCase() + "_WIRE";
+      const endpoint = "https://relay.example/v1";
+      writeFileSync(cfg, `DS_ENDPOINT=${endpoint}\n${key}=responses\n`, { mode: 0o600 });
+      const io = captureStreams();
+      let wire = "";
+      const rc = await setup.runSetup(["--no-doctor", "--config", cfg, "--role", role, "--preset", "custom", "--endpoint", endpoint], {
+        isTTY: true, env: { HOME: dir }, stdout: io.stdout as unknown as NodeJS.WritableStream,
+        stderr: io.stderr as unknown as NodeJS.WritableStream,
+        promptLine: async (label, def) => {
+          if (label.startsWith(key)) wire = def;
+          return label === "Auth" ? "3" : def;
+        },
+        probeModels: async () => ({ ok: true, status: 200, models: ["base"], modelContexts: { base: 32768 }, error: null }),
+      });
+      assert.equal(rc, 0, io.stderr.text());
+      assert.equal(wire, "responses");
+      assert.equal(readConfigSnapshot(cfg).entries.get(key), "responses");
+    }
   }));

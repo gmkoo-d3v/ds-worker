@@ -2,6 +2,7 @@ import { isPlainObject } from "../platform/guards.mjs";
 export { isPlainObject };
 export class ProtocolError extends Error {
     usage = null;
+    appliedMaxTokens;
     negotiated;
     code;
     incompleteReason;
