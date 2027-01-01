@@ -198,8 +198,9 @@ export function resolveRoleConfig(
   let wireRaw = "chat";
   let contextWindow: number | null = null;
   let contextWindowExplicit = false;
-  let maxOutputTokens = 8192;
-  let tokenBudget = 400_000;
+  let maxOutputTokens = 65_536;
+  let maxOutputTokensExplicit = false;
+  let tokenBudget = 1_000_000;
   let streamOptionsUsageRaw = "auto";
 
   for (let idx = 0; idx < layers.length; idx += 1) {
@@ -213,6 +214,7 @@ export function resolveRoleConfig(
     }
     if (layer.maxOutputTokens !== undefined) {
       maxOutputTokens = parsePositiveInt(`${layer.name} MAX_OUTPUT_TOKENS`, layer.maxOutputTokens);
+      maxOutputTokensExplicit = true;
     }
     if (layer.tokenBudget !== undefined) {
       tokenBudget = parsePositiveInt(`${layer.name} TOKEN_BUDGET`, layer.tokenBudget);
@@ -286,6 +288,9 @@ export function resolveRoleConfig(
 
   if (!contextWindowExplicit && role !== "critic" && role !== "direct") {
     contextWindow = 131_072;
+  }
+  if (!maxOutputTokensExplicit && contextWindow !== null && contextWindow < 131_072) {
+    maxOutputTokens = Math.min(65_536, Math.max(1024, Math.floor(contextWindow / 2)));
   }
 
   return {

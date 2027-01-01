@@ -120,8 +120,8 @@ DS_ENDPOINT=http://127.0.0.1:8000/v1
 DS_EFFORT=max                  # none | low | medium | high | max | off | minimal | xhigh
 DS_WIRE=chat
 DS_CONTEXT_WINDOW=131072
-DS_MAX_OUTPUT_TOKENS=8192
-DS_TOKEN_BUDGET=400000
+DS_MAX_OUTPUT_TOKENS=65536
+DS_TOKEN_BUDGET=1000000
 DS_STREAM_OPTIONS_USAGE=auto   # auto | on | off
 # DS_API_KEY_ENV=
 # DS_API_KEY=
@@ -147,6 +147,7 @@ DS_STATE_DIR=~/.local/state/ds-worker
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
+- `DS_MAX_OUTPUT_TOKENS` 기본값은 `65536`이며, 미지정 상태에서 `DS_CONTEXT_WINDOW < 131072`이면 자동으로 `max(1024, floor(contextWindow / 2))`로 클램프됩니다. `DS_TOKEN_BUDGET` 기본값(`1000000`)은 단일 요청 컨텍스트가 아니라 실행 1회의 전체 턴 누적 토큰 상한입니다.
 - 상태 디렉터리는 환경변수 `DS_STATE_DIR` → 설정 파일의 `DS_STATE_DIR` → `$XDG_STATE_HOME/ds-worker` → `~/.local/state/ds-worker` 순으로 결정합니다. Windows에서는 대소문자가 섞인 환경변수 이름도 인식합니다.
 - `DS_ALLOW_DOTENV`는 환경변수가 설정 파일보다 우선합니다. 기본값은 루프백에만 허용하며 `1/true/yes/on`은 모두 허용하고 `0/false/no/off`는 모두 차단합니다. MCP의 `ds_run.allow_dotenv=true`는 `--allow-dotenv`를 전달해 유효한 정책을 덮어씁니다. `false` 또는 생략 시 기존 정책을 따릅니다.
 - Windows에서는 `DS_API_KEY_ENV`를 권장합니다. 직접 키를 저장한 설정 파일은 소유자 전용 NTFS ACL을 검사하며 `ds-worker setup`이 자동으로 강화합니다.

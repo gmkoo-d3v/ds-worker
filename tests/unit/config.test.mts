@@ -14,6 +14,7 @@ const CONFIG_URL = new URL("../../src/config/config.mjs", import.meta.url).href;
 const EXAMPLE = new URL("../../../../../skills/worker/config.example", import.meta.url);
 const KEYS_ENV = [
   "DS_MODEL", "DS_ENDPOINT", "DS_API_KEY", "DS_API_KEY_ENV", "DS_EFFORT", "DS_WIRE",
+  "DS_CONTEXT_WINDOW", "DS_MAX_OUTPUT_TOKENS", "DS_TOKEN_BUDGET",
   "DS_IDLE_TIMEOUT", "DS_MAX_RUNTIME", "DS_STATE_DIR", "DS_WORKER_SANDBOX",
   "DS_VERIFY_NETWORK", "DS_CONFIG", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HOME",
 ];
@@ -673,4 +674,27 @@ test("win32 native: resolveHome, findOnPath, resolveGitBashPath, isAbsCleanPath,
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("default maxOutputTokens=65536 and tokenBudget=1_000_000 with small-context implicit clamp", async () => {
+  await withConfig(null, {}, (c) => {
+    const w = c.resolveRoleConfig("worker", c.readConfigSnapshot());
+    assert.equal(w.maxOutputTokens, 65_536);
+    assert.equal(w.tokenBudget, 1_000_000);
+  });
+  await withConfig("DS_CONTEXT_WINDOW=131072\n", {}, (c) => {
+    const w = c.resolveRoleConfig("worker", c.readConfigSnapshot());
+    assert.equal(w.maxOutputTokens, 65_536);
+    assert.equal(w.tokenBudget, 1_000_000);
+  });
+  await withConfig("DS_CONTEXT_WINDOW=32768\n", {}, (c) => {
+    const w = c.resolveRoleConfig("worker", c.readConfigSnapshot());
+    assert.equal(w.maxOutputTokens, 16_384);
+    assert.equal(w.tokenBudget, 1_000_000);
+  });
+  await withConfig("DS_CONTEXT_WINDOW=32768\nDS_MAX_OUTPUT_TOKENS=12345\nDS_TOKEN_BUDGET=500000\n", {}, (c) => {
+    const w = c.resolveRoleConfig("worker", c.readConfigSnapshot());
+    assert.equal(w.maxOutputTokens, 12_345);
+    assert.equal(w.tokenBudget, 500_000);
+  });
 });

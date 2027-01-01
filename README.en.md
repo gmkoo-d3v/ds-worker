@@ -121,8 +121,8 @@ DS_ENDPOINT=http://127.0.0.1:8000/v1
 DS_EFFORT=max                  # none | low | medium | high | max | off | minimal | xhigh
 DS_WIRE=chat
 DS_CONTEXT_WINDOW=131072
-DS_MAX_OUTPUT_TOKENS=8192
-DS_TOKEN_BUDGET=400000
+DS_MAX_OUTPUT_TOKENS=65536
+DS_TOKEN_BUDGET=1000000
 DS_STREAM_OPTIONS_USAGE=auto   # auto | on | off
 # DS_API_KEY_ENV=
 # DS_API_KEY=
@@ -148,6 +148,7 @@ DS_STATE_DIR=~/.local/state/ds-worker
 #DS_VERIFY_NETWORK=none        # none | loopback
 ```
 
+- `DS_MAX_OUTPUT_TOKENS` defaults to `65536` and implicitly clamps to `max(1024, floor(contextWindow / 2))` when unset and `DS_CONTEXT_WINDOW < 131072`. `DS_TOKEN_BUDGET` (default `1000000`) caps cumulative tokens across all turns in a single run, not the single-request context window.
 - State directory precedence is `DS_STATE_DIR` in the environment → `DS_STATE_DIR` in config → `$XDG_STATE_HOME/ds-worker` → `~/.local/state/ds-worker`. Windows recognizes mixed-case environment variable names.
 - For `DS_ALLOW_DOTENV`, the environment takes precedence over config. The default allows loopback only. Use `1/true/yes/on` to allow all or `0/false/no/off` to block all. MCP `ds_run.allow_dotenv=true` passes `--allow-dotenv` to override a valid policy. A value of `false` or an omitted field inherits the policy.
 - Prefer `DS_API_KEY_ENV` on Windows. Config files containing direct keys are checked for owner-only NTFS ACLs, which `ds-worker setup` hardens automatically.

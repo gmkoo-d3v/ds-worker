@@ -323,11 +323,12 @@ test("invalid batches, turn caps and exhausted budgets prevent every queued muta
   const opts = agentOptions(root);
   await fc.assert(fc.asyncProperty(fc.constantFrom(...TOOL_NAMES_WORKER, "unknown"), fc.integer({ min: 1, max: 6 }),
     fc.constantFrom("{", "null", "[]", '{"other":1}'), fc.boolean(), async (name, maxTurns, args, over) => {
-      response = () => over ? toolsReply([write], 400001) : toolsReply([write, call("invalid", name, args)]);
+      const overTokens = opts.config.tokenBudget + 1;
+      response = () => over ? toolsReply([write], overTokens) : toolsReply([write, call("invalid", name, args)]);
       const res = await runAgentLoop({ ...opts, maxTurns });
       assert.equal(res.outcome, over ? "TOKEN_BUDGET_EXCEEDED" : "MODEL_PROTOCOL_ERROR");
       assert.equal(res.turns, over ? 1 : Math.min(maxTurns + 1, 3));
-      assert.equal(res.spentTokens, over ? 400001 : 12 * res.turns);
+      assert.equal(res.spentTokens, over ? overTokens : 12 * res.turns);
       assert.equal(res.toolCallsExecuted, 0);
       assert.ok(!existsSync(join(root, "dependent")));
     }), runs);
